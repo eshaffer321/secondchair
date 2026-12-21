@@ -1,7 +1,8 @@
 //! Linear ASCII human-duration parser (`04 §1.3`).
 //!
 //! Uses only `std` (no `chrono`, no regexes, no backtracking). Intended to be
-//! called strictly on text that already matched an anchored rate-limit template.
+//! called strictly on text that already matched an anchored rate-limit template
+//! or structured rate-limit metadata (such as `metadata.waitTime`).
 //!
 //! Rules:
 //! - Prefers the first valid duration immediately following `"wait"`, `"in"`,

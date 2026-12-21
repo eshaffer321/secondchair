@@ -408,9 +408,11 @@ fn parse_ndjson_terminal(stdout: &str) -> Option<TerminalEvent> {
 
         // Never allow an earlier or trailing `Completed` (or an unknown
         // `complete` status) to mask `Error` or `ActionRequired`, never allow
-        // `Completed` to mask `UnknownCompleteStatus`, and never allow a later
-        // generic `Error` (neither `errorType == "rate_limit"` nor an anchored
-        // rate-limit match) to overwrite an earlier `errorType == "rate_limit"`.
+        // `Completed` to mask `UnknownCompleteStatus`, keep rate-limit `Error`
+        // events sticky against later generic/non-rate-limit `Error`s (while
+        // still allowing anchored `BillingCycle` supersession), and preserve an
+        // earlier valid `metadata.waitTime` if a later `rate_limit` or
+        // `action_required` event omits a valid retry delay.
         let preserve_existing = match (&terminal, &parsed) {
             (
                 Some(
@@ -432,18 +434,34 @@ fn parse_ndjson_terminal(stdout: &str) -> Option<TerminalEvent> {
             (
                 Some(TerminalEvent::Error {
                     error_type: prev_type,
-                    ..
+                    messages: prev_messages,
+                    wait_time: prev_wait,
+                }),
+                TerminalEvent::ActionRequiredPaidCredits | TerminalEvent::ActionRequiredOther,
+            ) => {
+                prev_wait.is_some()
+                    && rate_limit_error_scope(prev_type.as_deref(), prev_messages).is_some()
+            }
+            (
+                Some(TerminalEvent::Error {
+                    error_type: prev_type,
+                    messages: prev_messages,
+                    wait_time: prev_wait,
                 }),
                 TerminalEvent::Error {
                     error_type: next_type,
                     messages: next_messages,
-                    ..
+                    wait_time: next_wait,
                 },
             ) => {
-                prev_type
-                    .as_deref()
-                    .is_some_and(|et| et.eq_ignore_ascii_case("rate_limit"))
-                    && !is_rate_limit_error_event(next_type.as_deref(), next_messages)
+                let prev_scope = rate_limit_error_scope(prev_type.as_deref(), prev_messages);
+                let next_scope = rate_limit_error_scope(next_type.as_deref(), next_messages);
+                match (prev_scope, next_scope) {
+                    (_, Some(LimitScope::BillingCycle)) => false,
+                    (Some(_), None) => true,
+                    (Some(_), Some(_)) => prev_wait.is_some() && next_wait.is_none(),
+                    (None, _) => false,
+                }
             }
             _ => false,
         };
@@ -472,6 +490,7 @@ fn extract_error_type(event: &NdjsonEvent) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Parses structured `metadata.waitTime` using the shared human-duration parser.
 fn extract_wait_time(event: &NdjsonEvent) -> Option<Duration> {
     let wait_time = event
         .metadata
@@ -482,12 +501,12 @@ fn extract_wait_time(event: &NdjsonEvent) -> Option<Duration> {
     parse_human_duration(wait_time)
 }
 
-fn is_rate_limit_error_event(error_type: Option<&str>, messages: &[String]) -> bool {
+fn rate_limit_error_scope(error_type: Option<&str>, messages: &[String]) -> Option<LimitScope> {
     match error_type {
-        Some(et) => et.eq_ignore_ascii_case("rate_limit"),
-        None => messages
-            .iter()
-            .any(|msg| match_rate_limit_lines(msg).is_some()),
+        Some(et) => et
+            .eq_ignore_ascii_case("rate_limit")
+            .then_some(LimitScope::RollingWindow),
+        None => messages.iter().find_map(|msg| match_rate_limit_lines(msg)),
     }
 }
 
@@ -1114,7 +1133,10 @@ mod tests {
         let rl_14m =
             r#"{"type":"error","errorType":"rate_limit","metadata":{"waitTime":"14 minutes"}}"#;
 
-        // Later generic error (and trailing complete) never overwrite `errorType == "rate_limit"`.
+        // Later generic/non-rate-limit errors, trailing completes, missing-waitTime
+        // rate-limit events, and `action_required` never overwrite an earlier
+        // rate-limit event with a valid `metadata.waitTime` (including across an
+        // intermediate untyped rate-limit match).
         for payload in [
             format!(
                 "{rl_14m}\n{{\"type\":\"error\",\"message\":\"An unexpected error occurred.\"}}\n"
@@ -1129,6 +1151,17 @@ mod tests {
                 "{rl_14m}\n{{\"type\":\"complete\",\"status\":\"error\",\"message\":\"boom\"}}\n"
             ),
             format!("{{\"type\":\"error\",\"message\":\"boom\"}}\n{rl_14m}\n"),
+            format!(
+                "{rl_14m}\n{{\"type\":\"error\",\"message\":\"Rate limit exceeded\"}}\n{{\"type\":\"error\",\"message\":\"boom\"}}\n"
+            ),
+            format!("{rl_14m}\n{{\"type\":\"error\",\"errorType\":\"rate_limit\"}}\n"),
+            format!(
+                "{rl_14m}\n{{\"type\":\"error\",\"errorType\":\"rate_limit\",\"metadata\":{{\"waitTime\":\"0 minutes\"}}}}\n"
+            ),
+            format!(
+                "{rl_14m}\n{{\"type\":\"action_required\",\"status\":\"awaiting_confirmation\"}}\n"
+            ),
+            format!("{rl_14m}\n{{\"type\":\"action_required\",\"status\":\"login\"}}\n"),
         ] {
             let out = exited_agent(&payload, "", 1);
             assert!(
@@ -1144,17 +1177,38 @@ mod tests {
             );
         }
 
-        // Later `errorType == "rate_limit"` updates the event.
-        let updated = format!(
-            "{rl_14m}\n{{\"type\":\"error\",\"errorType\":\"rate_limit\",\"metadata\":{{\"waitTime\":\"20 minutes\"}}}}\n"
-        );
+        // Later `rate_limit` with a valid `waitTime` updates it, and still blocks a
+        // subsequent generic error.
+        for payload in [
+            format!(
+                "{rl_14m}\n{{\"type\":\"error\",\"errorType\":\"rate_limit\",\"metadata\":{{\"waitTime\":\"20 minutes\"}}}}\n"
+            ),
+            format!(
+                "{rl_14m}\n{{\"type\":\"error\",\"message\":\"Rate limit exceeded\",\"metadata\":{{\"waitTime\":\"20 minutes\"}}}}\n{{\"type\":\"error\",\"message\":\"boom\"}}\n"
+            ),
+        ] {
+            assert!(
+                matches!(
+                    exited_agent(&payload, "", 1),
+                    LocalOutcome::RateLimited {
+                        retry_after: Some(d),
+                        scope: LimitScope::RollingWindow,
+                        ..
+                    } if d == Duration::from_secs(20 * 60)
+                ),
+                "expected RateLimited(20m) for {payload:?}"
+            );
+        }
+
+        // Explicit `rate_limit` without valid `waitTime` still yields to `action_required`.
+        let rl_no_wait_then_action = "{\"type\":\"error\",\"errorType\":\"rate_limit\"}\n{\"type\":\"action_required\",\"status\":\"awaiting_confirmation\"}\n";
         assert!(matches!(
-            exited_agent(&updated, "", 1),
+            exited_agent(rl_no_wait_then_action, "", 1),
             LocalOutcome::RateLimited {
-                retry_after: Some(d),
+                retry_after: None,
                 scope: LimitScope::RollingWindow,
-                ..
-            } if d == Duration::from_secs(20 * 60)
+                ref reason,
+            } if reason == PAID_CREDITS_CONFIRMATION_REASON
         ));
 
         // Later anchored `BillingCycle` error (without `errorType`) may supersede `rate_limit`.
