@@ -257,8 +257,8 @@ pub enum AttemptDisposition {
     /// Terminal no-op for this SHA (e.g., `NO_REVIEWABLE_FILES`, `NO_REVIEW_NEEDED`).
     /// No cascade, refund.
     NoOp { reason: String },
-    /// Provider cannot review this PR (e.g., `AUTHOR_NOT_COVERED`).
-    /// Cascade, no breaker, refund.
+    /// Provider cannot review this PR (e.g., `AUTHOR_NOT_COVERED`,
+    /// `OPEN_SOURCE_LINE_LIMIT_EXCEEDED`). Cascade, no breaker, refund.
     Ineligible { reason: String },
     /// Definite provider-side transient error (`BILLING_CHECK_UNAVAILABLE`,
     /// internal `FAILED`, vendor `CANCELLED`). Cascade, no breaker, refund.
@@ -1265,7 +1265,7 @@ pub(crate) async fn trigger_mention_comment(
     }
 }
 
-/// Evaluates one check run for a comment-only PR bot (`coderabbit`, `cubic`).
+/// Evaluates one check run for a comment-only PR bot (`coderabbit`, `cubic`, `sourcery`).
 ///
 /// Checks anchored `rate_limit_headers` against `name`/`output_title` **before**
 /// `conclusion == "success"` (never inspecting `output_summary`). Accepts

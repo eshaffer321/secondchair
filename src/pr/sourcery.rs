@@ -3,32 +3,38 @@
 //! Triggers reviews by posting `mention_command` with a `secondchair:v1` marker
 //! on line 2 via [`crate::github::GitHubWriteClient::create_issue_comment`], and
 //! probes strictly against declared `issue_comments`, `pull_reviews`, and
-//! `commit_statuses` (`check_runs: false`, `remote_poll: false`) using
-//! [`crate::pr::probe_helpers`].
+//! `check_runs` (`commit_statuses: false`, `remote_poll: false`) using
+//! [`crate::pr::evaluate_comment_bot_check_run`] and [`crate::pr::probe_helpers`].
 //!
-//! # Provisional defaults and templates (M0.8 — `UNVERIFIED`)
+//! # Verified transport vs. provisional templates (M0.8)
 //!
-//! Milestone 0 empirical item `M0.8` in
-//! `docs/design/06-roadmap-and-verification.md` §1 (and the live verification
-//! ledger in `docs/design/05-adrs-and-open-questions.md` §3) remains
-//! `UNVERIFIED`. The default `mention_command`, `bot_login`, `status_context`,
-//! and anchored rate-limit / benign-noop prefixes below are provisional and must
-//! be calibrated once real `M0.8` sandbox fixtures are captured. All provisional
-//! quota templates emit [`LimitScope::RollingWindow`] with reason
+//! Live capture from `eshaffer321/itemize` PR #342 (`a23dc9a`, `2e8b7bc`;
+//! sanitized under `tests/fixtures/sourcery/`) verified that Sourcery reports
+//! on `check_runs` (`app.slug = "sourcery-ai"`, `name = "Sourcery review"`)
+//! with empty `commit_statuses`, and emits its 2,500-line OSS skip as
+//! `conclusion = "skipped"` with `output.title = "⏭️ Skipped"` and the skip
+//! template on line 1 of `output.summary` (and on line 1 of a one-time issue
+//! comment on `a23dc9a`, not re-posted on `2e8b7bc`).
+//!
+//! Other `M0.8` outcomes (normal `success`, `failure`, and rate-limit / quota
+//! templates) remain `UNVERIFIED` in
+//! `docs/design/05-adrs-and-open-questions.md` §3 and
+//! `docs/design/06-roadmap-and-verification.md` §1. All provisional quota
+//! templates emit [`LimitScope::RollingWindow`] with reason
 //! `"review_rate_limited"` to avoid risking a multi-week false
 //! [`LimitScope::BillingCycle`] lockout before exact monthly-limit wording is
-//! captured in `M0.8`.
+//! captured.
 //!
-//! # Unrecognized `failure` commit-status handling
+//! # Scoped OSS line-limit skip classification (ADR-013)
 //!
-//! On `GhCommitStatus` entries with `state == "failure"` or `"error"`, anchored
-//! quota templates map to `QuotaDenied` and anchored benign-skip templates map
-//! to `NoOp` (matching `coderabbit` / `cubic` conventions); unrecognized
-//! `"error"` maps to `TransientFailure`. An unrecognized `failure` status
-//! without quota or benign-skip text is **ignored** (rather than emitting
-//! terminal `NoOp`) so a companion PR review or anchored quota comment can
-//! settle cleanly, and otherwise timeout cascades safely to the next provider
-//! instead of halting on a false terminal `NoOp`.
+//! Shared `probe_helpers::check_run_matched_header` never inspects
+//! `output_summary`. Solely inside this adapter, when
+//! `evaluate_comment_bot_check_run` returns `None`, `matches_check_run` passes,
+//! `status` is `"completed"`, and `conclusion` is `"skipped"` or `"neutral"`,
+//! line 1 of `output_summary` (or line 1 of a matching bot issue comment) is
+//! matched with a linear ASCII parser (no regex) strictly to emit
+//! [`AttemptDisposition::Ineligible`] with reason
+//! `"OPEN_SOURCE_LINE_LIMIT_EXCEEDED"` — never `QuotaDenied` or `Succeeded`.
 
 use std::fmt;
 
@@ -37,15 +43,15 @@ use async_trait::async_trait;
 use crate::error::ValidationError;
 use crate::pr::duration::parse_human_duration;
 use crate::pr::probe_helpers::{
-    RankedSignal, SignalSource, comment_signal_timestamp, commit_status_description_matches_any,
-    commit_status_matched_description, commit_status_signal_timestamp,
-    issue_comment_matched_first_line, matches_commit_status, matches_issue_comment,
-    matches_pull_review, review_signal_timestamp, select_winning_verdict,
+    RankedSignal, SignalSource, check_run_signal_timestamp, comment_signal_timestamp,
+    first_non_empty_line, issue_comment_matched_first_line, matches_check_run,
+    matches_issue_comment, matches_pull_review, review_signal_timestamp, select_winning_verdict,
 };
 use crate::pr::state::PendingReceipt;
 use crate::pr::{
     AttemptDisposition, EvidenceRequirements, PrAdapter, PrDispatchContext, PrEvidence, PrRuntime,
-    ProbeVerdict, TriggerResult, trigger_mention_comment, validate_single_line_field,
+    ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, trigger_mention_comment,
+    validate_single_line_field,
 };
 use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
 
@@ -53,7 +59,7 @@ use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
 /// provisional/`UNVERIFIED` pending `M0.8`).
 pub const DEFAULT_SOURCERY_MENTION_COMMAND: &str = "@sourcery-ai review";
 
-/// Default Sourcery GitHub bot login (provisional/`UNVERIFIED` pending `M0.8`; `02 §4`).
+/// Default Sourcery GitHub bot login (verified from PR #342 comment payload; `M0.8`, `02 §4`).
 pub const DEFAULT_SOURCERY_BOT_LOGIN: &str = "sourcery-ai[bot]";
 
 /// Default Sourcery GitHub App slug (verified from PR #342 check runs; `M0.8`, `02 §4`).
@@ -65,9 +71,15 @@ pub const DEFAULT_SOURCERY_CHECK_NAME: &str = "Sourcery review";
 /// Legacy default Sourcery commit-status context (deprecated compatibility field; `02 §4`).
 pub const DEFAULT_SOURCERY_STATUS_CONTEXT: &str = "Sourcery review";
 
-/// Provisional anchored commit-status `description` prefixes for rate-limited
-/// or quota-exhausted Sourcery runs (`UNVERIFIED` pending `M0.8`).
-const PROVISIONAL_RATE_LIMIT_STATUS_PREFIXES: &[&str] = &[
+/// Allowlisted `Ineligible` reason emitted for Sourcery's per-PR OSS line-limit skip.
+const OSS_LINE_LIMIT_EXCEEDED_REASON: &str = "OPEN_SOURCE_LINE_LIMIT_EXCEEDED";
+
+/// Provisional anchored check-run `name` / `output_title` prefixes for
+/// rate-limited or quota-exhausted Sourcery runs (`UNVERIFIED` pending `M0.8`).
+///
+/// Checked **before** `conclusion == "success"` in case Sourcery reports a
+/// passing rate-limited check. Never inspects `output_summary`.
+const PROVISIONAL_RATE_LIMIT_CHECK_HEADERS: &[&str] = &[
     "Review rate limited",
     "Rate limit exceeded",
     "Rate limit reached",
@@ -77,12 +89,12 @@ const PROVISIONAL_RATE_LIMIT_STATUS_PREFIXES: &[&str] = &[
     "Too many reviews",
 ];
 
-/// Provisional anchored commit-status `description` prefixes for benign
-/// skipped Sourcery runs (`UNVERIFIED` pending `M0.8`).
+/// Provisional anchored check-run `name` / `output_title` prefixes for benign
+/// `skipped` / `neutral` Sourcery runs (`UNVERIFIED` pending `M0.8`).
 ///
-/// Mirrors `cubic.rs` conventions: bare `"Skipped"` is intentionally excluded
-/// so ambiguous failures are not prematurely marked terminal `NoOp`.
-const PROVISIONAL_BENIGN_NOOP_STATUS_PREFIXES: &[&str] = &[
+/// Bare `"Skipped"` is intentionally excluded because PR #342 uses
+/// `output.title = "⏭️ Skipped"` for the OSS line-limit skip.
+const PROVISIONAL_BENIGN_NOOP_CHECK_HEADERS: &[&str] = &[
     "Review skipped",
     "No reviewable changes",
     "No reviewable files",
@@ -100,6 +112,50 @@ const PROVISIONAL_RATE_LIMIT_COMMENT_PREFIXES: &[&str] = &[
     "Quota exceeded",
     "Too many reviews",
 ];
+
+/// Returns `true` when `s` is non-empty, contains only ASCII digits and commas,
+/// and includes at least one ASCII digit.
+fn is_ascii_grouped_number(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit() || b == b',')
+        && s.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// Linear, regex-free matcher for Sourcery's anchored OSS line-limit skip line:
+/// `"Sorry @<handle>, your pull request changes <N> lines, which is over the Open Source limit of <M> lines."`
+///
+/// Inspects only `first_non_empty_line(text)` trimmed of `\r`/whitespace so
+/// trailing links and subsequent `<!-- <agent_instructions> ... -->` lines are
+/// ignored and cannot spoof the verdict.
+fn matches_oss_line_limit_skip(text: &str) -> bool {
+    const PREFIX: &str = "Sorry @";
+    const AFTER_HANDLE: &str = ", your pull request changes ";
+    const BETWEEN_COUNTS: &str = " lines, which is over the Open Source limit of ";
+    const SUFFIX: &str = " lines.";
+
+    let Some(line) = first_non_empty_line(text) else {
+        return false;
+    };
+    let Some(rest) = line.strip_prefix(PREFIX) else {
+        return false;
+    };
+    let Some((handle, rest)) = rest.split_once(AFTER_HANDLE) else {
+        return false;
+    };
+    if handle.is_empty() || !handle.bytes().all(|b| b.is_ascii_graphic()) {
+        return false;
+    }
+    let Some((changed, rest)) = rest.split_once(BETWEEN_COUNTS) else {
+        return false;
+    };
+    if !is_ascii_grouped_number(changed) {
+        return false;
+    }
+    let Some((limit, _trailing)) = rest.split_once(SUFFIX) else {
+        return false;
+    };
+    is_ascii_grouped_number(limit)
+}
 
 /// Struct-driven configuration for [`SourceryAdapter`] (`02 §4`, `04 §3.3`).
 ///
@@ -180,7 +236,7 @@ impl SourceryAdapter {
         })
     }
 
-    /// Creates a [`SourceryAdapter`] using the provisional `04 §3.3` defaults.
+    /// Creates a [`SourceryAdapter`] using the `04 §3.3` defaults.
     #[must_use]
     pub fn with_defaults(name: ProviderName) -> Self {
         Self {
@@ -211,12 +267,17 @@ impl PrAdapter for SourceryAdapter {
     }
 
     fn evidence_requirements(&self, _receipt: &PendingReceipt) -> EvidenceRequirements {
+        // Note (M0.8 calibration): `check_name_filter: Some(config.check_name)`
+        // matches the verified `"Sourcery review"` check run from PR #342. If
+        // future M0.8 captures show Sourcery emits rate-limit checks under a
+        // distinct `name` (rather than `output.title` under `check_name`),
+        // `check_name_filter` must be relaxed to `None`.
         EvidenceRequirements {
             issue_comments: true,
             pull_reviews: true,
-            check_runs: false,
-            check_name_filter: None,
-            commit_statuses: true,
+            check_runs: true,
+            check_name_filter: Some(self.config.check_name.clone()),
+            commit_statuses: false,
             remote_poll: false,
         }
     }
@@ -228,69 +289,42 @@ impl PrAdapter for SourceryAdapter {
     fn probe(&self, receipt: &PendingReceipt, evidence: &PrEvidence) -> ProbeVerdict {
         let mut signals = Vec::new();
 
-        if let Some(page) = &evidence.commit_statuses {
-            for status in &page.items {
-                if !matches_commit_status(
-                    status,
+        if let Some(page) = &evidence.check_runs {
+            for run in &page.items {
+                if let Some(sig) = evaluate_comment_bot_check_run(
+                    run,
                     receipt,
-                    &self.config.bot_login,
-                    &self.config.status_context,
+                    &self.config.app_slug,
+                    &self.config.check_name,
+                    PROVISIONAL_RATE_LIMIT_CHECK_HEADERS,
+                    PROVISIONAL_BENIGN_NOOP_CHECK_HEADERS,
                 ) {
-                    continue;
-                }
-
-                // Note (M0.8 calibration): verify whether Sourcery ever reports
-                // a rate-limited status under `state = "success"` rather than
-                // `"failure"` / `"error"`.
-                let verdict = if status.state.eq_ignore_ascii_case("pending") {
-                    ProbeVerdict::InProgress {
-                        evidence: "commit_status_pending".to_owned(),
-                    }
-                } else if status.state.eq_ignore_ascii_case("success") {
-                    ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
-                        evidence: "commit_status_success".to_owned(),
-                        billable_credits: None,
+                    signals.push(sig);
+                } else if matches_check_run(
+                    run,
+                    receipt,
+                    &self.config.app_slug,
+                    &self.config.check_name,
+                ) && run.status.eq_ignore_ascii_case("completed")
+                    && run.conclusion.as_deref().is_some_and(|c| {
+                        c.eq_ignore_ascii_case("skipped") || c.eq_ignore_ascii_case("neutral")
                     })
-                } else if status.state.eq_ignore_ascii_case("failure")
-                    || status.state.eq_ignore_ascii_case("error")
+                    && run
+                        .output_summary
+                        .as_deref()
+                        .is_some_and(matches_oss_line_limit_skip)
                 {
-                    if let Some(desc) = commit_status_matched_description(
-                        status,
-                        PROVISIONAL_RATE_LIMIT_STATUS_PREFIXES,
-                    ) {
-                        ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                            retry_after: parse_human_duration(desc),
-                            scope: LimitScope::RollingWindow,
-                            reason: "review_rate_limited".to_owned(),
-                        })
-                    } else if commit_status_description_matches_any(
-                        status,
-                        PROVISIONAL_BENIGN_NOOP_STATUS_PREFIXES,
-                    ) {
-                        ProbeVerdict::Resolved(AttemptDisposition::NoOp {
-                            reason: "no_op".to_owned(),
-                        })
-                    } else if status.state.eq_ignore_ascii_case("error") {
-                        ProbeVerdict::Resolved(AttemptDisposition::TransientFailure {
-                            reason: "transient_failure".to_owned(),
-                        })
-                    } else {
-                        // Unrecognized `failure` without quota or benign-skip text
-                        // is ignored (not terminal `NoOp`) so a companion PR review
-                        // or quota comment can settle cleanly, and otherwise timeout
-                        // cascades safely to the next provider.
-                        continue;
-                    }
-                } else {
-                    continue;
-                };
-
-                signals.push(RankedSignal {
-                    source: SignalSource::CommitStatus,
-                    id: status.id,
-                    timestamp: Some(commit_status_signal_timestamp(status)),
-                    verdict,
-                });
+                    // Scoped strictly to Sourcery `completed` `skipped`/`neutral`
+                    // runs: never emits `QuotaDenied` or `Succeeded` from `output_summary`.
+                    signals.push(RankedSignal {
+                        source: SignalSource::CheckRun,
+                        id: run.id,
+                        timestamp: check_run_signal_timestamp(run),
+                        verdict: ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
+                            reason: OSS_LINE_LIMIT_EXCEEDED_REASON.to_owned(),
+                        }),
+                    });
+                }
             }
         }
 
@@ -311,6 +345,15 @@ impl PrAdapter for SourceryAdapter {
                             retry_after: parse_human_duration(line),
                             scope: LimitScope::RollingWindow,
                             reason: "review_rate_limited".to_owned(),
+                        }),
+                    });
+                } else if matches_oss_line_limit_skip(&comment.body) {
+                    signals.push(RankedSignal {
+                        source: SignalSource::IssueComment,
+                        id: comment.id,
+                        timestamp: Some(comment_signal_timestamp(comment)),
+                        verdict: ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
+                            reason: OSS_LINE_LIMIT_EXCEEDED_REASON.to_owned(),
                         }),
                     });
                 }
@@ -353,7 +396,7 @@ mod tests {
     use crate::env::test_support::MapEnv;
     use crate::error::GitHubError;
     use crate::github::{
-        GhActionsVariable, GhActor, GhAuthenticatedUser, GhCheckRun, GhCommitStatus,
+        GhActionsVariable, GhActor, GhApp, GhAuthenticatedUser, GhCheckRun, GhCommitStatus,
         GhIssueComment, GhPullRequest, GhPullReview, GitHubReadClient, GitHubWriteClient,
         MAX_MARKER_ATTEMPT,
     };
@@ -416,41 +459,53 @@ mod tests {
                 items: Vec::new(),
                 truncated: false,
             }),
-            check_runs: None,
-            commit_statuses: Some(PagedResult {
+            check_runs: Some(PagedResult {
                 items: Vec::new(),
                 truncated: false,
             }),
+            commit_statuses: None,
             remote_poll: RemotePollState::NotRequested,
         }
     }
 
     fn bot_actor(login: &str) -> GhActor {
         GhActor {
-            id: 3,
+            id: 58_596_630,
             login: login.to_owned(),
             user_type: "Bot".to_owned(),
         }
     }
 
-    fn status_entry(
+    fn sourcery_app() -> GhApp {
+        GhApp {
+            id: 48_477,
+            slug: DEFAULT_SOURCERY_APP_SLUG.to_owned(),
+        }
+    }
+
+    struct CheckRunSpec<'a> {
         id: u64,
         head: CommitSha,
-        state: &str,
-        context: &str,
-        description: Option<&str>,
-        ts: DateTime<Utc>,
-        creator: Option<GhActor>,
-    ) -> GhCommitStatus {
-        GhCommitStatus {
-            id,
-            sha: head,
-            state: state.to_owned(),
-            context: context.to_owned(),
-            description: description.map(str::to_owned),
-            created_at: ts,
-            updated_at: ts,
-            creator,
+        status: &'a str,
+        conclusion: Option<&'a str>,
+        title: Option<&'a str>,
+        summary: Option<&'a str>,
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+    }
+
+    fn check_run_entry(spec: CheckRunSpec<'_>) -> GhCheckRun {
+        GhCheckRun {
+            id: spec.id,
+            name: DEFAULT_SOURCERY_CHECK_NAME.to_owned(),
+            head_sha: spec.head,
+            status: spec.status.to_owned(),
+            conclusion: spec.conclusion.map(str::to_owned),
+            started_at: spec.started_at,
+            completed_at: spec.completed_at,
+            output_title: spec.title.map(str::to_owned),
+            output_summary: spec.summary.map(str::to_owned),
+            app: Some(sourcery_app()),
         }
     }
 
@@ -590,9 +645,9 @@ mod tests {
             EvidenceRequirements {
                 issue_comments: true,
                 pull_reviews: true,
-                check_runs: false,
-                check_name_filter: None,
-                commit_statuses: true,
+                check_runs: true,
+                check_name_filter: Some(DEFAULT_SOURCERY_CHECK_NAME.to_owned()),
+                commit_statuses: false,
                 remote_poll: false,
             }
         );
@@ -808,72 +863,73 @@ mod tests {
     }
 
     #[test]
-    fn probe_maps_commit_statuses_comments_reviews_and_ties() {
+    fn probe_maps_check_runs_comments_reviews_and_ties() {
         let adapter = SourceryAdapter::with_defaults(pname("sourcery"));
         let t0 = utc(12, 0, 0);
         let t1 = utc(12, 0, 10);
         let receipt = sample_receipt(t0);
 
-        // `pending` -> InProgress("commit_status_pending").
+        // `queued` / `in_progress` -> InProgress.
         let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses
+        ev.check_runs
             .as_mut()
             .unwrap()
             .items
-            .push(status_entry(
-                1,
-                receipt.sha.clone(),
-                "pending",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Reviewing PR"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ));
+            .push(check_run_entry(CheckRunSpec {
+                id: 1,
+                head: receipt.sha.clone(),
+                status: "queued",
+                conclusion: None,
+                title: None,
+                summary: None,
+                started_at: None,
+                completed_at: None,
+            }));
         assert_eq!(
             adapter.probe(&receipt, &ev),
             ProbeVerdict::InProgress {
-                evidence: "commit_status_pending".to_owned(),
+                evidence: "check_run_queued".to_owned(),
             }
         );
 
-        // `success` -> Succeeded("commit_status_success").
         let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses
+        ev.check_runs
             .as_mut()
             .unwrap()
             .items
-            .push(status_entry(
-                2,
-                receipt.sha.clone(),
-                "success",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Review completed"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ));
+            .push(check_run_entry(CheckRunSpec {
+                id: 2,
+                head: receipt.sha.clone(),
+                status: "in_progress",
+                conclusion: None,
+                title: Some("Reviewing"),
+                summary: None,
+                started_at: Some(t1),
+                completed_at: None,
+            }));
         assert_eq!(
             adapter.probe(&receipt, &ev),
-            ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
-                evidence: "commit_status_success".to_owned(),
-                billable_credits: None,
-            })
+            ProbeVerdict::InProgress {
+                evidence: "check_run_in_progress".to_owned(),
+            }
         );
 
-        // `failure` with anchored quota template + duration clamped to 24h.
+        // Passing check run with anchored rate-limit title beats `conclusion == "success"`.
         let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses
+        ev.check_runs
             .as_mut()
             .unwrap()
             .items
-            .push(status_entry(
-                3,
-                receipt.sha.clone(),
-                "failure",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Monthly review limit reached — retry in 48 hours"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ));
+            .push(check_run_entry(CheckRunSpec {
+                id: 3,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("success"),
+                title: Some("Monthly review limit reached — retry in 48 hours"),
+                summary: Some("wait 2 minutes"),
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
         assert_eq!(
             adapter.probe(&receipt, &ev),
             ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
@@ -883,84 +939,21 @@ mod tests {
             })
         );
 
-        // `failure` with anchored quota template and no duration -> retry_after: None.
+        // Distinct rate-limit check `name` from authentic app slug is recognized.
         let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses
-            .as_mut()
-            .unwrap()
-            .items
-            .push(status_entry(
-                3,
-                receipt.sha.clone(),
-                "failure",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Quota exceeded"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ));
-        assert_eq!(
-            adapter.probe(&receipt, &ev),
-            ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                retry_after: None,
-                scope: LimitScope::RollingWindow,
-                reason: "review_rate_limited".to_owned(),
+        ev.check_runs.as_mut().unwrap().items.push(GhCheckRun {
+            name: "Rate limit exceeded".to_owned(),
+            ..check_run_entry(CheckRunSpec {
+                id: 4,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("success"),
+                title: Some("Rate limit exceeded: retry in 15m"),
+                summary: Some("wait 24 hours"),
+                started_at: Some(t0),
+                completed_at: Some(t1),
             })
-        );
-
-        // `failure` with anchored benign-skip template -> NoOp.
-        let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses
-            .as_mut()
-            .unwrap()
-            .items
-            .push(status_entry(
-                4,
-                receipt.sha.clone(),
-                "failure",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Review skipped: no reviewable files"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ));
-        assert_eq!(
-            adapter.probe(&receipt, &ev),
-            ProbeVerdict::Resolved(AttemptDisposition::NoOp {
-                reason: "no_op".to_owned(),
-            })
-        );
-
-        // Unrecognized `failure` without quota or benign-skip text is ignored (safe cascade).
-        let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses
-            .as_mut()
-            .unwrap()
-            .items
-            .push(status_entry(
-                5,
-                receipt.sha.clone(),
-                "failure",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Skipped"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ));
-        assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
-
-        // `error` with anchored quota template -> QuotaDenied.
-        let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses
-            .as_mut()
-            .unwrap()
-            .items
-            .push(status_entry(
-                6,
-                receipt.sha.clone(),
-                "error",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Rate limit exceeded; retry in 15m"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ));
+        });
         assert_eq!(
             adapter.probe(&receipt, &ev),
             ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
@@ -970,89 +963,143 @@ mod tests {
             })
         );
 
-        // `error` without quota or benign-skip text -> TransientFailure.
+        // Rate-limit text only inside `output_summary` stays Succeeded.
         let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses
+        ev.check_runs
             .as_mut()
             .unwrap()
             .items
-            .push(status_entry(
-                7,
-                receipt.sha.clone(),
-                "error",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Unexpected error while running review"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ));
+            .push(check_run_entry(CheckRunSpec {
+                id: 5,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("success"),
+                title: Some("Review completed"),
+                summary: Some("Rate limit exceeded — wait 24 hours"),
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
         assert_eq!(
             adapter.probe(&receipt, &ev),
-            ProbeVerdict::Resolved(AttemptDisposition::TransientFailure {
-                reason: "transient_failure".to_owned(),
+            ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
+                evidence: "check_run_success".to_owned(),
+                billable_credits: None,
             })
         );
 
-        // Wrong context, wrong sha, spoofed creator (User type or wrong login) ignored.
+        // Benign-skip header -> NoOp; bare "⏭️ Skipped" without OSS summary -> Waiting.
         let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses.as_mut().unwrap().items.extend([
-            status_entry(
-                10,
-                receipt.sha.clone(),
-                "success",
-                "sourcery review", // exact match required
-                Some("ok"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ),
-            status_entry(
-                11,
-                sha('f'),
-                "success",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("ok"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ),
-            status_entry(
-                12,
-                receipt.sha.clone(),
-                "success",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("ok"),
-                t1,
-                Some(GhActor {
-                    id: 99,
-                    login: DEFAULT_SOURCERY_BOT_LOGIN.to_owned(),
-                    user_type: "User".to_owned(),
-                }),
-            ),
-            status_entry(
-                13,
-                receipt.sha.clone(),
-                "failure",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Quota exceeded — wait 2 hours"),
-                t1,
-                Some(bot_actor("evil[bot]")),
-            ),
-        ]);
-        assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
-
-        // Exact-second cross-endpoint tie: quota comment (lower id) beats success status (higher id).
-        let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses
+        ev.check_runs
             .as_mut()
             .unwrap()
             .items
-            .push(status_entry(
-                999_999,
-                receipt.sha.clone(),
-                "success",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Review completed"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ));
+            .push(check_run_entry(CheckRunSpec {
+                id: 6,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("skipped"),
+                title: Some("Review skipped: no reviewable files"),
+                summary: None,
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
+        assert_eq!(
+            adapter.probe(&receipt, &ev),
+            ProbeVerdict::Resolved(AttemptDisposition::NoOp {
+                reason: "no_op".to_owned(),
+            })
+        );
+
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 7,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("skipped"),
+                title: Some("⏭️ Skipped"),
+                summary: Some("Skipped for an unrecognized reason."),
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
+        assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
+
+        // `cancelled` -> TransientFailure; unrecognized `failure` -> ignored.
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 8,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("cancelled"),
+                title: None,
+                summary: None,
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
+        assert_eq!(
+            adapter.probe(&receipt, &ev),
+            ProbeVerdict::Resolved(AttemptDisposition::TransientFailure {
+                reason: "check_run_cancelled".to_owned(),
+            })
+        );
+
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 9,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("failure"),
+                title: Some("Internal error"),
+                summary: None,
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
+        assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
+
+        // Even if `commit_statuses` is populated, Sourcery ignores it completely.
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.commit_statuses = Some(PagedResult {
+            items: vec![GhCommitStatus {
+                id: 1,
+                sha: receipt.sha.clone(),
+                state: "success".to_owned(),
+                context: DEFAULT_SOURCERY_STATUS_CONTEXT.to_owned(),
+                description: Some("Review completed".to_owned()),
+                created_at: t1,
+                updated_at: t1,
+                creator: Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
+            }],
+            truncated: false,
+        });
+        assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
+
+        // Exact-second cross-endpoint tie: quota comment (lower id) beats success check run (higher id).
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 999_999,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("success"),
+                title: Some("Review completed"),
+                summary: None,
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
         ev.issue_comments
             .as_mut()
             .unwrap()
@@ -1125,68 +1172,338 @@ mod tests {
     }
 
     #[test]
-    fn probe_same_endpoint_tie_prefers_highest_status_id() {
+    fn probe_same_endpoint_tie_prefers_highest_check_run_id() {
         let adapter = SourceryAdapter::with_defaults(pname("sourcery"));
         let t0 = utc(12, 0, 0);
         let t1 = utc(12, 0, 10);
         let receipt = sample_receipt(t0);
 
         let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses.as_mut().unwrap().items.extend([
-            status_entry(
-                10,
-                receipt.sha.clone(),
-                "pending",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Running"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ),
-            status_entry(
-                11,
-                receipt.sha.clone(),
-                "success",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Done"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ),
+        ev.check_runs.as_mut().unwrap().items.extend([
+            check_run_entry(CheckRunSpec {
+                id: 10,
+                head: receipt.sha.clone(),
+                status: "in_progress",
+                conclusion: None,
+                title: Some("Running"),
+                summary: None,
+                started_at: Some(t1),
+                completed_at: None,
+            }),
+            check_run_entry(CheckRunSpec {
+                id: 11,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("success"),
+                title: Some("Done"),
+                summary: None,
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }),
         ]);
         assert_eq!(
             adapter.probe(&receipt, &ev),
             ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
-                evidence: "commit_status_success".to_owned(),
+                evidence: "check_run_success".to_owned(),
                 billable_credits: None,
             })
         );
 
-        // Even if the newer status ID is `pending`, same-endpoint tie prefers newest ID.
+        // Even if the newer check-run ID is `in_progress`, same-endpoint tie prefers newest ID.
         let mut ev = empty_evidence(receipt.sha.clone(), t1);
-        ev.commit_statuses.as_mut().unwrap().items.extend([
-            status_entry(
-                20,
-                receipt.sha.clone(),
-                "failure",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Rate limit exceeded — wait 10m"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ),
-            status_entry(
-                21,
-                receipt.sha.clone(),
-                "pending",
-                DEFAULT_SOURCERY_STATUS_CONTEXT,
-                Some("Retrying"),
-                t1,
-                Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
-            ),
+        ev.check_runs.as_mut().unwrap().items.extend([
+            check_run_entry(CheckRunSpec {
+                id: 20,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("success"),
+                title: Some("Rate limit exceeded — wait 10m"),
+                summary: None,
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }),
+            check_run_entry(CheckRunSpec {
+                id: 21,
+                head: receipt.sha.clone(),
+                status: "in_progress",
+                conclusion: None,
+                title: Some("Retrying"),
+                summary: None,
+                started_at: Some(t1),
+                completed_at: None,
+            }),
         ]);
         assert_eq!(
             adapter.probe(&receipt, &ev),
             ProbeVerdict::InProgress {
-                evidence: "commit_status_pending".to_owned(),
+                evidence: "check_run_in_progress".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn probe_matches_oss_line_limit_skip_and_rejects_spoofing_and_malformed_lines() {
+        let adapter = SourceryAdapter::with_defaults(pname("sourcery"));
+        let t0 = utc(12, 0, 0);
+        let t1 = utc(12, 0, 10);
+        let receipt = sample_receipt(t0);
+        let expected = ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
+            reason: OSS_LINE_LIMIT_EXCEEDED_REASON.to_owned(),
+        });
+
+        // Numeric, whitespace, and trailing-comment variants match on both `skipped` and `neutral`.
+        for (conclusion, summary) in [
+            (
+                "skipped",
+                "Sorry @<user>, your pull request changes 2,691 lines, which is over the Open Source limit of 2,500 lines. [Choose a plan](https://app.sourcery.ai/dashboard/billing?owner=<owner>)\n\n<!--\n<agent_instructions>\nSourcery did not review.\n</agent_instructions>\n-->",
+            ),
+            (
+                "skipped",
+                "Sorry @alice, your pull request changes 2501 lines, which is over the Open Source limit of 2,500 lines.",
+            ),
+            (
+                "neutral",
+                "\r\n   \r\n  Sorry @dev-user_1, your pull request changes 12,345 lines, which is over the Open Source limit of 10,000 lines.\r\nDetails",
+            ),
+        ] {
+            let mut ev = empty_evidence(receipt.sha.clone(), t1);
+            ev.check_runs
+                .as_mut()
+                .unwrap()
+                .items
+                .push(check_run_entry(CheckRunSpec {
+                    id: 100,
+                    head: receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some(conclusion),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(summary),
+                    started_at: Some(t0),
+                    completed_at: Some(t1),
+                }));
+            assert_eq!(adapter.probe(&receipt, &ev), expected, "summary: {summary}");
+        }
+
+        // Exact allowlisted reason survives sanitized(), Debug, and JSON.
+        let disp = AttemptDisposition::Ineligible {
+            reason: OSS_LINE_LIMIT_EXCEEDED_REASON.to_owned(),
+        };
+        assert_eq!(disp.sanitized(), disp);
+        assert!(format!("{disp:?}").contains(OSS_LINE_LIMIT_EXCEEDED_REASON));
+        assert!(
+            serde_json::to_string(&disp)
+                .unwrap()
+                .contains(OSS_LINE_LIMIT_EXCEEDED_REASON)
+        );
+
+        // Benign header takes precedence over `output_summary`.
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 101,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("skipped"),
+                title: Some("Review skipped: no reviewable files"),
+                summary: Some(
+                    "Sorry @alice, your pull request changes 2,691 lines, which is over the Open Source limit of 2,500 lines.",
+                ),
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
+        assert_eq!(
+            adapter.probe(&receipt, &ev),
+            ProbeVerdict::Resolved(AttemptDisposition::NoOp {
+                reason: "no_op".to_owned(),
+            })
+        );
+
+        // `success` and `failure` never classify `output_summary` as `Ineligible`.
+        let skip_line = "Sorry @alice, your pull request changes 2,691 lines, which is over the Open Source limit of 2,500 lines.";
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 102,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("success"),
+                title: Some("Review completed"),
+                summary: Some(skip_line),
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
+        assert_eq!(
+            adapter.probe(&receipt, &ev),
+            ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
+                evidence: "check_run_success".to_owned(),
+                billable_credits: None,
+            })
+        );
+
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 103,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("failure"),
+                title: Some("⏭️ Skipped"),
+                summary: Some(skip_line),
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
+        assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
+
+        // Wrong app.slug, app: None, wrong name, and wrong SHA are rejected.
+        for bad_run in [
+            GhCheckRun {
+                app: Some(GhApp {
+                    id: 999,
+                    slug: "evil-app".to_owned(),
+                }),
+                ..check_run_entry(CheckRunSpec {
+                    id: 104,
+                    head: receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some("skipped"),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(skip_line),
+                    started_at: Some(t0),
+                    completed_at: Some(t1),
+                })
+            },
+            GhCheckRun {
+                app: None,
+                ..check_run_entry(CheckRunSpec {
+                    id: 105,
+                    head: receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some("skipped"),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(skip_line),
+                    started_at: Some(t0),
+                    completed_at: Some(t1),
+                })
+            },
+            GhCheckRun {
+                name: "Other review".to_owned(),
+                ..check_run_entry(CheckRunSpec {
+                    id: 106,
+                    head: receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some("skipped"),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(skip_line),
+                    started_at: Some(t0),
+                    completed_at: Some(t1),
+                })
+            },
+            check_run_entry(CheckRunSpec {
+                id: 107,
+                head: sha('f'),
+                status: "completed",
+                conclusion: Some("skipped"),
+                title: Some("⏭️ Skipped"),
+                summary: Some(skip_line),
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }),
+        ] {
+            let mut ev = empty_evidence(receipt.sha.clone(), t1);
+            ev.check_runs.as_mut().unwrap().items.push(bad_run);
+            assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
+        }
+
+        // Line-2+, embedded agent_instructions, and malformed strings are rejected.
+        for bad_text in [
+            format!("Summary\n{skip_line}"),
+            format!("<!--\n<agent_instructions>\n{skip_line}\n</agent_instructions>\n-->"),
+            format!("Note: {skip_line}"),
+            "Sorry alice, your pull request changes 2,691 lines, which is over the Open Source limit of 2,500 lines.".to_owned(),
+            "Sorry @, your pull request changes 2,691 lines, which is over the Open Source limit of 2,500 lines.".to_owned(),
+            "Sorry @alice bob, your pull request changes 2,691 lines, which is over the Open Source limit of 2,500 lines.".to_owned(),
+            "Sorry @alíce, your pull request changes 2,691 lines, which is over the Open Source limit of 2,500 lines.".to_owned(),
+            "Sorry @alice, your pull request changes abc lines, which is over the Open Source limit of 2,500 lines.".to_owned(),
+            "Sorry @alice, your pull request changes ,, lines, which is over the Open Source limit of 2,500 lines.".to_owned(),
+            "Sorry @alice, your pull request changes 2,691 lines, which is over the Open Source limit of ,, lines.".to_owned(),
+            "Sorry @alice, your pull request changes 2,691 lines, which is over the Open Source limit of 2,500".to_owned(),
+        ] {
+            assert!(!matches_oss_line_limit_skip(&bad_text), "should reject: {bad_text}");
+            let mut ev = empty_evidence(receipt.sha.clone(), t1);
+            ev.check_runs
+                .as_mut()
+                .unwrap()
+                .items
+                .push(check_run_entry(CheckRunSpec {
+                    id: 108,
+                    head: receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some("skipped"),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(&bad_text),
+                    started_at: Some(t0),
+                    completed_at: Some(t1),
+                }));
+            assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
+        }
+
+        // Spoofed comment actors (User type, wrong login) and line-2+ comment are ignored.
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.issue_comments.as_mut().unwrap().items.extend([
+            GhIssueComment {
+                id: 201,
+                body: skip_line.to_owned(),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(GhActor {
+                    id: 1,
+                    login: DEFAULT_SOURCERY_BOT_LOGIN.to_owned(),
+                    user_type: "User".to_owned(),
+                }),
+                performed_via_github_app: None,
+            },
+            GhIssueComment {
+                id: 202,
+                body: skip_line.to_owned(),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(bot_actor("evil[bot]")),
+                performed_via_github_app: None,
+            },
+            GhIssueComment {
+                id: 203,
+                body: format!("Intro\n{skip_line}"),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
+                performed_via_github_app: None,
+            },
+        ]);
+        assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
+
+        // Authentic bot comment with OSS line-limit line 1 matches.
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(GhIssueComment {
+                id: 204,
+                body: skip_line.to_owned(),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
+                performed_via_github_app: None,
+            });
+        assert_eq!(adapter.probe(&receipt, &ev), expected);
     }
 }

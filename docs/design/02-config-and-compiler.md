@@ -127,7 +127,9 @@ cooldown_minutes_fallback = 60
 # name = "sourcery"
 # kind = "sourcery"                     # comment-only (@sourcery-ai review)
 # enabled = false
-# status_context = "Sourcery review"
+# app_slug = "sourcery-ai"
+# check_name = "Sourcery review"
+# status_context = "Sourcery review"    # deprecated compatibility field
 
 # --- [v0.2 / M3] Unified config compiler sections (all inside explicit tables; additive) ---
 # [review]
@@ -172,7 +174,7 @@ Every PR variant accepts: `name: ProviderName`, `enabled: bool` (`true`), `coold
 | `coderabbit` | M1B | `mention_command` (`@coderabbitai review`), `bot_login` (`coderabbitai[bot]`), `app_slug` (`coderabbitai`), `check_name` (exact check name from M0.2; default `"CodeRabbit"`) |
 | `greptile` | M1B | `api_base_url` (`https://api.greptile.com`), `api_key_env` (`GREPTILE_API_KEY`), `repository_id`, `post_comments` (`true`), `tier` (`"base" \| "plus" \| "apex"`), `bot_login` (`greptile-apps[bot]`), `app_slug` (`greptile-apps`) |
 | `cubic` | M2 | `mention_command` (`@cubic-dev-ai review this PR`), `bot_login` (`cubic-dev-ai[bot]`), `app_slug` (`cubic-dev-ai`), `check_name` |
-| `sourcery` | M2 | `mention_command` (`@sourcery-ai review`), `bot_login` (`sourcery-ai[bot]`), `status_context` (`Sourcery review`) |
+| `sourcery` | M2 | `mention_command` (`@sourcery-ai review`), `bot_login` (`sourcery-ai[bot]`), `app_slug` (`sourcery-ai`), `check_name` (`Sourcery review`), deprecated `status_context` (`Sourcery review`, accepted quietly for compatibility) |
 
 **Key validation rules (all exit `2`):**
 * `schema_version == 1`; `state.variable_name` matches `^[A-Z_][A-Z0-9_]*$` and does not start with `GITHUB_`; `max_bytes` in `8192..=48000`; `reserve_headroom_bytes < max_bytes / 4`.

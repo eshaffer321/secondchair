@@ -47,7 +47,7 @@ secondchair/
 │   │   ├── coderabbit.rs       # (M1B) Comment-only trigger (@coderabbitai review)
 │   │   ├── greptile.rs         # (M1B) REST API v1 trigger + polling + billableCredits settlement
 │   │   ├── cubic.rs            # (M2 / v0.1.1) Comment-only trigger
-│   │   └── sourcery.rs         # (M2 / v0.1.1) Comment-only trigger + commit status
+│   │   └── sourcery.rs         # (M2 / v0.1.1) Comment-only trigger + check runs
 │   ├── compiler/               # (M3 / v0.2.0) Unconditional — no Cargo feature flag
 │   │   ├── mod.rs              # VendorConfigKind, vendor_config_kind(), plan_sync(), apply_sync()
 │   │   ├── lockfile.rs         # .secondchair/sync.lock SHA-256 manifest (staged writes, manifest-last, --prune)

@@ -29,7 +29,7 @@ All figures below are **illustrative snapshots** verified on 2026-12-17 (see [05
 | `coderabbit-cli` | Local checkout | Local checkout (separate CLI/IDE bucket) | Browser OAuth locally; `--api-key` for headless. Free tier docs cite **3 reviews/hour** (one snippet cites 1/hr) | Rolling hourly **per account** (independent from Web PR bucket) |
 | `greptile` | Free for qualifying OSI non-commercial OSS | Starter: 1 active developer, 50 free credits/month (base = 1, plus = 3, apex = 10) | N/A | Monthly credit pool (**org/account-wide**; per-repo budget in v0.1) |
 | `cubic` *(M2)* | Free for public repos (fair-use) | Starter: ~20 PR reviews/month | N/A | Monthly cap (**org-wide** on Starter; per-seat paid) |
-| `sourcery` *(M2)* | Open Source: free, 10,000 lines/month | **No ongoing free tier** (14-day trial; Team 40k lines/dev/mo) | Separate CLI (usable via `command`) | Monthly reviewed lines (per org/dev) |
+| `sourcery` *(M2)* | Open Source: free, 10,000 lines/month and 2,500 lines/PR max | **No ongoing free tier** (14-day trial; Team 40k lines/dev/mo) | Separate CLI (usable via `command`) | Monthly reviewed lines (per org/dev) + per-PR OSS cap |
 | `command` | N/A | N/A | Any user-approved executable (e.g., `claude -p`) | User-defined optional caps |
 
 ## 4. Milestone Scope
