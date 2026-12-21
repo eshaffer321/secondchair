@@ -12,9 +12,15 @@
 //!   Paid credits are never auto-authorized.
 //! - Exit `2` (severity `--gate`) → [`LocalOutcome::GateFailed`] (counts as
 //!   completed; does not cascade).
-//! - Exit `1` (or other non-zero) or `type: "error"` → checked against anchored
-//!   rate-limit templates → [`LocalOutcome::RateLimited`], else
-//!   [`LocalOutcome::FailedTransient`] preserving `partial_stdout`.
+//! - Exit `1` (or other non-zero) or `type: "error"` (or `type: "complete"`
+//!   with `status: "error" | "failed"`): when `errorType` is present as a
+//!   non-blank string, `"rate_limit"` (ASCII case-insensitive) maps to
+//!   [`LocalOutcome::RateLimited`] with [`LimitScope::RollingWindow`] and
+//!   `metadata.waitTime` parsed via [`crate::duration::parse_human_duration`];
+//!   any other explicit `errorType` maps to [`LocalOutcome::FailedTransient`]
+//!   preserving `partial_stdout`. When `errorType` is absent/blank/non-string,
+//!   error fields and `stderr` are checked against anchored rate-limit
+//!   templates (ignoring `metadata.waitTime` for [`LimitScope::BillingCycle`]).
 //! - If `argv` omits `--agent`, logs a `tracing::warn!` and falls back to
 //!   exit-code handling (`0` = `Completed`, `2` = `GateFailed`, non-zero =
 //!   anchored `RateLimited` or `FailedTransient`).
@@ -26,6 +32,7 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::config::{CodeRabbitCliProfile, StdinMode};
+use crate::duration::parse_human_duration;
 use crate::local::subprocess::{
     SubprocessOutcome, SubprocessSpec, format_signal_reason, non_empty, run_subprocess,
 };
@@ -152,9 +159,27 @@ impl CodeRabbitCliAdapter {
                     reason: "coderabbit-cli requires interactive user action".to_owned(),
                 };
             }
-            Some(TerminalEvent::Error { messages }) => {
-                if let Some(scope) = match_rate_limit_in_error(&messages, &stderr) {
-                    return rate_limited_outcome(scope);
+            Some(TerminalEvent::Error {
+                error_type,
+                messages,
+                wait_time,
+            }) => {
+                match error_type.as_deref() {
+                    Some(et) => {
+                        if et.eq_ignore_ascii_case("rate_limit") {
+                            return rate_limited_outcome(LimitScope::RollingWindow, wait_time);
+                        }
+                    }
+                    None => {
+                        if let Some(scope) = match_rate_limit_in_error(&messages, &stderr) {
+                            let retry_after = if scope == LimitScope::BillingCycle {
+                                None
+                            } else {
+                                wait_time
+                            };
+                            return rate_limited_outcome(scope, retry_after);
+                        }
+                    }
                 }
                 let reason = if exit_code == 0 {
                     "coderabbit-cli emitted an error event".to_owned()
@@ -171,7 +196,7 @@ impl CodeRabbitCliAdapter {
                     && exit_code != 2
                     && let Some(scope) = match_rate_limit_lines(&stderr)
                 {
-                    return rate_limited_outcome(scope);
+                    return rate_limited_outcome(scope, None);
                 }
                 return LocalOutcome::FailedTransient {
                     reason: "coderabbit-cli emitted an unrecognized or missing complete status"
@@ -228,7 +253,7 @@ impl CodeRabbitCliAdapter {
         }
 
         if let Some(scope) = match_rate_limit_lines(&stderr) {
-            return rate_limited_outcome(scope);
+            return rate_limited_outcome(scope, None);
         }
 
         LocalOutcome::FailedTransient {
@@ -305,7 +330,7 @@ fn classify_plain_exit(
                     .and_then(match_rate_limit_line)
             });
             if let Some(scope) = scope {
-                rate_limited_outcome(scope)
+                rate_limited_outcome(scope, None)
             } else {
                 LocalOutcome::FailedTransient {
                     reason: format!("coderabbit-cli exited with status {code}"),
@@ -325,15 +350,25 @@ struct NdjsonEvent {
     reason: Option<String>,
     message: Option<String>,
     code: Option<String>,
+    #[serde(rename = "errorType")]
+    error_type: Option<serde_json::Value>,
     error: Option<serde_json::Value>,
+    metadata: Option<serde_json::Value>,
 }
 
 enum TerminalEvent {
-    Completed { reused: bool, review_skipped: bool },
+    Completed {
+        reused: bool,
+        review_skipped: bool,
+    },
     UnknownCompleteStatus,
     ActionRequiredPaidCredits,
     ActionRequiredOther,
-    Error { messages: Vec<String> },
+    Error {
+        error_type: Option<String>,
+        messages: Vec<String>,
+        wait_time: Option<Duration>,
+    },
 }
 
 fn parse_ndjson_terminal(stdout: &str) -> Option<TerminalEvent> {
@@ -360,48 +395,100 @@ fn parse_ndjson_terminal(stdout: &str) -> Option<TerminalEvent> {
                     reused: false,
                     review_skipped: true,
                 },
-                Some("error" | "failed") => TerminalEvent::Error {
-                    messages: extract_error_messages(&event),
-                },
+                Some("error" | "failed") => parse_error_event(&event),
                 _ => TerminalEvent::UnknownCompleteStatus,
             },
             "action_required" => match event.status.as_deref() {
                 None | Some("awaiting_confirmation") => TerminalEvent::ActionRequiredPaidCredits,
                 Some(_) => TerminalEvent::ActionRequiredOther,
             },
-            "error" => TerminalEvent::Error {
-                messages: extract_error_messages(&event),
-            },
+            "error" => parse_error_event(&event),
             _ => continue,
         };
 
         // Never allow an earlier or trailing `Completed` (or an unknown
-        // `complete` status) to mask `Error` or `ActionRequired`, and never
-        // allow `Completed` to mask `UnknownCompleteStatus`.
-        let replace = !matches!(
-            (&terminal, &parsed),
+        // `complete` status) to mask `Error` or `ActionRequired`, never allow
+        // `Completed` to mask `UnknownCompleteStatus`, and never allow a later
+        // generic `Error` (neither `errorType == "rate_limit"` nor an anchored
+        // rate-limit match) to overwrite an earlier `errorType == "rate_limit"`.
+        let preserve_existing = match (&terminal, &parsed) {
             (
                 Some(
                     TerminalEvent::Error { .. }
-                        | TerminalEvent::ActionRequiredPaidCredits
-                        | TerminalEvent::ActionRequiredOther
-                        | TerminalEvent::UnknownCompleteStatus,
+                    | TerminalEvent::ActionRequiredPaidCredits
+                    | TerminalEvent::ActionRequiredOther
+                    | TerminalEvent::UnknownCompleteStatus,
                 ),
                 TerminalEvent::Completed { .. },
-            ) | (
+            )
+            | (
                 Some(
                     TerminalEvent::Error { .. }
-                        | TerminalEvent::ActionRequiredPaidCredits
-                        | TerminalEvent::ActionRequiredOther,
+                    | TerminalEvent::ActionRequiredPaidCredits
+                    | TerminalEvent::ActionRequiredOther,
                 ),
                 TerminalEvent::UnknownCompleteStatus,
-            )
-        );
-        if replace {
+            ) => true,
+            (
+                Some(TerminalEvent::Error {
+                    error_type: prev_type,
+                    ..
+                }),
+                TerminalEvent::Error {
+                    error_type: next_type,
+                    messages: next_messages,
+                    ..
+                },
+            ) => {
+                prev_type
+                    .as_deref()
+                    .is_some_and(|et| et.eq_ignore_ascii_case("rate_limit"))
+                    && !is_rate_limit_error_event(next_type.as_deref(), next_messages)
+            }
+            _ => false,
+        };
+        if !preserve_existing {
             terminal = Some(parsed);
         }
     }
     terminal
+}
+
+fn parse_error_event(event: &NdjsonEvent) -> TerminalEvent {
+    TerminalEvent::Error {
+        error_type: extract_error_type(event),
+        messages: extract_error_messages(event),
+        wait_time: extract_wait_time(event),
+    }
+}
+
+fn extract_error_type(event: &NdjsonEvent) -> Option<String> {
+    event
+        .error_type
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_wait_time(event: &NdjsonEvent) -> Option<Duration> {
+    let wait_time = event
+        .metadata
+        .as_ref()?
+        .as_object()?
+        .get("waitTime")?
+        .as_str()?;
+    parse_human_duration(wait_time)
+}
+
+fn is_rate_limit_error_event(error_type: Option<&str>, messages: &[String]) -> bool {
+    match error_type {
+        Some(et) => et.eq_ignore_ascii_case("rate_limit"),
+        None => messages
+            .iter()
+            .any(|msg| match_rate_limit_lines(msg).is_some()),
+    }
 }
 
 fn extract_error_messages(event: &NdjsonEvent) -> Vec<String> {
@@ -484,14 +571,14 @@ fn matches_any_anchored(text: &str, templates: &[&str]) -> bool {
     })
 }
 
-fn rate_limited_outcome(scope: LimitScope) -> LocalOutcome {
+fn rate_limited_outcome(scope: LimitScope, retry_after: Option<Duration>) -> LocalOutcome {
     let reason = match scope {
         LimitScope::BillingCycle => "coderabbit-cli billing cycle limit reached",
         LimitScope::FairUse => "coderabbit-cli fair-use limit reached",
         LimitScope::RollingWindow => "rate limited by coderabbit-cli",
     };
     LocalOutcome::RateLimited {
-        retry_after: None,
+        retry_after,
         scope,
         reason: reason.to_owned(),
     }
@@ -503,6 +590,7 @@ mod tests {
 
     use super::*;
     use crate::config::DEFAULT_CODERABBIT_ARGV;
+    use crate::duration::MAX_HUMAN_DURATION_SECONDS;
     use crate::types::ResetDay;
 
     fn adapter() -> CodeRabbitCliAdapter {
@@ -807,6 +895,276 @@ mod tests {
             ),
             LocalOutcome::RateLimited {
                 scope: LimitScope::RollingWindow,
+                ..
+            }
+        ));
+    }
+
+    fn exited_agent(stdout: &str, stderr: &str, exit_code: i32) -> LocalOutcome {
+        adapter().classify(
+            true,
+            SubprocessOutcome::Exited {
+                exit_code: Some(exit_code),
+                signal: None,
+                stdout: stdout.to_owned(),
+                stderr: stderr.to_owned(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                duration_ms: 10,
+            },
+        )
+    }
+
+    #[test]
+    fn error_type_and_metadata_wait_time_handle_live_fixture_and_edge_cases() {
+        let fixture = include_str!("../../tests/fixtures/coderabbit_cli_rate_limit.ndjson");
+        let lines: Vec<&str> = fixture.lines().collect();
+        assert_eq!(lines.len(), 1, "fixture should be single-line NDJSON");
+        let _: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+
+        let out = exited_agent(fixture, "", 1);
+        assert!(matches!(
+            out,
+            LocalOutcome::RateLimited {
+                retry_after: Some(d),
+                scope: LimitScope::RollingWindow,
+                ref reason,
+            } if d == Duration::from_secs(14 * 60)
+                && reason == "rate limited by coderabbit-cli"
+        ));
+
+        // Case-insensitive and whitespace-trimmed `errorType`.
+        for et in ["RATE_LIMIT", " rate_limit "] {
+            let payload = format!(
+                "{{\"type\":\"error\",\"errorType\":{:?},\"metadata\":{{\"waitTime\":\"14 minutes\"}}}}\n",
+                et
+            );
+            assert!(
+                matches!(
+                    exited_agent(&payload, "", 1),
+                    LocalOutcome::RateLimited {
+                        retry_after: Some(d),
+                        scope: LimitScope::RollingWindow,
+                        ..
+                    } if d == Duration::from_secs(14 * 60)
+                ),
+                "expected RateLimited(14m) for errorType={et:?}"
+            );
+        }
+
+        // Malformed metadata or non-string waitTime must not drop the error line.
+        for payload in [
+            r#"{"type":"error","errorType":"rate_limit","metadata":"bad"}"#,
+            r#"{"type":"error","errorType":"rate_limit","metadata":[]}"#,
+            r#"{"type":"error","errorType":"rate_limit","metadata":123}"#,
+            r#"{"type":"error","errorType":"rate_limit","metadata":null}"#,
+            r#"{"type":"error","errorType":"rate_limit","metadata":{"waitTime":840}}"#,
+            r#"{"type":"error","errorType":"rate_limit","metadata":{"waitTime":true}}"#,
+            r#"{"type":"error","errorType":"rate_limit","metadata":{"waitTime":null}}"#,
+            r#"{"type":"error","errorType":"rate_limit","metadata":{"waitTime":{}}}"#,
+        ] {
+            let out = exited_agent(payload, "", 1);
+            assert!(
+                matches!(
+                    out,
+                    LocalOutcome::RateLimited {
+                        retry_after: None,
+                        scope: LimitScope::RollingWindow,
+                        ..
+                    }
+                ),
+                "expected RateLimited(None) for {payload:?}, got {out:?}"
+            );
+        }
+
+        // Duration edge cases: absent, zero, duplicate units, negative -> None; huge -> 24h clamp.
+        for wait in [None, Some("0 minutes"), Some("1h 2h"), Some("-5 minutes")] {
+            let payload = match wait {
+                None => r#"{"type":"error","errorType":"rate_limit"}"#.to_owned(),
+                Some(w) => format!(
+                    r#"{{"type":"error","errorType":"rate_limit","metadata":{{"waitTime":"{w}"}}}}"#
+                ),
+            };
+            let out = exited_agent(&payload, "", 1);
+            assert!(
+                matches!(
+                    out,
+                    LocalOutcome::RateLimited {
+                        retry_after: None,
+                        scope: LimitScope::RollingWindow,
+                        ..
+                    }
+                ),
+                "expected RateLimited(None) for waitTime={wait:?}, got {out:?}"
+            );
+        }
+        let clamped = exited_agent(
+            r#"{"type":"error","errorType":"rate_limit","metadata":{"waitTime":"999 hours"}}"#,
+            "",
+            1,
+        );
+        assert!(matches!(
+            clamped,
+            LocalOutcome::RateLimited {
+                retry_after: Some(d),
+                scope: LimitScope::RollingWindow,
+                ..
+            } if d == Duration::from_secs(MAX_HUMAN_DURATION_SECONDS)
+        ));
+
+        // Do not scan `metadata.policyGuidance` prose for durations.
+        let prose_only = exited_agent(
+            r#"{"type":"error","errorType":"rate_limit","metadata":{"policyGuidance":"Retry in 5 minutes"}}"#,
+            "",
+            1,
+        );
+        assert!(matches!(
+            prose_only,
+            LocalOutcome::RateLimited {
+                retry_after: None,
+                scope: LimitScope::RollingWindow,
+                ..
+            }
+        ));
+
+        // Explicit non-`rate_limit` `errorType` does not fall back to text templates.
+        for et in ["auth_error", "internal_error"] {
+            let payload = format!(
+                r#"{{"type":"error","errorType":"{et}","message":"Rate limit exceeded","metadata":{{"waitTime":"14 minutes","policyGuidance":"secret-guidance"}}}}"#
+            );
+            let out = exited_agent(&payload, "Rate limit exceeded", 1);
+            assert!(
+                matches!(
+                    out,
+                    LocalOutcome::FailedTransient {
+                        ref reason,
+                        partial_stdout: Some(ref s),
+                    } if s == &payload
+                        && reason == "coderabbit-cli exited with status 1"
+                        && !reason.contains(et)
+                        && !reason.contains("14 minutes")
+                        && !reason.contains("secret-guidance")
+                ),
+                "expected FailedTransient for errorType={et:?}, got {out:?}"
+            );
+        }
+
+        // Absent/blank/non-string `errorType` falls back to anchored template matching.
+        for field in [
+            "",
+            r#""errorType":null,"#,
+            r#""errorType":"","#,
+            r#""errorType":"   ","#,
+            r#""errorType":123,"#,
+            r#""errorType":{},"#,
+        ] {
+            let rolling = format!(
+                r#"{{"type":"error",{field}"message":"Rate limit exceeded","metadata":{{"waitTime":"14 minutes"}}}}"#
+            );
+            assert!(
+                matches!(
+                    exited_agent(&rolling, "", 1),
+                    LocalOutcome::RateLimited {
+                        retry_after: Some(d),
+                        scope: LimitScope::RollingWindow,
+                        ..
+                    } if d == Duration::from_secs(14 * 60)
+                ),
+                "expected RollingWindow(14m) for {rolling:?}"
+            );
+
+            // Short `waitTime` must never override a `BillingCycle` rollover.
+            let billing = format!(
+                r#"{{"type":"error",{field}"message":"Monthly limit reached","metadata":{{"waitTime":"14 minutes"}}}}"#
+            );
+            assert!(
+                matches!(
+                    exited_agent(&billing, "", 1),
+                    LocalOutcome::RateLimited {
+                        retry_after: None,
+                        scope: LimitScope::BillingCycle,
+                        ..
+                    }
+                ),
+                "expected BillingCycle(None) for {billing:?}"
+            );
+        }
+
+        // Shared `parse_error_event` applies to `type: "complete"` with `status: "error" | "failed"`.
+        for status in ["error", "failed"] {
+            let payload = format!(
+                r#"{{"type":"complete","status":"{status}","errorType":"rate_limit","metadata":{{"waitTime":"14 minutes"}}}}"#
+            );
+            assert!(
+                matches!(
+                    exited_agent(&payload, "", 1),
+                    LocalOutcome::RateLimited {
+                        retry_after: Some(d),
+                        scope: LimitScope::RollingWindow,
+                        ..
+                    } if d == Duration::from_secs(14 * 60)
+                ),
+                "expected RateLimited(14m) for complete status={status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_error_events_preserve_rate_limit_precedence() {
+        let rl_14m =
+            r#"{"type":"error","errorType":"rate_limit","metadata":{"waitTime":"14 minutes"}}"#;
+
+        // Later generic error (and trailing complete) never overwrite `errorType == "rate_limit"`.
+        for payload in [
+            format!(
+                "{rl_14m}\n{{\"type\":\"error\",\"message\":\"An unexpected error occurred.\"}}\n"
+            ),
+            format!(
+                "{rl_14m}\n{{\"type\":\"error\",\"message\":\"An unexpected error occurred.\"}}\n{{\"type\":\"complete\",\"status\":\"review_completed\"}}\n"
+            ),
+            format!(
+                "{rl_14m}\n{{\"type\":\"error\",\"errorType\":\"internal_error\",\"message\":\"Rate limit exceeded\"}}\n"
+            ),
+            format!(
+                "{rl_14m}\n{{\"type\":\"complete\",\"status\":\"error\",\"message\":\"boom\"}}\n"
+            ),
+            format!("{{\"type\":\"error\",\"message\":\"boom\"}}\n{rl_14m}\n"),
+        ] {
+            let out = exited_agent(&payload, "", 1);
+            assert!(
+                matches!(
+                    out,
+                    LocalOutcome::RateLimited {
+                        retry_after: Some(d),
+                        scope: LimitScope::RollingWindow,
+                        ..
+                    } if d == Duration::from_secs(14 * 60)
+                ),
+                "expected RateLimited(14m) for {payload:?}, got {out:?}"
+            );
+        }
+
+        // Later `errorType == "rate_limit"` updates the event.
+        let updated = format!(
+            "{rl_14m}\n{{\"type\":\"error\",\"errorType\":\"rate_limit\",\"metadata\":{{\"waitTime\":\"20 minutes\"}}}}\n"
+        );
+        assert!(matches!(
+            exited_agent(&updated, "", 1),
+            LocalOutcome::RateLimited {
+                retry_after: Some(d),
+                scope: LimitScope::RollingWindow,
+                ..
+            } if d == Duration::from_secs(20 * 60)
+        ));
+
+        // Later anchored `BillingCycle` error (without `errorType`) may supersede `rate_limit`.
+        let billing_after =
+            format!("{rl_14m}\n{{\"type\":\"error\",\"message\":\"Monthly limit reached\"}}\n");
+        assert!(matches!(
+            exited_agent(&billing_after, "", 1),
+            LocalOutcome::RateLimited {
+                retry_after: None,
+                scope: LimitScope::BillingCycle,
                 ..
             }
         ));

@@ -1158,6 +1158,112 @@ async fn coderabbit_cli_ndjson_and_agentless_fallback_invariants() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn coderabbit_cli_rate_limit_fixture_sets_waittime_cooldown_cascades_and_redacts() {
+    use chrono::Timelike as _;
+    let dir = tempdir().unwrap();
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/coderabbit_cli_rate_limit.ndjson");
+    let now = Utc
+        .with_ymd_and_hms(2026, 12, 20, 17, 30, 21)
+        .unwrap()
+        .with_nanosecond(789_000_000)
+        .unwrap();
+    let expected_until = secondchair::quota::truncate_seconds(now) + TimeDelta::minutes(14);
+    let state_path = dir.path().join("local-state.json");
+    let store = FileLocalStore::with_clock(&state_path, Arc::new(FixedClock::new(now)));
+
+    let rl_script = write_raw_script(dir.path(), "cr-rate-limit", "cat \"$FIXTURE_PATH\"\nexit 1");
+    let fallback_script = write_script(dir.path(), "fb-ok", "echo fallback-ok");
+
+    let mut cr_profile = coderabbit_profile(
+        "cr",
+        vec![rl_script, "review".to_owned(), "--agent".to_owned()],
+    );
+    cr_profile.env_passthrough = vec!["FIXTURE_PATH".to_owned()];
+    cr_profile.cooldown_minutes_fallback = 60;
+    let cr = LocalProfileConfig::CodeRabbitCli(cr_profile);
+    let fb = LocalProfileConfig::Command(command_profile("fb", vec![fallback_script]));
+    let id_cr = ProviderName::try_from("cr").unwrap();
+    let id_fb = ProviderName::try_from("fb").unwrap();
+
+    let rt = LocalRuntime {
+        worktree_root: dir.path().to_path_buf(),
+        base_ref: "main".to_owned(),
+        head_sha: None,
+        repo: None,
+        env: Arc::new(MapEnv::from_pairs([
+            ("PATH", system_path()),
+            ("FIXTURE_PATH", fixture_path.to_str().unwrap().to_owned()),
+        ])),
+    };
+
+    let report = run_local(
+        &[(&id_cr, &cr), (&id_fb, &fb)],
+        &store,
+        &rt,
+        LocalRunOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.exit_code(), exit_code::SUCCESS);
+    let report_json = serde_json::to_string(&report).unwrap();
+    for forbidden in [
+        "policyGuidance",
+        "<redacted>",
+        "Limit details",
+        "14 minutes",
+        "Rate limit exceeded",
+    ] {
+        assert!(
+            !report_json.contains(forbidden),
+            "report JSON leaked {forbidden:?}: {report_json}"
+        );
+    }
+
+    let LocalRunReport::Completed {
+        profile, attempts, ..
+    } = report
+    else {
+        panic!("expected Completed, got {report:?}");
+    };
+    assert_eq!(profile.as_str(), "fb");
+    assert_eq!(attempts.len(), 2);
+    assert!(matches!(
+        &attempts[0].outcome,
+        LocalAttemptOutcome::RateLimited {
+            scope: LimitScope::RollingWindow,
+            retry_after_seconds: Some(840),
+            cooldown_until: Some(until),
+            reason,
+        } if *until == expected_until && reason == "rate limited by coderabbit-cli"
+    ));
+
+    let raw_state = fs::read_to_string(&state_path).unwrap();
+    for forbidden in [
+        "policyGuidance",
+        "<redacted>",
+        "Limit details",
+        "14 minutes",
+        "Rate limit exceeded",
+    ] {
+        assert!(
+            !raw_state.contains(forbidden),
+            "local-state.json leaked {forbidden:?}: {raw_state}"
+        );
+    }
+
+    let state = store.load().await.unwrap();
+    let bucket = &state.buckets["cr"];
+    assert_eq!(bucket.cooldown_until, Some(expected_until));
+    assert_eq!(bucket.cooldown_kind, Some(CooldownKind::RateLimit));
+    assert_eq!(bucket.cooldown_reason, Some(CooldownReason::RateLimited));
+    assert!(bucket.dispatch_timestamps.is_empty());
+    assert_eq!(bucket.monthly_count, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn timeout_kills_surviving_descendant_holding_pipes_open_and_preserves_partial_stdout() {
     let dir = tempdir().unwrap();
     let pid_file = dir.path().join("parent-waits.pid");

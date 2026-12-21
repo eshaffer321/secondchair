@@ -26,6 +26,7 @@ src/
   error.rs                  # exit_code constants, ValidationError (incl. `RemoteWriteRequiresCi`, `ToneInstructionsTooLong`, `UnsupportedCodeRabbitSchemaVersion`, `ConfigConflictsWithSyncTarget`), ConfigError, GitHubError (sanitized, auth->5), StateError (incl. `Conflict`, `GitHub`), SyncError (3.1–3.2; 2/3/4/1, sanitized), EngineError (01 §6, sanitized)
   clock.rs                  # Clock trait & SystemClock
   env.rs                    # EnvLookup trait (get + vars_with_prefix) & OsEnv
+  duration.rs               # (1B.2, moved shared) Linear ASCII human-duration parser (no chrono/regex, cue preference, 24h clamp)
   quota.rs                  # Shared UTC rolling 1h/7d, retry-after clamping, & monthly reset_day quota math (checked arithmetic)
   compiler/
     mod.rs                  # (3.1–3.2) VendorConfigKind, vendor_config_kind, Claude local-profile detection, collect_vendor_config_kinds, PlannedTarget/SyncPlan/SyncApplyOptions/SyncReport/SyncDryRunReport/SyncCheckReport, plan_sync/diff_sync/apply_sync/check_sync
@@ -47,7 +48,6 @@ src/
     transitions.rs          # Pure, deterministic transition functions covering all 01 §4 rows, resets, adoption, & dry_run
     github_var.rs           # (1B.2) `GithubActionsVarStore` (REST-only, AtomicBool existence tracking, pre-write `PrState::validate`) & `GITHUB_ACTIONS=true` exclusive-CI-writer guard
     probe_helpers.rs        # (1B.2) Whole-second truncation, authenticity/temporal/baseline filters, two-phase same-endpoint ID then cross-endpoint precedence, anchored template matchers
-    duration.rs             # (1B.2) Linear ASCII human-duration parser (no chrono/regex, cue preference, 24h clamp)
     coderabbit.rs           # (1B.3) Comment-only CodeRabbit `PrAdapter` (provisional M0.3 anchored templates, passing rate-limited check precedence)
     cubic.rs                # (2.1) Comment-only cubic `PrAdapter` (provisional/`UNVERIFIED` M0.8 defaults & anchored templates, passing rate-limited check precedence, redacted `Debug`)
     sourcery.rs             # (2.2) Comment-only sourcery `PrAdapter` (`check_runs` without `commit_statuses`, verified PR #342 transport & OSS line-limit `Ineligible` skip, normal/rate-limit M0.8 templates provisional, redacted `Debug`)
@@ -80,10 +80,11 @@ tests/
   compiler_lockfile.rs      # (3.1) M3 config parsing/validation, deep-merge, rule IDs, VendorConfigKind deduplication, and `.secondchair/sync.lock` safety/recovery tests
   compiler_emitters.rs      # (3.2) Golden-file determinism, `serde-saphyr` `*`-glob & Sourcery `"1"` quoting, per-vendor edge cases, `plan_sync`, `unified_diff`, and `diff_sync` safety tests
   golden/                   # (3.2) Canonical `.secondchair.toml` fixture and byte-for-byte golden outputs for all 5 vendors
+  fixtures/                 # (M0.4) Sanitized live vendor fixtures (e.g. `coderabbit_cli_rate_limit.ndjson`)
   action_and_workflows.rs   # (1B.6) Offline action.yml, workflow, deny.toml, init-contract, archive-safety, source-fallback isolation, and event-routing tests
 ```
 
-Because local subprocesses run in their own Unix process group (`process_group(0)`), `src/main.rs` registers `SIGINT`/`SIGTERM` handlers (via `tokio::signal`, or Ctrl-C elsewhere) before execution and drops the in-flight future on termination so `ProcessGroupGuard` kills the active process group before exiting (`130`/`143`). Remaining M1B deliverables before tagging `v0.1.0` are live-only (the ~1-week sandbox canary, `M0.1–M0.3` / `M0.5–M0.7` verification and ledger update in `docs/design/05-adrs-and-open-questions.md`, pinning third-party workflow actions to full SHAs, and enabling GitHub immutable releases); `cubic` (`src/pr/cubic.rs`, Slice 2.1) and `sourcery` (`src/pr/sourcery.rs`, Slice 2.2) await `M0.8` live fixtures before tagging `v0.1.1`. (All offline M3 / `v0.2.0` compiler deliverables are implemented; `serde-saphyr` `3.1.0` `*`-glob quoting is empirically verified in `tests/compiler_emitters.rs`.)
+Because local subprocesses run in their own Unix process group (`process_group(0)`), `src/main.rs` registers `SIGINT`/`SIGTERM` handlers (via `tokio::signal`, or Ctrl-C elsewhere) before execution and drops the in-flight future on termination so `ProcessGroupGuard` kills the active process group before exiting (`130`/`143`). Remaining M1B deliverables before tagging `v0.1.0` are live-only (the ~1-week sandbox canary, `M0.1–M0.3` / `M0.5–M0.7` verification and ledger update in `docs/design/05-adrs-and-open-questions.md`, pinning third-party workflow actions to full SHAs, and enabling GitHub immutable releases); `M0.4` `coderabbit --agent` rate-limit/error NDJSON capture is verified by `tests/fixtures/coderabbit_cli_rate_limit.ndjson` (remaining `M0.4` items—`complete`, `--gate` exit `2`, and `claude -p --tools ""`—remain pending); `cubic` (`src/pr/cubic.rs`, Slice 2.1) and `sourcery` (`src/pr/sourcery.rs`, Slice 2.2) await `M0.8` live fixtures before tagging `v0.1.1`. (All offline M3 / `v0.2.0` compiler deliverables are implemented; `serde-saphyr` `3.1.0` `*`-glob quoting is empirically verified in `tests/compiler_emitters.rs`.)
 
 ## Non-Negotiable Invariants
 

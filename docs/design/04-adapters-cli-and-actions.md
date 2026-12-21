@@ -33,9 +33,9 @@ GitHub REST ISO8601 timestamps truncate to whole seconds (`with_nanosecond(0)`).
 * **Cross-source precedence (no cross-endpoint ID comparison):** Sort matching signals by whole-second `signal_timestamp` descending (`completed_at.or(started_at)` for check runs, `submitted_at` for reviews, `updated_at` for statuses, `created_at` for comments). On exact second ties **across different endpoints**, break ties by disposition precedence: `QuotaDenied` → `Succeeded` → `NoOp` → `Ineligible` → `TransientFailure` → `ConfigError` → `Uncertain` → `InProgress`. Only compare numeric `id` for ties within the **same** endpoint.
 * **Anchored template matching (prompt-injection defense):** Rate-limit matchers inspect **only** check-run `name`/`output_title`, the **first non-empty line** of an issue comment (matching an anchored template from M0 fixtures), or commit-status `description`—never `output_summary` or arbitrary comment bodies.
 
-### 1.3 Human-Duration Parser (`src/pr/duration.rs`)
+### 1.3 Human-Duration Parser (`src/duration.rs`)
 
-Linear ASCII scanner (no `chrono`, no backtracking regexes). Called **only** on text matching an anchored rate-limit template; prefers durations immediately following `"wait"`, `"in"`, `"after"`, `"for"`, `"retry in"`. Rejects `0` seconds and duplicate units; uses checked arithmetic; clamps maximum to **`24 hours` (`86_400` s)**.
+Linear ASCII scanner (no `chrono`, no backtracking regexes), shared by PR adapters and `coderabbit-cli`. Called **only** on text matching an anchored rate-limit template or structured `metadata.waitTime` on a confirmed rate-limit error; prefers durations immediately following `"wait"`, `"in"`, `"after"`, `"for"`, `"retry in"`. Rejects `0` seconds and duplicate units; uses checked arithmetic; clamps maximum to **`24 hours` (`86_400` s)**.
 
 ## 2. Local Adapters (`LocalAdapter` — M1A)
 
@@ -53,7 +53,7 @@ Linear ASCII scanner (no `chrono`, no backtracking regexes). Called **only** on 
   * `type: "complete"`, `status: "review_skipped"` → `LocalOutcome::Completed { review_skipped: true, .. }` (no review ran; reservation released).
   * `type: "action_required"` (`status: "awaiting_confirmation"` for paid credits) → `LocalOutcome::RateLimited { scope: RollingWindow, .. }` (never auto-authorizes paid credits).
   * Exit `2` (severity `--gate` triggered with findings) → `LocalOutcome::GateFailed` (counts as completed review; **does NOT cascade**).
-  * Exit `1` or `type: "error"` → check error/stderr against anchored rate-limit templates (M0.4) → `RateLimited`, else `FailedTransient { partial_stdout }` (preserves any findings emitted before failure).
+  * Exit `1` or `type: "error"` (or `type: "complete"` with `status: "error" | "failed"`) → if `errorType` is a non-blank string, `"rate_limit"` maps to `RateLimited` (parsing `metadata.waitTime` via `src/duration.rs`, 24 h clamp) and any other explicit `errorType` maps to `FailedTransient { partial_stdout }` without text fallback. When `errorType` is absent/blank/non-string, check error/stderr against anchored rate-limit templates (M0.4) → `RateLimited` (passing `metadata.waitTime` except on `BillingCycle`), else `FailedTransient { partial_stdout }` (preserves any findings emitted before failure). `policyGuidance` prose is never parsed for durations.
   * If the user overrides `argv` without `--agent`, warn and fall back to exit-code handling (`0` = `Completed`).
 
 ### 2.3 `command` (Generic User Profile)
