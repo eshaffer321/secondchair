@@ -330,6 +330,65 @@ jobs:
             exit 1
           fi
 
+          # Returns 0 iff SemVer $1 (without leading 'v') is strictly greater than $2.
+          semver_gt() {
+            local a="${1#v}" b="${2#v}"
+            local a_core="${a%%-*}" b_core="${b%%-*}"
+            local a_pre="" b_pre=""
+            if [[ "$a" == *-* ]]; then a_pre="${a#*-}"; fi
+            if [[ "$b" == *-* ]]; then b_pre="${b#*-}"; fi
+            local a_maj a_min a_pat b_maj b_min b_pat
+            IFS=. read -r a_maj a_min a_pat <<< "$a_core"
+            IFS=. read -r b_maj b_min b_pat <<< "$b_core"
+            local x y
+            for pair in "${a_maj}:${b_maj}" "${a_min}:${b_min}" "${a_pat}:${b_pat}"; do
+              x="${pair%%:*}"
+              y="${pair#*:}"
+              if (( 10#$x > 10#$y )); then return 0; fi
+              if (( 10#$x < 10#$y )); then return 1; fi
+            done
+            if [[ -z "$a_pre" && -z "$b_pre" ]]; then return 1; fi
+            if [[ -z "$a_pre" ]]; then return 0; fi
+            if [[ -z "$b_pre" ]]; then return 1; fi
+            local -a a_ids=() b_ids=()
+            IFS=. read -r -a a_ids <<< "$a_pre"
+            IFS=. read -r -a b_ids <<< "$b_pre"
+            local num_re='^[0-9]+$'
+            local i=0 len_a="${#a_ids[@]}" len_b="${#b_ids[@]}"
+            while (( i < len_a && i < len_b )); do
+              local ia="${a_ids[i]}" ib="${b_ids[i]}"
+              if [[ "$ia" != "$ib" ]]; then
+                if [[ "$ia" =~ $num_re && "$ib" =~ $num_re ]]; then
+                  (( 10#$ia > 10#$ib )) && return 0 || return 1
+                elif [[ "$ia" =~ $num_re ]]; then
+                  return 1
+                elif [[ "$ib" =~ $num_re ]]; then
+                  return 0
+                elif [[ "$ia" > "$ib" ]]; then
+                  return 0
+                else
+                  return 1
+                fi
+              fi
+              i=$((i + 1))
+            done
+            (( len_a > len_b ))
+          }
+
+          formula_dir="tap/Formula"
+          formula_path="${formula_dir}/secondchair.rb"
+          if [[ -L "$formula_dir" || -L "$formula_path" ]]; then
+            echo "::error::refusing to write through symlink in eshaffer321/homebrew-tap" >&2
+            exit 1
+          fi
+          if [[ -f "$formula_path" ]]; then
+            current_tag="$(sed -nE 's|.*releases/download/(v[^/]+)/.*|\1|p' "$formula_path" | head -n 1 || true)"
+            if [[ "$current_tag" =~ $tag_re ]] && semver_gt "$current_tag" "$RELEASE_TAG"; then
+              printf '::notice::Existing Formula/secondchair.rb (%s) is newer than %s; skipping downgrade.\n' "$current_tag" "$RELEASE_TAG"
+              exit 0
+            fi
+          fi
+
           hex_re='^[0-9a-f]{64}$'
           sha_for() {
             local target="$1"
@@ -348,12 +407,6 @@ jobs:
           sha_linux_arm="$(sha_for aarch64-unknown-linux-musl)"
           sha_linux_intel="$(sha_for x86_64-unknown-linux-musl)"
 
-          formula_dir="tap/Formula"
-          formula_path="${formula_dir}/secondchair.rb"
-          if [[ -L "$formula_dir" || -L "$formula_path" ]]; then
-            echo "::error::refusing to write through symlink in eshaffer321/homebrew-tap" >&2
-            exit 1
-          fi
           mkdir -p "$formula_dir"
           cat > "$formula_path" <<EOF
           class Secondchair < Formula

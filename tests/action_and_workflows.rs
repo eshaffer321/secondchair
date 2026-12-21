@@ -1170,14 +1170,14 @@ fn ci_release_and_deny_contracts() {
         update_step.if_expr.as_deref(),
         Some("steps.check-token.outputs.enabled == 'true'")
     );
+    let update_body = &update_step.run.as_ref().unwrap().body;
     assert!(
-        !update_step
-            .run
-            .as_ref()
-            .unwrap()
-            .body
-            .contains("  version "),
+        !update_body.contains("  version "),
         "generated Homebrew formula must omit redundant `version` line"
+    );
+    assert!(
+        update_body.contains("semver_gt \"$current_tag\" \"$RELEASE_TAG\""),
+        "update-homebrew-tap must skip downgrades when existing formula is newer"
     );
 
     let deny_raw = fs::read_to_string(repo_root().join("deny.toml")).unwrap();
