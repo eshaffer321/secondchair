@@ -24,6 +24,7 @@ struct RunBlock {
 #[derive(Debug, Default, Clone)]
 struct ActionStep {
     id: Option<String>,
+    name: Option<String>,
     shell: Option<String>,
     working_directory: Option<String>,
     if_expr: Option<String>,
@@ -544,6 +545,7 @@ fn parse_action_steps(yaml: &str) -> Vec<ActionStep> {
         if key_indent > step_dash_indent {
             match key.as_str() {
                 "id" => step.id = Some(unquote_scalar(rhs)),
+                "name" => step.name = Some(unquote_scalar(rhs)),
                 "shell" => step.shell = Some(unquote_scalar(rhs)),
                 "working-directory" => step.working_directory = Some(unquote_scalar(rhs)),
                 "if" => step.if_expr = Some(strip_plain_yaml_comment(rhs).to_owned()),
@@ -587,6 +589,30 @@ fn find_step<'a>(steps: &'a [ActionStep], id: &str) -> &'a ActionStep {
         .iter()
         .find(|s| s.id.as_deref() == Some(id))
         .unwrap_or_else(|| panic!("missing step `{id}` in action.yml"))
+}
+
+fn find_step_by_name<'a>(steps: &'a [ActionStep], name: &str) -> &'a ActionStep {
+    steps
+        .iter()
+        .find(|s| s.name.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("missing step `{name}`"))
+}
+
+/// Extracts non-comment, whitespace-split command arguments from a shell
+/// command snippet, stripping line-continuation backslashes.
+fn shell_command_args(snippet: &str) -> Vec<String> {
+    snippet
+        .lines()
+        .map(|raw| strip_plain_yaml_comment(raw.trim()))
+        .filter(|line| !line.is_empty())
+        .flat_map(|line| {
+            let trimmed = line.strip_suffix('\\').unwrap_or(line).trim_end();
+            trimmed
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 fn assert_no_expressions_in_run_blocks(label: &str, yaml: &str) -> usize {
@@ -1013,11 +1039,67 @@ fn ci_release_and_deny_contracts() {
     }
     assert!(release.contains("os: macos-15\n"));
     assert!(release.contains("os: macos-15-intel\n"));
-    assert!(release.contains("if: endsWith(matrix.target, '-linux-musl')"));
-    assert!(release.contains("if: endsWith(matrix.target, '-apple-darwin')"));
-    assert!(release.contains("not a dynamic executable"));
-    assert!(release.contains("otool -L"));
-    assert!(release.contains("\"$bin\" --version"));
+    let release_build_steps = parse_action_steps(&release);
+    for (name, expected_if, expected_cmd) in [
+        (
+            "Install musl toolchain",
+            "endsWith(matrix.target, '-linux-musl')",
+            "sudo apt-get install",
+        ),
+        (
+            "Build static musl binary",
+            "endsWith(matrix.target, '-linux-musl')",
+            "cargo build --release --locked --target \"$TARGET\"",
+        ),
+        (
+            "Build native macOS binary",
+            "endsWith(matrix.target, '-apple-darwin')",
+            "cargo build --release --locked --target \"$TARGET\"",
+        ),
+        (
+            "Verify binary is statically linked",
+            "endsWith(matrix.target, '-linux-musl')",
+            "not a dynamic executable",
+        ),
+        (
+            "Verify macOS binary linkage and smoke-run",
+            "endsWith(matrix.target, '-apple-darwin')",
+            "otool -L",
+        ),
+        (
+            "Package release tarball (Linux)",
+            "endsWith(matrix.target, '-linux-musl')",
+            "--sort=name",
+        ),
+        (
+            "Package release tarball (macOS)",
+            "endsWith(matrix.target, '-apple-darwin')",
+            "COPYFILE_DISABLE=1",
+        ),
+    ] {
+        let step = find_step_by_name(&release_build_steps, name);
+        assert_eq!(
+            step.if_expr.as_deref(),
+            Some(expected_if),
+            "release.yml step `{name}` has wrong or missing `if:` guard"
+        );
+        let body = &step
+            .run
+            .as_ref()
+            .unwrap_or_else(|| panic!("release.yml step `{name}` missing `run:`"))
+            .body;
+        assert!(
+            body.contains(expected_cmd),
+            "release.yml step `{name}` missing `{expected_cmd}`"
+        );
+    }
+    let mac_verify = find_step_by_name(
+        &release_build_steps,
+        "Verify macOS binary linkage and smoke-run",
+    );
+    let mac_verify_body = &mac_verify.run.as_ref().unwrap().body;
+    assert!(mac_verify_body.contains("\"$bin\" --version"));
+    assert!(mac_verify_body.contains("(^|/)\\.\\.(/|$)"));
     assert!(release.contains("SHA256SUMS"));
     assert!(release.contains("actions/attest-build-provenance@v4"));
     assert!(release.contains("id-token: write"));
@@ -1029,7 +1111,7 @@ fn ci_release_and_deny_contracts() {
     let sums_end = release[sums_pos..]
         .find("> SHA256SUMS")
         .expect("missing > SHA256SUMS redirect");
-    let sums_section = &release[sums_pos..sums_pos + sums_end];
+    let sums_args = shell_command_args(&release[sums_pos..sums_pos + sums_end]);
     let draft_pos = release
         .find("gh release create \"$RELEASE_TAG\"")
         .expect("missing draft gh release create");
@@ -1042,16 +1124,21 @@ fn ci_release_and_deny_contracts() {
     let publish_pos = release
         .find("--draft=false")
         .expect("missing gh release edit --draft=false");
-    let draft_section = &release[draft_pos..publish_pos];
+    let draft_end = release[draft_pos..publish_pos]
+        .find("dist/SHA256SUMS")
+        .map(|off| off + "dist/SHA256SUMS".len())
+        .expect("missing dist/SHA256SUMS argument in gh release create");
+    let draft_args = shell_command_args(&release[draft_pos..draft_pos + draft_end]);
     for target in expected_targets {
-        let archive = format!("secondchair-${{RELEASE_TAG}}-{target}.tar.gz");
+        let archive = format!("\"secondchair-${{RELEASE_TAG}}-{target}.tar.gz\"");
+        let dist_archive = format!("\"dist/secondchair-${{RELEASE_TAG}}-{target}.tar.gz\"");
         assert!(
-            sums_section.contains(&archive),
-            "SHA256SUMS step missing `{archive}`"
+            sums_args.iter().any(|arg| arg == &archive),
+            "SHA256SUMS command arguments missing {archive}: {sums_args:?}"
         );
         assert!(
-            draft_section.contains(&format!("dist/{archive}")),
-            "gh release create step missing `dist/{archive}`"
+            draft_args.iter().any(|arg| arg == &dist_archive),
+            "gh release create command arguments missing {dist_archive}: {draft_args:?}"
         );
     }
     assert!(

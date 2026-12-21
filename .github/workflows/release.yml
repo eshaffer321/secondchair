@@ -155,8 +155,9 @@ jobs:
             exit 1
           fi
           bad_libs="$(printf '%s\n' "$libs" | grep -Ev '^(/usr/lib/|/System/Library/)' || true)"
-          if [[ -n "$bad_libs" ]]; then
-            printf '::error::unexpected non-system dynamic libraries for %s:\n%s\n' "$TARGET" "$bad_libs" >&2
+          traversal_libs="$(printf '%s\n' "$libs" | grep -E '(^|/)\.\.(/|$)' || true)"
+          if [[ -n "$bad_libs" || -n "$traversal_libs" ]]; then
+            printf '::error::unexpected non-system or unnormalized dynamic libraries for %s:\n%s\n%s\n' "$TARGET" "$bad_libs" "$traversal_libs" >&2
             exit 1
           fi
           version_output="$("$bin" --version)"
