@@ -5,9 +5,9 @@ name: Release
 # GitHub Release (requires "Enable immutable releases" to be turned on in
 # repository Settings -> General -> Releases).
 # Does NOT publish to crates.io (`Cargo.toml` keeps `publish = false`).
-# Automated Homebrew tap bumping (`eshaffer321/homebrew-tap`) is intentionally
-# omitted; as a follow-up, add a job using a user-created fine-grained PAT
-# (`HOMEBREW_TAP_GITHUB_TOKEN` with `Contents: read and write` on that tap).
+# Automated Homebrew tap bumping (`eshaffer321/homebrew-tap`) runs only when
+# the user-created fine-grained PAT secret `HOMEBREW_TAP_GITHUB_TOKEN`
+# (`Contents: read and write` on `eshaffer321/homebrew-tap`) is configured.
 
 on:
   push:
@@ -275,3 +275,132 @@ jobs:
           gh release edit "$RELEASE_TAG" \
             --repo "$REPO" \
             --draft=false
+
+  update-homebrew-tap:
+    name: Update Homebrew Tap
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions: {}
+    concurrency:
+      group: homebrew-tap-secondchair
+      cancel-in-progress: false
+    steps:
+      - id: check-token
+        name: Check HOMEBREW_TAP_GITHUB_TOKEN availability
+        env:
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${HOMEBREW_TAP_GITHUB_TOKEN:-}" ]]; then
+            printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
+          else
+            printf '::notice::HOMEBREW_TAP_GITHUB_TOKEN is not configured; skipping eshaffer321/homebrew-tap update.\n'
+            printf 'enabled=false\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release tarballs
+        if: steps.check-token.outputs.enabled == 'true'
+        uses: actions/download-artifact@v8 # Node 24; pin to full commit SHA before release
+        with:
+          pattern: secondchair-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checkout eshaffer321/homebrew-tap
+        if: steps.check-token.outputs.enabled == 'true'
+        uses: actions/checkout@v6 # Node 24; pin to full commit SHA before release
+        with:
+          repository: eshaffer321/homebrew-tap
+          ref: main
+          path: tap
+          token: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: Update Formula/secondchair.rb and push
+        if: steps.check-token.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          tag_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$RELEASE_TAG" =~ $tag_re ]]; then
+            echo "::error::unexpected release tag format for Homebrew formula update" >&2
+            exit 1
+          fi
+
+          hex_re='^[0-9a-f]{64}$'
+          sha_for() {
+            local target="$1"
+            local file="dist/secondchair-${RELEASE_TAG}-${target}.tar.gz"
+            local digest
+            digest="$(sha256sum "$file" | awk '{print $1}')"
+            if [[ ! "$digest" =~ $hex_re ]]; then
+              printf '::error::invalid SHA-256 digest computed for %s\n' "$target" >&2
+              exit 1
+            fi
+            printf '%s' "$digest"
+          }
+
+          sha_mac_arm="$(sha_for aarch64-apple-darwin)"
+          sha_mac_intel="$(sha_for x86_64-apple-darwin)"
+          sha_linux_arm="$(sha_for aarch64-unknown-linux-musl)"
+          sha_linux_intel="$(sha_for x86_64-unknown-linux-musl)"
+
+          formula_dir="tap/Formula"
+          formula_path="${formula_dir}/secondchair.rb"
+          if [[ -L "$formula_dir" || -L "$formula_path" ]]; then
+            echo "::error::refusing to write through symlink in eshaffer321/homebrew-tap" >&2
+            exit 1
+          fi
+          mkdir -p "$formula_dir"
+          cat > "$formula_path" <<EOF
+          class Secondchair < Formula
+            desc "Stateful, quota-aware failover router for local and GitHub AI code reviewers"
+            homepage "https://github.com/eshaffer321/secondchair"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/eshaffer321/secondchair/releases/download/${RELEASE_TAG}/secondchair-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${sha_mac_arm}"
+              end
+              on_intel do
+                url "https://github.com/eshaffer321/secondchair/releases/download/${RELEASE_TAG}/secondchair-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${sha_mac_intel}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/eshaffer321/secondchair/releases/download/${RELEASE_TAG}/secondchair-${RELEASE_TAG}-aarch64-unknown-linux-musl.tar.gz"
+                sha256 "${sha_linux_arm}"
+              end
+              on_intel do
+                url "https://github.com/eshaffer321/secondchair/releases/download/${RELEASE_TAG}/secondchair-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz"
+                sha256 "${sha_linux_intel}"
+              end
+            end
+
+            def install
+              bin.install "secondchair"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/secondchair --version")
+            end
+          end
+          EOF
+
+          git -C tap add Formula/secondchair.rb
+          if git -C tap diff --cached --quiet; then
+            echo "::notice::Formula/secondchair.rb is already up to date for ${RELEASE_TAG}."
+            exit 0
+          fi
+
+          unset GH_HOST GH_ENTERPRISE_TOKEN
+          git -C tap -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Update secondchair formula to ${RELEASE_TAG}"
+          git -C tap -c credential.helper= -c credential.helper='!gh auth git-credential' push origin main

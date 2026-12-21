@@ -1146,7 +1146,39 @@ fn ci_release_and_deny_contracts() {
         "release must attest and create draft before publishing immutable release"
     );
     assert!(!release.contains("cargo publish"));
-    assert!(!release.contains("secrets.HOMEBREW_TAP_GITHUB_TOKEN"));
+    let tap_pos = release
+        .find("\n  update-homebrew-tap:")
+        .expect("missing update-homebrew-tap job");
+    let tap_section = &release[tap_pos..];
+    assert!(tap_section.contains("needs: publish"));
+    assert!(tap_section.contains("permissions: {}"));
+    assert!(tap_section.contains("if: steps.check-token.outputs.enabled == 'true'"));
+    assert!(tap_section.contains("repository: eshaffer321/homebrew-tap"));
+    assert!(tap_section.contains("persist-credentials: false"));
+    assert!(tap_section.contains("git -C tap diff --cached --quiet"));
+    assert!(tap_section.contains("[[ -L \"$formula_dir\" || -L \"$formula_path\" ]]"));
+    assert!(tap_section.contains("credential.helper='!gh auth git-credential'"));
+    let tap_steps = parse_action_steps(tap_section);
+    let check_token_step =
+        find_step_by_name(&tap_steps, "Check HOMEBREW_TAP_GITHUB_TOKEN availability");
+    assert_eq!(
+        check_token_step.env.get("HOMEBREW_TAP_GITHUB_TOKEN"),
+        Some(&"${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}".to_owned())
+    );
+    let update_step = find_step_by_name(&tap_steps, "Update Formula/secondchair.rb and push");
+    assert_eq!(
+        update_step.if_expr.as_deref(),
+        Some("steps.check-token.outputs.enabled == 'true'")
+    );
+    assert!(
+        !update_step
+            .run
+            .as_ref()
+            .unwrap()
+            .body
+            .contains("  version "),
+        "generated Homebrew formula must omit redundant `version` line"
+    );
 
     let deny_raw = fs::read_to_string(repo_root().join("deny.toml")).unwrap();
     let deny: toml::Value = toml::from_str(&deny_raw).expect("deny.toml must be valid TOML");

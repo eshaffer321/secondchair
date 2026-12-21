@@ -9,8 +9,10 @@ Walk the user through setup step by step. Run `secondchair <cmd> --help` if unsu
 
 ## 1. Machine Setup (once per laptop)
 
-1. **Install binary** (requires Rust `1.89+`):
+1. **Install binary** (via Homebrew on macOS/Linux, or from source with Rust `1.89+`):
    ```bash
+   brew install eshaffer321/tap/secondchair
+   # or from source:
    cargo install --path <repo-path> --locked
    ```
 2. **Check available local CLIs:** `coderabbit`, `claude`, `codex`, etc.

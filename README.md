@@ -54,7 +54,7 @@ Running AI reviewers today usually forces an ugly trade-off:
 Works across every repo on your machine with no GitHub setup.
 
 ```bash
-# Install via Homebrew (macOS & Linux — pending v0.1.0-alpha.2 release and tap formula; use cargo install below until then)
+# Install via Homebrew (macOS & Linux)
 brew install eshaffer321/tap/secondchair
 
 # Or install from source (requires Rust 1.89+)

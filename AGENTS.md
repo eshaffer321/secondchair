@@ -18,7 +18,7 @@ action.yml                  # (1B.6) Composite GitHub Action (`shell: bash`, zer
 CHANGELOG.md                # (1B.6) Release changelog (`[Unreleased]` draft `v0.1.0` pending canary; `v0.1.0-alpha.2`, `v0.1.0-alpha.1`)
 .github/workflows/
   ci.yml                    # (1B.6) CI gates (push main, all PRs, workflow_dispatch): fmt, clippy, test, MSRV 1.89 check, cargo deny --locked check
-  release.yml               # (1B.6) `v*` tag workflow: static Linux x86_64/aarch64 musl (`ldd` check) + native macOS aarch64/x86_64 (`otool -L` + `--version` smoke-run), SHA256SUMS, `actions/attest-build-provenance@v4`, draft-then-publish immutable GitHub Release
+  release.yml               # (1B.6) `v*` tag workflow: static Linux x86_64/aarch64 musl (`ldd` check) + native macOS aarch64/x86_64 (`otool -L` + `--version` smoke-run), SHA256SUMS, `actions/attest-build-provenance@v4`, draft-then-publish immutable GitHub Release, optional `HOMEBREW_TAP_GITHUB_TOKEN`-gated `update-homebrew-tap` job
 src/
   lib.rs                    # #![forbid(unsafe_code)]; internal-only library target
   main.rs                   # Thin entrypoint: clap parse, stderr tracing init, SIGINT/SIGTERM teardown, exit codes
