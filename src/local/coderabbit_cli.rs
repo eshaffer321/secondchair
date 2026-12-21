@@ -101,36 +101,69 @@ impl CodeRabbitCliAdapter {
 
     fn classify(&self, agent_mode: bool, outcome: SubprocessOutcome) -> LocalOutcome {
         match outcome {
-            SubprocessOutcome::TimedOut { stdout, .. } => LocalOutcome::FailedTransient {
+            SubprocessOutcome::TimedOut {
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+                ..
+            } => LocalOutcome::FailedTransient {
                 reason: "coderabbit-cli timed out".to_owned(),
                 partial_stdout: non_empty(stdout),
+                partial_stdout_truncated: stdout_truncated,
+                stderr: non_empty(stderr),
+                stderr_truncated,
             },
             SubprocessOutcome::ConfigError { reason } => LocalOutcome::FailedConfig { reason },
             SubprocessOutcome::IoError { reason } => LocalOutcome::FailedTransient {
                 reason,
                 partial_stdout: None,
+                partial_stdout_truncated: false,
+                stderr: None,
+                stderr_truncated: false,
             },
             SubprocessOutcome::Exited {
                 exit_code: None,
                 signal,
                 stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
                 ..
             } => LocalOutcome::FailedTransient {
                 reason: format_signal_reason("coderabbit-cli", signal),
                 partial_stdout: non_empty(stdout),
+                partial_stdout_truncated: stdout_truncated,
+                stderr: non_empty(stderr),
+                stderr_truncated,
             },
             SubprocessOutcome::Exited {
                 exit_code: Some(code),
                 stdout,
                 stderr,
                 stdout_truncated,
+                stderr_truncated,
                 duration_ms,
                 ..
             } => {
                 if agent_mode {
-                    self.classify_agent(code, stdout, stderr, stdout_truncated, duration_ms)
+                    self.classify_agent(
+                        code,
+                        stdout,
+                        stderr,
+                        stdout_truncated,
+                        stderr_truncated,
+                        duration_ms,
+                    )
                 } else {
-                    classify_plain_exit(code, stdout, stderr, duration_ms)
+                    classify_plain_exit(
+                        code,
+                        stdout,
+                        stderr,
+                        stdout_truncated,
+                        stderr_truncated,
+                        duration_ms,
+                    )
                 }
             }
         }
@@ -142,6 +175,7 @@ impl CodeRabbitCliAdapter {
         stdout: String,
         stderr: String,
         stdout_truncated: bool,
+        stderr_truncated: bool,
         duration_ms: u64,
     ) -> LocalOutcome {
         let terminal = parse_ndjson_terminal(&stdout);
@@ -189,6 +223,9 @@ impl CodeRabbitCliAdapter {
                 return LocalOutcome::FailedTransient {
                     reason,
                     partial_stdout: non_empty(stdout),
+                    partial_stdout_truncated: stdout_truncated,
+                    stderr: non_empty(stderr),
+                    stderr_truncated,
                 };
             }
             Some(TerminalEvent::UnknownCompleteStatus) => {
@@ -202,6 +239,9 @@ impl CodeRabbitCliAdapter {
                     reason: "coderabbit-cli emitted an unrecognized or missing complete status"
                         .to_owned(),
                     partial_stdout: non_empty(stdout),
+                    partial_stdout_truncated: stdout_truncated,
+                    stderr: non_empty(stderr),
+                    stderr_truncated,
                 };
             }
             Some(TerminalEvent::Completed { .. }) | None => {}
@@ -249,6 +289,9 @@ impl CodeRabbitCliAdapter {
                 reason: "coderabbit-cli exited 0 without emitting a terminal NDJSON event"
                     .to_owned(),
                 partial_stdout: non_empty(stdout),
+                partial_stdout_truncated: stdout_truncated,
+                stderr: non_empty(stderr),
+                stderr_truncated,
             };
         }
 
@@ -259,6 +302,9 @@ impl CodeRabbitCliAdapter {
         LocalOutcome::FailedTransient {
             reason: format!("coderabbit-cli exited with status {exit_code}"),
             partial_stdout: non_empty(stdout),
+            partial_stdout_truncated: stdout_truncated,
+            stderr: non_empty(stderr),
+            stderr_truncated,
         }
     }
 }
@@ -305,6 +351,8 @@ fn classify_plain_exit(
     exit_code: i32,
     stdout: String,
     stderr: String,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
     duration_ms: u64,
 ) -> LocalOutcome {
     match exit_code {
@@ -335,6 +383,9 @@ fn classify_plain_exit(
                 LocalOutcome::FailedTransient {
                     reason: format!("coderabbit-cli exited with status {code}"),
                     partial_stdout: non_empty(stdout),
+                    partial_stdout_truncated: stdout_truncated,
+                    stderr: non_empty(stderr),
+                    stderr_truncated,
                 }
             }
         }
@@ -791,6 +842,9 @@ mod tests {
             LocalOutcome::FailedTransient {
                 ref reason,
                 partial_stdout: Some(ref s),
+                partial_stdout_truncated: false,
+                stderr: None,
+                stderr_truncated: false,
             } if !reason.contains("sk-sentinel") && s == err_stdout
         ));
 
@@ -1058,6 +1112,7 @@ mod tests {
                     LocalOutcome::FailedTransient {
                         ref reason,
                         partial_stdout: Some(ref s),
+                        ..
                     } if s == &payload
                         && reason == "coderabbit-cli exited with status 1"
                         && !reason.contains(et)

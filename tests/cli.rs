@@ -2771,3 +2771,235 @@ enabled = true
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn failed_attempts_surface_bounded_redacted_diagnostics_without_leaking_to_state_logs_or_rate_limited()
+ {
+    let dir = tempdir().unwrap();
+    let work = dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let state_file = dir.path().join("local-state.json");
+
+    let api_sentinel = "sk-api-key-sentinel-987654";
+    let pass_sentinel = "pass-secret-sentinel-123456";
+    let short_flag = "1";
+
+    // 1. Failing child emitting multi-line diagnostics + secrets + short flag.
+    let fail_script = write_script(
+        dir.path(),
+        "diag-fail.sh",
+        "printf 'stdout-line-1\\nstdout-line-2 key=%s pass=%s flag=%s\\n' \"$DIAG_API_KEY\" \"$DIAG_PASS_SECRET\" \"$DIAG_SHORT_FLAG\"\n\
+         printf 'stderr-line-1\\nstderr-line-2 key=%s pass=%s flag=%s\\n' \"$DIAG_API_KEY\" \"$DIAG_PASS_SECRET\" \"$DIAG_SHORT_FLAG\" >&2\n\
+         exit 1",
+    );
+    // 2. Failing child writing > 10 MiB to stderr (upstream `read_capped` overflow).
+    let big_script = write_script(
+        dir.path(),
+        "diag-big.sh",
+        "head -c 10500000 /dev/zero | tr '\\0' 'A' >&2\n\
+         printf '\\nTAIL_AFTER_CAP\\n' >&2\n\
+         exit 1",
+    );
+    // 3. Hanging child printing ANSI + CR + NUL on stderr before timing out.
+    let timeout_script = write_script(
+        dir.path(),
+        "diag-timeout.sh",
+        "printf '\\033[31mtimeout-ansi-err\\033[0m\\r\\nwith-nul-\\000-byte key=%s\\n' \"$DIAG_API_KEY\" >&2\n\
+         sleep 10",
+    );
+    // 4. Rate-limited child printing secret alongside matching stderr pattern.
+    let rl_script = write_script(
+        dir.path(),
+        "diag-rl.sh",
+        "printf 'Rate limit exceeded for key=%s pass=%s\\n' \"$DIAG_API_KEY\" \"$DIAG_PASS_SECRET\" >&2\n\
+         exit 1",
+    );
+
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            r#"schema_version = 1
+
+[profiles.diag-fail]
+kind = "command"
+bucket = "b-diag-fail"
+argv = [{fail_argv}]
+api_key_env = "DIAG_API_KEY"
+env_passthrough = ["DIAG_PASS_SECRET", "DIAG_SHORT_FLAG"]
+
+[profiles.diag-big]
+kind = "command"
+bucket = "b-diag-big"
+argv = [{big_argv}]
+
+[profiles.diag-timeout]
+kind = "command"
+bucket = "b-diag-timeout"
+argv = [{timeout_argv}]
+api_key_env = "DIAG_API_KEY"
+timeout_seconds = 1
+
+[profiles.diag-rl]
+kind = "command"
+bucket = "b-diag-rl"
+argv = [{rl_argv}]
+api_key_env = "DIAG_API_KEY"
+env_passthrough = ["DIAG_PASS_SECRET"]
+rate_limit_patterns = ["rate limit exceeded"]
+"#,
+            fail_argv = toml_path(&fail_script),
+            big_argv = toml_path(&big_script),
+            timeout_argv = toml_path(&timeout_script),
+            rl_argv = toml_path(&rl_script),
+        ),
+    )
+    .unwrap();
+
+    let repo_cfg = dir.path().join("repo.toml");
+    fs::write(
+        &repo_cfg,
+        "schema_version = 1\n[local]\nprofiles = [\"diag-rl\", \"diag-fail\", \"diag-big\", \"diag-timeout\"]\n",
+    )
+    .unwrap();
+
+    // JSON mode with RUST_LOG=trace to verify logs, stdout, and state file never leak secrets or snippet text.
+    let json_out = bin()
+        .current_dir(&work)
+        .env("RUST_LOG", "trace")
+        .env("DIAG_API_KEY", api_sentinel)
+        .env("DIAG_PASS_SECRET", pass_sentinel)
+        .env("DIAG_SHORT_FLAG", short_flag)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--config",
+            repo_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&json_out),
+        i32::from(exit_code::ALL_PROVIDERS_FAILED)
+    );
+    let env = parse_envelope(&json_out);
+    assert_eq!(env["data"]["action"], "all_failed");
+    let attempts = env["data"]["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 4);
+
+    let json_stderr = String::from_utf8_lossy(&json_out.stderr);
+    let json_stdout = String::from_utf8_lossy(&json_out.stdout);
+    let state_raw = fs::read_to_string(&state_file).unwrap();
+    for (label, text) in [
+        ("json stdout", json_stdout.as_ref()),
+        ("json stderr logs", json_stderr.as_ref()),
+        ("local-state.json", state_raw.as_str()),
+    ] {
+        assert!(
+            !text.contains(api_sentinel),
+            "api sentinel leaked in {label}"
+        );
+        assert!(
+            !text.contains(pass_sentinel),
+            "passthrough sentinel leaked in {label}"
+        );
+    }
+    assert!(
+        !json_stderr.contains("stderr-line-1"),
+        "snippet leaked into tracing logs: {json_stderr}"
+    );
+    assert!(
+        !state_raw.contains("stderr-line-1"),
+        "snippet leaked into local-state.json: {state_raw}"
+    );
+
+    // Attempt 0: RateLimited stays silent with zero snippet fields.
+    let rl_obj = attempts[0]["outcome"].as_object().unwrap();
+    assert_eq!(rl_obj["status"], "rate_limited");
+    assert!(!rl_obj.contains_key("stderr"));
+    assert!(!rl_obj.contains_key("partial_stdout"));
+    assert!(!rl_obj.contains_key("stderr_truncated"));
+    assert!(!rl_obj.contains_key("partial_stdout_truncated"));
+
+    // Attempt 1: FailedTransient preserves multi-line redacted snippets and short flag "1".
+    let fail_obj = attempts[1]["outcome"].as_object().unwrap();
+    assert_eq!(fail_obj["status"], "failed_transient");
+    assert_eq!(fail_obj["has_partial_stdout"], true);
+    let partial_stdout = fail_obj["partial_stdout"].as_str().unwrap();
+    assert!(partial_stdout.contains("stdout-line-1\nstdout-line-2"));
+    assert!(partial_stdout.contains("key=[REDACTED] pass=[REDACTED] flag=1"));
+    let stderr_snippet = fail_obj["stderr"].as_str().unwrap();
+    assert!(stderr_snippet.contains("stderr-line-1\nstderr-line-2"));
+    assert!(stderr_snippet.contains("key=[REDACTED] pass=[REDACTED] flag=1"));
+    assert!(!fail_obj.contains_key("stderr_truncated"));
+    assert!(!fail_obj.contains_key("partial_stdout_truncated"));
+
+    // Attempt 2: Upstream 10 MiB read_capped overflow keeps stderr_truncated = true
+    // and reflects the retained 10 MiB prefix (not bytes past the cap).
+    let big_obj = attempts[2]["outcome"].as_object().unwrap();
+    assert_eq!(big_obj["status"], "failed_transient");
+    assert_eq!(big_obj["has_partial_stdout"], false);
+    assert_eq!(big_obj["stderr_truncated"], true);
+    let big_stderr = big_obj["stderr"].as_str().unwrap();
+    assert!(big_stderr.len() <= 4_096);
+    assert!(big_stderr.chars().all(|c| c == 'A'));
+    assert!(!big_stderr.contains("TAIL_AFTER_CAP"));
+
+    // Attempt 3: TimedOut retains sanitized stderr without raw ESC/CR/NUL bytes.
+    let timeout_obj = attempts[3]["outcome"].as_object().unwrap();
+    assert_eq!(timeout_obj["status"], "failed_transient");
+    assert_eq!(timeout_obj["reason"], "command timed out");
+    let timeout_stderr = timeout_obj["stderr"].as_str().unwrap();
+    assert!(timeout_stderr.contains("timeout-ansi-err\nwith-nul--byte key=[REDACTED]"));
+    assert!(!timeout_stderr.contains('\x1b'));
+    assert!(!timeout_stderr.contains('\r'));
+    assert!(!timeout_stderr.contains('\0'));
+
+    // Human mode prints snippets strictly on stderr with empty stdout and redacts secrets.
+    let human_repo = dir.path().join("human-repo.toml");
+    fs::write(
+        &human_repo,
+        "schema_version = 1\n[local]\nprofiles = [\"diag-fail\", \"diag-big\"]\n",
+    )
+    .unwrap();
+    let human_out = bin()
+        .current_dir(&work)
+        .env("DIAG_API_KEY", api_sentinel)
+        .env("DIAG_PASS_SECRET", pass_sentinel)
+        .env("DIAG_SHORT_FLAG", short_flag)
+        .args([
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--config",
+            human_repo.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&human_out),
+        i32::from(exit_code::ALL_PROVIDERS_FAILED)
+    );
+    assert!(
+        human_out.stdout.is_empty(),
+        "expected empty stdout in human AllFailed mode, got: {}",
+        String::from_utf8_lossy(&human_out.stdout)
+    );
+    let human_stderr = String::from_utf8_lossy(&human_out.stderr);
+    assert!(!human_stderr.contains(api_sentinel));
+    assert!(!human_stderr.contains(pass_sentinel));
+    assert!(human_stderr.contains("    stderr:\n      stderr-line-1\n      stderr-line-2 key=[REDACTED] pass=[REDACTED] flag=1\n"));
+    assert!(human_stderr.contains("    partial_stdout:\n      stdout-line-1\n      stdout-line-2 key=[REDACTED] pass=[REDACTED] flag=1\n"));
+    assert!(human_stderr.contains("    stderr (truncated):"));
+}

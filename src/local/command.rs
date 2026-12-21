@@ -60,6 +60,8 @@ impl CommandAdapter {
                 exit_code: Some(code),
                 stdout,
                 stderr,
+                stdout_truncated,
+                stderr_truncated,
                 ..
             } => {
                 if self.profile.rate_limit_exit_codes.contains(&code) {
@@ -78,6 +80,9 @@ impl CommandAdapter {
                     LocalOutcome::FailedTransient {
                         reason: format!("command exited with status {code}"),
                         partial_stdout: non_empty(stdout),
+                        partial_stdout_truncated: stdout_truncated,
+                        stderr: non_empty(stderr),
+                        stderr_truncated,
                     }
                 }
             }
@@ -85,19 +90,37 @@ impl CommandAdapter {
                 exit_code: None,
                 signal,
                 stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
                 ..
             } => LocalOutcome::FailedTransient {
                 reason: format_signal_reason("command", signal),
                 partial_stdout: non_empty(stdout),
+                partial_stdout_truncated: stdout_truncated,
+                stderr: non_empty(stderr),
+                stderr_truncated,
             },
-            SubprocessOutcome::TimedOut { stdout, .. } => LocalOutcome::FailedTransient {
+            SubprocessOutcome::TimedOut {
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+                ..
+            } => LocalOutcome::FailedTransient {
                 reason: "command timed out".to_owned(),
                 partial_stdout: non_empty(stdout),
+                partial_stdout_truncated: stdout_truncated,
+                stderr: non_empty(stderr),
+                stderr_truncated,
             },
             SubprocessOutcome::ConfigError { reason } => LocalOutcome::FailedConfig { reason },
             SubprocessOutcome::IoError { reason } => LocalOutcome::FailedTransient {
                 reason,
                 partial_stdout: None,
+                partial_stdout_truncated: false,
+                stderr: None,
+                stderr_truncated: false,
             },
         }
     }
@@ -248,8 +271,11 @@ mod tests {
             stdout_only,
             LocalOutcome::FailedTransient {
                 partial_stdout: Some(ref s),
+                partial_stdout_truncated: false,
+                stderr: Some(ref err),
+                stderr_truncated: false,
                 ..
-            } if s == "rate limit exceeded"
+            } if s == "rate limit exceeded" && err == "generic crash"
         ));
     }
 }

@@ -172,7 +172,13 @@ pub enum LocalOutcome {
     /// Counts as a completed review; does NOT cascade to fallback.
     GateFailed { exit_code: i32, stdout: String, stderr: String, duration_ms: u64 },
     RateLimited { retry_after: Option<Duration>, scope: LimitScope, reason: String },
-    FailedTransient { reason: String, partial_stdout: Option<String> },
+    FailedTransient {
+        reason: String,
+        partial_stdout: Option<String>,
+        partial_stdout_truncated: bool,
+        stderr: Option<String>,
+        stderr_truncated: bool,
+    },
     FailedConfig { reason: String },
 }
 

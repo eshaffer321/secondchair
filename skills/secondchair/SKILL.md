@@ -39,7 +39,7 @@ Use `secondchair` with `--json` for structured output (logs stay on `stderr`; st
 | `4` | Sync drift (`sync --check`) | Report drifted files; run `sync --dry-run` or ask before applying. |
 | `5` | Auth / missing token error | Ask the user to fix credentials or env var. |
 | `6` | All profiles/providers exhausted | Stop and report cooldowns — do **not** run `reset`. |
-| `7` | All attempted providers failed | Report failures from `data`/`error` and stop. |
+| `7` | All attempted providers failed | Report failures from `data`/`error` (bounded redacted `stderr`/`partial_stdout` on `data.attempts`) and stop. |
 | `130`/`143` | Interrupted (`SIGINT`/`SIGTERM`) | Stop cleanly. |
 
 ## Guardrails

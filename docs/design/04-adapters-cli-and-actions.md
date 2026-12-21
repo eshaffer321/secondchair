@@ -53,12 +53,12 @@ Linear ASCII scanner (no `chrono`, no backtracking regexes), shared by PR adapte
   * `type: "complete"`, `status: "review_skipped"` → `LocalOutcome::Completed { review_skipped: true, .. }` (no review ran; reservation released).
   * `type: "action_required"` (`status: "awaiting_confirmation"` for paid credits) → `LocalOutcome::RateLimited { scope: RollingWindow, .. }` (never auto-authorizes paid credits).
   * Exit `2` (severity `--gate` triggered with findings) → `LocalOutcome::GateFailed` (counts as completed review; **does NOT cascade**).
-  * Exit `1` or `type: "error"` (or `type: "complete"` with `status: "error" | "failed"`) → if `errorType` is a non-blank string, `"rate_limit"` maps to `RateLimited` (parsing `metadata.waitTime` via `src/duration.rs`, 24 h clamp) and any other explicit `errorType` maps to `FailedTransient { partial_stdout }` without text fallback. When `errorType` is absent/blank/non-string, check error/stderr against anchored rate-limit templates (M0.4) → `RateLimited` (passing `metadata.waitTime` except on `BillingCycle`), else `FailedTransient { partial_stdout }` (preserves any findings emitted before failure). `policyGuidance` prose is never parsed for durations.
+  * Exit `1` or `type: "error"` (or `type: "complete"` with `status: "error" | "failed"`) → if `errorType` is a non-blank string, `"rate_limit"` maps to `RateLimited` (parsing `metadata.waitTime` via `src/duration.rs`, 24 h clamp) and any other explicit `errorType` maps to `FailedTransient` without text fallback. When `errorType` is absent/blank/non-string, check error/stderr against anchored rate-limit templates (M0.4) → `RateLimited` (passing `metadata.waitTime` except on `BillingCycle`), else `FailedTransient`. On all `FailedTransient` outcomes, `partial_stdout`, `stderr`, and both `*_truncated` flags are preserved (sanitized, redacted, and tail-bounded to `4_096` UTF-8 bytes per stream by `run_local`). `policyGuidance` prose is never parsed for durations.
   * If the user overrides `argv` without `--agent`, warn and fall back to exit-code handling (`0` = `Completed`).
 
 ### 2.3 `command` (Generic User Profile)
 * Generic exit-code contract: **exit `0` → always `LocalOutcome::Completed`** (never scans output for `"rate limit"`).
-* Non-zero exit matching `rate_limit_exit_codes` or `rate_limit_patterns` on `stderr` → `RateLimited`; otherwise `FailedTransient`.
+* Non-zero exit matching `rate_limit_exit_codes` or `rate_limit_patterns` on `stderr` → `RateLimited` (static reason, no vendor text); otherwise `FailedTransient` carrying bounded, sanitized, secret-redacted `stderr` and `partial_stdout` tails (`<= 4_096` UTF-8 bytes per stream, preserving upstream `10 MiB` truncation flags). On timeout, already-captured `stdout`/`stderr` and their truncation flags are retained.
 
 ## 3. Remote PR Adapters (`PrAdapter` — M1B & M2)
 
@@ -126,7 +126,7 @@ Global flags: `--config <path>`, `--user-config <path>`, `--state-file <path>`, 
 
 **Exit codes:** `0` success (including no-op, `AlreadyCompleted`, `Unconfirmed`, `Waiting`, `sync --check` clean, CI `dispatch` `AllExhausted` by default) · `1` runtime/conflict/`BudgetExceeded` · `2` usage/validation/unsupported backend/remote-write-outside-CI/local `GateFailed` · `3` overwrite or symlink refusal · `4` `sync --check` drift · `5` auth/permission (or all providers failed auth) · `6` all providers exhausted (`run`, or `dispatch --fail-on-exhausted`) · `7` all providers failed transiently (`run`).
 
-**`--json` envelope:** `stdout` is strictly a single JSON object `{ schema_version: 1, command, ok, timestamp, data, warnings, error }` (`data` serializes `DispatchReport` / `ReconcileOutcome` / `ReconcileBatchReport` / `LocalRunReport` / `StatusReport` / `ResetReport` / `SyncReport`); all `tracing` logs go to `stderr`.
+**`--json` envelope:** `stdout` is strictly a single JSON object `{ schema_version: 1, command, ok, timestamp, data, warnings, error }` (`data` serializes `DispatchReport` / `ReconcileOutcome` / `ReconcileBatchReport` / `LocalRunReport` / `StatusReport` / `ResetReport` / `SyncReport`); all `tracing` logs go to `stderr`. Under `schema_version = 1`, `LocalAttemptOutcome::FailedTransient` retains `has_partial_stdout` and adds optional `partial_stdout`, `partial_stdout_truncated`, `stderr`, and `stderr_truncated` fields (omitted when `None`/`false`); `RateLimited` never carries snippet fields, and human `stderr` renders indented snippet blocks (with `(truncated)` labels) only on `AllExhausted`/`AllFailed`.
 
 ## 5. Annotated `.github/workflows/secondchair.yml`
 

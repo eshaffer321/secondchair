@@ -1138,6 +1138,49 @@ fn write_attempt_lines<W: Write>(w: &mut W, attempts: &[LocalAttemptRecord]) -> 
             item.bucket,
             format_attempt_outcome(&item.outcome)
         )?;
+        if let LocalAttemptOutcome::FailedTransient {
+            partial_stdout,
+            partial_stdout_truncated,
+            stderr,
+            stderr_truncated,
+            ..
+        } = &item.outcome
+        {
+            write_diagnostic_block(w, "stderr", stderr.as_deref(), *stderr_truncated)?;
+            write_diagnostic_block(
+                w,
+                "partial_stdout",
+                partial_stdout.as_deref(),
+                *partial_stdout_truncated,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn write_diagnostic_block<W: Write>(
+    w: &mut W,
+    label: &str,
+    content: Option<&str>,
+    truncated: bool,
+) -> io::Result<()> {
+    match (content, truncated) {
+        (Some(text), false) => {
+            writeln!(w, "    {label}:")?;
+            for line in text.lines() {
+                writeln!(w, "      {line}")?;
+            }
+        }
+        (Some(text), true) => {
+            writeln!(w, "    {label} (truncated):")?;
+            for line in text.lines() {
+                writeln!(w, "      {line}")?;
+            }
+        }
+        (None, true) => {
+            writeln!(w, "    {label} (truncated): (empty after sanitization)")?;
+        }
+        (None, false) => {}
     }
     Ok(())
 }
@@ -1391,5 +1434,68 @@ mod tests {
         write_human_reset(&mut reset_out, &reset).unwrap();
         let reset_text = String::from_utf8(reset_out).unwrap();
         assert!(reset_text.contains("No cooldowns or reservations cleared"));
+    }
+
+    #[test]
+    fn human_run_renders_failed_attempt_snippets_only_on_all_failed_or_exhausted() {
+        let failed_attempt = LocalAttemptRecord {
+            profile: ProviderName::try_from("primary").unwrap(),
+            bucket: BucketId::try_from("primary").unwrap(),
+            outcome: LocalAttemptOutcome::FailedTransient {
+                reason: "command exited with status 1".to_owned(),
+                has_partial_stdout: true,
+                partial_stdout: Some("partial-line-1\npartial-line-2".to_owned()),
+                partial_stdout_truncated: true,
+                stderr: Some("stderr-line-1\nstderr-line-2".to_owned()),
+                stderr_truncated: false,
+            },
+        };
+        let empty_trunc_attempt = LocalAttemptRecord {
+            profile: ProviderName::try_from("secondary").unwrap(),
+            bucket: BucketId::try_from("secondary").unwrap(),
+            outcome: LocalAttemptOutcome::FailedTransient {
+                reason: "command exited with status 1".to_owned(),
+                has_partial_stdout: false,
+                partial_stdout: None,
+                partial_stdout_truncated: false,
+                stderr: None,
+                stderr_truncated: true,
+            },
+        };
+
+        let all_failed = LocalRunReport::AllFailed {
+            skipped: Vec::new(),
+            attempts: vec![failed_attempt.clone(), empty_trunc_attempt],
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        write_human_run(&mut out, &mut err, &all_failed, &[], false).unwrap();
+        assert!(out.is_empty());
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(err_text.contains("    stderr:\n      stderr-line-1\n      stderr-line-2\n"));
+        assert!(err_text.contains(
+            "    partial_stdout (truncated):\n      partial-line-1\n      partial-line-2\n"
+        ));
+        assert!(err_text.contains("    stderr (truncated): (empty after sanitization)\n"));
+
+        let completed = LocalRunReport::Completed {
+            profile: ProviderName::try_from("fallback").unwrap(),
+            bucket: BucketId::try_from("fallback").unwrap(),
+            exit_code: 0,
+            duration_ms: 12,
+            reused: false,
+            review_skipped: false,
+            stdout: "winner-output\n".to_owned(),
+            stderr: String::new(),
+            skipped: Vec::new(),
+            attempts: vec![failed_attempt],
+        };
+        let mut c_out = Vec::new();
+        let mut c_err = Vec::new();
+        write_human_run(&mut c_out, &mut c_err, &completed, &[], false).unwrap();
+        assert_eq!(String::from_utf8(c_out).unwrap(), "winner-output\n");
+        let c_err_text = String::from_utf8(c_err).unwrap();
+        assert!(!c_err_text.contains("stderr-line-1"));
+        assert!(!c_err_text.contains("partial-line-1"));
     }
 }

@@ -1065,7 +1065,7 @@ async fn coderabbit_cli_ndjson_and_agentless_fallback_invariants() {
     let err_script = write_raw_script(
         dir.path(),
         "cr-err",
-        "echo '{\"type\":\"finding\",\"id\":99}'\necho '{\"type\":\"error\",\"message\":\"upstream timeout\"}'\nexit 1",
+        "echo 'stderr-diagnostic-line' >&2\necho '{\"type\":\"finding\",\"id\":99}'\necho '{\"type\":\"error\",\"message\":\"upstream timeout\"}'\nexit 1",
     );
     let err_adapter = CodeRabbitCliAdapter::new(
         id_cr.clone(),
@@ -1076,8 +1076,11 @@ async fn coderabbit_cli_ndjson_and_agentless_fallback_invariants() {
         err_out,
         LocalOutcome::FailedTransient {
             partial_stdout: Some(ref s),
+            partial_stdout_truncated: false,
+            stderr: Some(ref err),
+            stderr_truncated: false,
             ..
-        } if s.contains("\"id\":99")
+        } if s.contains("\"id\":99") && err.contains("stderr-diagnostic-line")
     ));
 
     let billing_script = write_raw_script(
@@ -1270,7 +1273,7 @@ async fn timeout_kills_surviving_descendant_holding_pipes_open_and_preserves_par
     let script = write_raw_script(
         dir.path(),
         "hang-parent-waits",
-        "sleep 60 &\nchild=$!\nprintf '%s' \"$child\" > \"$PID_FILE.tmp\"\nmv \"$PID_FILE.tmp\" \"$PID_FILE\"\nprintf 'partial-parent-waits\\n'\nwait",
+        "sleep 60 &\nchild=$!\nprintf '%s' \"$child\" > \"$PID_FILE.tmp\"\nmv \"$PID_FILE.tmp\" \"$PID_FILE\"\nprintf 'partial-parent-waits\\n'\nprintf 'partial-stderr-waits\\n' >&2\nwait",
     );
 
     let rt = LocalRuntime {
@@ -1300,12 +1303,25 @@ async fn timeout_kills_surviving_descendant_holding_pipes_open_and_preserves_par
         elapsed < Duration::from_secs(5),
         "timeout hung instead of returning promptly: {elapsed:?}"
     );
-    let SubprocessOutcome::TimedOut { stdout, .. } = outcome else {
+    let SubprocessOutcome::TimedOut {
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        ..
+    } = outcome
+    else {
         panic!("expected TimedOut, got {outcome:?}");
     };
+    assert!(!stdout_truncated);
+    assert!(!stderr_truncated);
     assert!(
         stdout.contains("partial-parent-waits"),
         "expected partial stdout, got {stdout:?}"
+    );
+    assert!(
+        stderr.contains("partial-stderr-waits"),
+        "expected partial stderr, got {stderr:?}"
     );
 
     let raw_pid: i32 = fs::read_to_string(&pid_file)

@@ -139,7 +139,9 @@ pub enum SubprocessOutcome {
     },
     TimedOut {
         stdout: String,
+        stderr: String,
         stdout_truncated: bool,
+        stderr_truncated: bool,
         duration_ms: u64,
     },
     /// Configuration or precondition error (missing `api_key_env`, forbidden
@@ -339,7 +341,9 @@ pub(crate) async fn run_subprocess_with_cap(
     if timeout.is_zero() {
         return SubprocessOutcome::TimedOut {
             stdout: String::new(),
+            stderr: String::new(),
             stdout_truncated: false,
+            stderr_truncated: false,
             duration_ms: 0,
         };
     }
@@ -358,7 +362,9 @@ pub(crate) async fn run_subprocess_with_cap(
     if remaining.is_zero() {
         return SubprocessOutcome::TimedOut {
             stdout: String::new(),
+            stderr: String::new(),
             stdout_truncated: false,
+            stderr_truncated: false,
             duration_ms: elapsed_ms(started),
         };
     }
@@ -478,7 +484,9 @@ pub(crate) async fn run_subprocess_with_cap(
             guard.terminate().await;
             SubprocessOutcome::TimedOut {
                 stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr_buf).into_owned(),
                 stdout_truncated,
+                stderr_truncated,
                 duration_ms,
             }
         }
@@ -598,7 +606,9 @@ async fn collect_git_diff(
             guard.terminate().await;
             Err(SubprocessOutcome::TimedOut {
                 stdout: String::new(),
+                stderr: String::new(),
                 stdout_truncated: false,
+                stderr_truncated: false,
                 duration_ms: elapsed_ms(started),
             })
         }
