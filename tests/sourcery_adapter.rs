@@ -1306,6 +1306,93 @@ fn sourcery_replays_pr342_a23dc9a_and_2e8b7bc_fixtures_and_in_place_update_basel
 
     let r_2e8_after = receipt(&sha_2e8, parse_ts("2026-12-20T17:50:36Z"), Some(run_id));
     assert_eq!(adapter.probe(&r_2e8_after, &ev_2e8), expected);
+
+    // 4. Late un-SHA-tagged skip comment from an earlier commit arriving strictly
+    //    after a newer SHA is dispatched AND after that SHA's check-run timestamp
+    //    must not trigger failover once a Sourcery check run exists for the new SHA.
+    let new_sha = sha('e');
+    let r_new = receipt(&new_sha, parse_ts("2026-12-20T17:50:30Z"), None);
+    let mut late_comments = a23_comments;
+    late_comments[0].created_at = parse_ts("2026-12-20T17:50:45Z");
+    late_comments[0].updated_at = parse_ts("2026-12-20T17:50:45Z");
+
+    let app = GhApp {
+        id: 48_477,
+        slug: DEFAULT_SOURCERY_APP_SLUG.to_owned(),
+    };
+    let in_progress_run = GhCheckRun {
+        id: 900_001,
+        name: DEFAULT_SOURCERY_CHECK_NAME.to_owned(),
+        head_sha: new_sha.clone(),
+        status: "in_progress".to_owned(),
+        conclusion: None,
+        started_at: Some(parse_ts("2026-12-20T17:50:37Z")),
+        completed_at: None,
+        output_title: Some("Reviewing".to_owned()),
+        output_summary: None,
+        app: Some(app.clone()),
+    };
+    let ev_new_in_progress = make_ev(
+        &new_sha,
+        parse_ts("2026-12-20T17:50:46Z"),
+        vec![in_progress_run],
+        late_comments.clone(),
+    );
+    assert_eq!(
+        adapter.probe(&r_new, &ev_new_in_progress),
+        ProbeVerdict::InProgress {
+            evidence: "check_run_in_progress".to_owned(),
+        }
+    );
+
+    let success_run = GhCheckRun {
+        id: 900_002,
+        name: DEFAULT_SOURCERY_CHECK_NAME.to_owned(),
+        head_sha: new_sha.clone(),
+        status: "completed".to_owned(),
+        conclusion: Some("success".to_owned()),
+        started_at: Some(parse_ts("2026-12-20T17:50:35Z")),
+        completed_at: Some(parse_ts("2026-12-20T17:50:37Z")),
+        output_title: Some("Review completed".to_owned()),
+        output_summary: None,
+        app: Some(app.clone()),
+    };
+    let ev_new_success = make_ev(
+        &new_sha,
+        parse_ts("2026-12-20T17:50:46Z"),
+        vec![success_run],
+        late_comments.clone(),
+    );
+    assert_eq!(
+        adapter.probe(&r_new, &ev_new_success),
+        ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
+            evidence: "check_run_success".to_owned(),
+            billable_credits: None,
+        })
+    );
+
+    let other_skip_run = GhCheckRun {
+        id: 900_003,
+        name: DEFAULT_SOURCERY_CHECK_NAME.to_owned(),
+        head_sha: new_sha.clone(),
+        status: "completed".to_owned(),
+        conclusion: Some("skipped".to_owned()),
+        started_at: Some(parse_ts("2026-12-20T17:50:35Z")),
+        completed_at: Some(parse_ts("2026-12-20T17:50:37Z")),
+        output_title: Some("⏭️ Skipped".to_owned()),
+        output_summary: Some("Skipped for another reason.".to_owned()),
+        app: Some(app),
+    };
+    let ev_new_other_skip = make_ev(
+        &new_sha,
+        parse_ts("2026-12-20T17:50:46Z"),
+        vec![other_skip_run],
+        late_comments,
+    );
+    assert_eq!(
+        adapter.probe(&r_new, &ev_new_other_skip),
+        ProbeVerdict::Waiting
+    );
 }
 
 #[test]

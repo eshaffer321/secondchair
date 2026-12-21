@@ -289,6 +289,7 @@ impl PrAdapter for SourceryAdapter {
     fn probe(&self, receipt: &PendingReceipt, evidence: &PrEvidence) -> ProbeVerdict {
         let mut signals = Vec::new();
 
+        let mut has_matching_check_run = false;
         if let Some(page) = &evidence.check_runs {
             for run in &page.items {
                 if let Some(sig) = evaluate_comment_bot_check_run(
@@ -299,31 +300,35 @@ impl PrAdapter for SourceryAdapter {
                     PROVISIONAL_RATE_LIMIT_CHECK_HEADERS,
                     PROVISIONAL_BENIGN_NOOP_CHECK_HEADERS,
                 ) {
+                    has_matching_check_run = true;
                     signals.push(sig);
                 } else if matches_check_run(
                     run,
                     receipt,
                     &self.config.app_slug,
                     &self.config.check_name,
-                ) && run.status.eq_ignore_ascii_case("completed")
-                    && run.conclusion.as_deref().is_some_and(|c| {
-                        c.eq_ignore_ascii_case("skipped") || c.eq_ignore_ascii_case("neutral")
-                    })
-                    && run
-                        .output_summary
-                        .as_deref()
-                        .is_some_and(matches_oss_line_limit_skip)
-                {
-                    // Scoped strictly to Sourcery `completed` `skipped`/`neutral`
-                    // runs: never emits `QuotaDenied` or `Succeeded` from `output_summary`.
-                    signals.push(RankedSignal {
-                        source: SignalSource::CheckRun,
-                        id: run.id,
-                        timestamp: check_run_signal_timestamp(run),
-                        verdict: ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
-                            reason: OSS_LINE_LIMIT_EXCEEDED_REASON.to_owned(),
-                        }),
-                    });
+                ) {
+                    has_matching_check_run = true;
+                    if run.status.eq_ignore_ascii_case("completed")
+                        && run.conclusion.as_deref().is_some_and(|c| {
+                            c.eq_ignore_ascii_case("skipped") || c.eq_ignore_ascii_case("neutral")
+                        })
+                        && run
+                            .output_summary
+                            .as_deref()
+                            .is_some_and(matches_oss_line_limit_skip)
+                    {
+                        // Scoped strictly to Sourcery `completed` `skipped`/`neutral`
+                        // runs: never emits `QuotaDenied` or `Succeeded` from `output_summary`.
+                        signals.push(RankedSignal {
+                            source: SignalSource::CheckRun,
+                            id: run.id,
+                            timestamp: check_run_signal_timestamp(run),
+                            verdict: ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
+                                reason: OSS_LINE_LIMIT_EXCEEDED_REASON.to_owned(),
+                            }),
+                        });
+                    }
                 }
             }
         }
@@ -347,7 +352,12 @@ impl PrAdapter for SourceryAdapter {
                             reason: "review_rate_limited".to_owned(),
                         }),
                     });
-                } else if matches_oss_line_limit_skip(&comment.body) {
+                } else if !has_matching_check_run && matches_oss_line_limit_skip(&comment.body) {
+                    // Fallback only when no Sourcery check run exists for `receipt.sha`
+                    // (issue comments carry no SHA, so SHA-bound check runs stay
+                    // authoritative whenever present). Residual caveat: a late skip
+                    // comment from an earlier commit arriving after dispatch but before
+                    // the new commit's check run is created still cannot be disambiguated.
                     signals.push(RankedSignal {
                         source: SignalSource::IssueComment,
                         id: comment.id,
