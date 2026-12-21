@@ -1,13 +1,16 @@
 //! Integration tests for Slice 2.2 (`src/pr/sourcery.rs`, updated per PR #342 `M0.8`):
-//! - Sanitized PR #342 fixture replays (`a23dc9a` comment + check run, `2e8b7bc` check run only)
+//! - Sanitized PR #342 (`a23dc9a` comment + check run, `2e8b7bc` check run only)
+//!   and PR #10 (`20587f4` monthly OSS allowance check run + comment) fixture replays
 //! - Declared evidence fetching (`issue_comments`, `pull_reviews`, and `check_runs`
 //!   with `filter=all&check_name=Sourcery%20review`; never `commit_statuses` or `remote_poll`)
 //! - Trigger comment + marker formatting, `dispatched_at_override`, and
 //!   `Ambiguous` vs `Rejected(TransientFailure)` / `Rejected(ConfigError)` mapping
 //! - Check-run baselines (incl. in-place update boundary), `commit_id` mismatch
 //!   rejection, prompt-injection defense, and exact-second cross-endpoint tie-breaking
-//! - End-to-end `dispatch_pr` / `reconcile_pr` cascades (`CodeRabbit → sourcery`
-//!   and `sourcery → Greptile` on PR #342 `OPEN_SOURCE_LINE_LIMIT_EXCEEDED` skip)
+//! - End-to-end `dispatch_pr` / `reconcile_pr` cascades (`CodeRabbit → sourcery`,
+//!   `sourcery → Greptile` on PR #342 `OPEN_SOURCE_LINE_LIMIT_EXCEEDED`, and
+//!   `sourcery → Greptile` on PR #10 `OPEN_SOURCE_LIMIT_REACHED` `BillingCycle`
+//!   with subsequent cross-author PR skipping `sourcery`)
 //!   and sentinel token redaction across errors, `Debug`, `tracing` logs, JSON
 //!   output, and persisted `PrState`.
 
@@ -40,8 +43,8 @@ use secondchair::pr::sourcery::{
 use secondchair::pr::state::{PendingReceipt, PrState, format_attempt_id};
 use secondchair::pr::{
     AttemptDisposition, DispatchReport, EvidenceRequirements, PagedResult, PrAdapter,
-    PrDispatchContext, PrEvidence, PrRuntime, ProbeVerdict, ReconcileSettlement, RemotePollState,
-    TriggerResult,
+    PrDispatchContext, PrEvidence, PrRuntime, PrSkipReason, ProbeVerdict, ReconcileSettlement,
+    RemotePollState, TriggerResult,
 };
 use secondchair::types::{
     AttemptStatus, CommitSha, LimitScope, PrNumber, ProviderKind, ProviderName, RepoSlug,
@@ -59,7 +62,11 @@ const PR342_CHECK_RUNS_A23: &str = include_str!("fixtures/sourcery/pr342_a23dc9a
 const PR342_COMMENTS_A23: &str =
     include_str!("fixtures/sourcery/pr342_a23dc9a_issue_comments.json");
 const PR342_CHECK_RUNS_2E8: &str = include_str!("fixtures/sourcery/pr342_2e8b7bc_check_runs.json");
+const PR10_SHA_205: &str = "20587f46923d0bd099605fd6db8d3ec285bbde59";
+const PR10_CHECK_RUNS_205: &str = include_str!("fixtures/sourcery/pr10_20587f4_check_runs.json");
+const PR10_COMMENTS_205: &str = include_str!("fixtures/sourcery/pr10_20587f4_issue_comments.json");
 const OSS_LINE_LIMIT_REASON: &str = "OPEN_SOURCE_LINE_LIMIT_EXCEEDED";
+const OSS_LIMIT_REACHED_REASON: &str = "OPEN_SOURCE_LIMIT_REACHED";
 
 // --- Deterministic test harness ---
 
@@ -1574,5 +1581,523 @@ fn sourcery_probe_enforces_baselines_app_slug_ties_and_review_commit_id() {
             scope: LimitScope::RollingWindow,
             reason: "review_rate_limited".to_owned(),
         })
+    );
+}
+
+#[tokio::test]
+async fn sourcery_pr10_oss_monthly_allowance_cascades_to_greptile_and_sets_billing_cycle() {
+    let gh = MockServer::start().await;
+    let gr = MockServer::start().await;
+    // Just before PR #10 check-run completed_at (`2026-12-21T17:57:34Z`).
+    let clock = StepClock::new(parse_ts("2026-12-21T17:57:20Z"));
+    let head_pr10: CommitSha = PR10_SHA_205.parse().unwrap();
+    let head_pr11 = sha('b');
+    let expected_reset = parse_ts("2027-01-01T00:00:00Z");
+    let vars = VarBackend::new(None);
+    vars.mount(&gh).await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(10, &head_pr10, "bob")))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/11"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(11, &head_pr11, "carol")))
+        .mount(&gh)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1,
+            "login": "secondchair-bot",
+            "type": "User"
+        })))
+        .mount(&gh)
+        .await;
+
+    // Undeclared endpoint for both Sourcery and Greptile: must never be fetched.
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head_pr10}/statuses"
+        )))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&gh)
+        .await;
+
+    let comments = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let comment_get_calls = Arc::new(AtomicUsize::new(0));
+    let comments_get = Arc::clone(&comments);
+    let comment_get_calls_cb = Arc::clone(&comment_get_calls);
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/issues/10/comments"))
+        .respond_with(move |_req: &Request| {
+            comment_get_calls_cb.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(comments_get.lock().unwrap().clone())
+        })
+        // 1: initial dispatch marker scan, 2: sourcery reconcile evidence, 3: cascade marker scan.
+        .expect(3)
+        .mount(&gh)
+        .await;
+
+    let comments_post = Arc::clone(&comments);
+    let clock_post = clock.clone();
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/secondchair/issues/10/comments"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let text = body["body"].as_str().unwrap().to_owned();
+            let c = comment_json(400, &text, clock_post.now(), "secondchair-bot", "User");
+            comments_post.lock().unwrap().push(c.clone());
+            ResponseTemplate::new(201).set_body_json(c)
+        })
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    // Subsequent PR #11 scans comments for markers (empty) and never posts a Sourcery comment.
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/issues/11/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&gh)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/secondchair/issues/11/comments"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&gh)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/10/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    // Replay the exact sanitized PR #10 `20587f4` check-run fixture.
+    let fixture_body: Value = serde_json::from_str(PR10_CHECK_RUNS_205).unwrap();
+    let check_get_calls = Arc::new(AtomicUsize::new(0));
+    let check_get_calls_cb = Arc::clone(&check_get_calls);
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head_pr10}/check-runs"
+        )))
+        .and(query_param("filter", "all"))
+        .and(query_param("check_name", DEFAULT_SOURCERY_CHECK_NAME))
+        .respond_with(move |_req: &Request| {
+            check_get_calls_cb.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(fixture_body.clone())
+        })
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    // Provisional/synthetic M0.3 Greptile endpoints.
+    Mock::given(method("GET"))
+        .and(path("/v1/repositories"))
+        .and(query_param("remoteUrl", "github.com/acme/secondchair"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": "repo-gr-1", "remoteUrl": "github.com/acme/secondchair" }
+        ])))
+        .expect(2)
+        .mount(&gr)
+        .await;
+
+    let gr_post_calls = Arc::new(AtomicUsize::new(0));
+    let gr_post_calls_cb = Arc::clone(&gr_post_calls);
+    Mock::given(method("POST"))
+        .and(path("/v1/code-reviews"))
+        .respond_with(move |_req: &Request| {
+            let n = gr_post_calls_cb.fetch_add(1, Ordering::SeqCst) + 10;
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": format!("rev-gr-{n}"),
+                "status": "PENDING"
+            }))
+        })
+        .expect(2)
+        .mount(&gr)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/code-reviews/rev-gr-10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "rev-gr-10",
+            "status": "COMPLETED",
+            "billableCredits": 2,
+            "headCommitKey": head_pr10.as_str()
+        })))
+        .expect(1)
+        .mount(&gr)
+        .await;
+
+    let repo_cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+
+[[providers]]
+name = "sourcery"
+kind = "sourcery"
+enabled = true
+breaker_scope = "provider+author"
+monthly_cap = 20
+reset_day = 1
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+monthly_cap = 50
+credits_per_dispatch = 1
+reset_day = 1
+"#,
+    )
+    .unwrap();
+    let engine_cfg = repo_cfg
+        .build_pr_engine_config_with_loopback_for_tests(Some(&gr.uri()), Arc::new(clock.clone()))
+        .unwrap();
+    let (rt, store) = build_harness(&gh.uri(), &clock, TestEnv::with_greptile(GREPTILE_KEY));
+    let log_buf = SharedLogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log_buf.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // 1. Dispatch PR #10 selects sourcery.
+    let d_report = dispatch_pr(
+        &repo(),
+        pr(10),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        d_report,
+        DispatchReport::Dispatched { ref receipt, .. } if receipt.provider == pname("sourcery")
+    ));
+
+    // 2. Reconcile classifies the PR #10 skipped check run as BillingCycle QuotaDenied and cascades.
+    clock.advance_secs(20);
+    let r1 = reconcile_pr(
+        &repo(),
+        pr(10),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    match &r1.settlement {
+        ReconcileSettlement::Resolved {
+            provider,
+            disposition,
+            ..
+        } => {
+            assert_eq!(provider, &pname("sourcery"));
+            let expected = AttemptDisposition::QuotaDenied {
+                retry_after: None,
+                scope: LimitScope::BillingCycle,
+                reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+            };
+            assert_eq!(disposition, &expected);
+            assert_eq!(disposition.sanitized(), expected);
+            assert!(format!("{disposition:?}").contains(OSS_LIMIT_REACHED_REASON));
+        }
+        other => panic!("expected BillingCycle QuotaDenied settlement, got {other:?}"),
+    }
+    assert!(matches!(
+        r1.cascade,
+        Some(DispatchReport::Dispatched { ref receipt, .. })
+            if receipt.provider == pname("greptile") && receipt.remote_review_id.as_deref() == Some("rev-gr-10")
+    ));
+
+    let r1_json = serde_json::to_string(&r1).unwrap();
+    assert!(
+        r1_json.contains(OSS_LIMIT_REACHED_REASON),
+        "expected {OSS_LIMIT_REACHED_REASON} in JSON: {r1_json}"
+    );
+
+    // 3. Reconcile Greptile via remote_poll (zero extra GitHub list calls).
+    let comment_gets_before = comment_get_calls.load(Ordering::SeqCst);
+    let check_gets_before = check_get_calls.load(Ordering::SeqCst);
+    clock.advance_secs(15);
+    let r2 = reconcile_pr(
+        &repo(),
+        pr(10),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        comment_get_calls.load(Ordering::SeqCst),
+        comment_gets_before
+    );
+    assert_eq!(check_get_calls.load(Ordering::SeqCst), check_gets_before);
+    assert!(matches!(
+        r2.settlement,
+        ReconcileSettlement::Resolved {
+            ref provider,
+            disposition: AttemptDisposition::Succeeded {
+                billable_credits: Some(2),
+                ..
+            },
+            ..
+        } if provider == &pname("greptile")
+    ));
+
+    let state = vars.state().unwrap();
+    assert!(state.pending_dispatches.is_empty());
+    let sourcery_state = &state.providers[&pname("sourcery")];
+    assert_eq!(sourcery_state.monthly_count, 0);
+    assert_eq!(sourcery_state.exhausted_until, Some(expected_reset));
+    assert_eq!(
+        sourcery_state.exhausted_reason.as_deref(),
+        Some(OSS_LIMIT_REACHED_REASON)
+    );
+    assert!(sourcery_state.cooldown_until.is_none());
+    assert!(sourcery_state.author_cooldowns.is_empty());
+    assert_eq!(sourcery_state.consecutive_timeouts, 0);
+    assert_eq!(state.providers[&pname("greptile")].monthly_count, 2);
+
+    // 4. Subsequent PR #11 by a different author skips sourcery with BillingCycleExhausted
+    //    (provider-wide even with `breaker_scope = "provider+author"`) and selects greptile.
+    let d_pr11 = dispatch_pr(
+        &repo(),
+        pr(11),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    match &d_pr11 {
+        DispatchReport::Dispatched {
+            receipt, skipped, ..
+        } => {
+            assert_eq!(receipt.provider, pname("greptile"));
+            assert_eq!(receipt.remote_review_id.as_deref(), Some("rev-gr-11"));
+            assert_eq!(skipped.len(), 1);
+            assert_eq!(skipped[0].provider, pname("sourcery"));
+            assert_eq!(
+                skipped[0].reason,
+                PrSkipReason::BillingCycleExhausted {
+                    until: expected_reset,
+                    reason: Some(OSS_LIMIT_REACHED_REASON.to_owned()),
+                }
+            );
+        }
+        other => panic!("expected PR #11 dispatch to greptile, got {other:?}"),
+    }
+
+    assert_no_sentinels(&vars.raw_json().unwrap(), "persisted PrState");
+    assert_no_sentinels(&r1_json, "reconcile1 json");
+    assert_no_sentinels(&serde_json::to_string(&r2).unwrap(), "reconcile2 json");
+    assert_no_sentinels(
+        &serde_json::to_string(&d_pr11).unwrap(),
+        "pr11 dispatch json",
+    );
+    assert_no_sentinels(&log_buf.contents(), "billing cycle cascade tracing logs");
+}
+
+#[test]
+fn sourcery_replays_pr10_20587f4_fixtures_and_enforces_check_run_authority() {
+    let adapter = SourceryAdapter::with_defaults(pname("sourcery"));
+    let sha_205: CommitSha = PR10_SHA_205.parse().unwrap();
+    let expected = ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+        retry_after: None,
+        scope: LimitScope::BillingCycle,
+        reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+    });
+
+    let runs = parse_check_runs_fixture(PR10_CHECK_RUNS_205);
+    let comments = parse_comments_fixture(PR10_COMMENTS_205);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(comments.len(), 1);
+
+    let receipt = |dispatched_at: DateTime<Utc>, baseline_check_run_id| PendingReceipt {
+        attempt_id: format_attempt_id(pr(10), &sha_205, 1),
+        pr_number: pr(10),
+        sha: sha_205.clone(),
+        provider: pname("sourcery"),
+        provider_kind: ProviderKind::Sourcery,
+        trigger_mode: TriggerMode::Comment,
+        attempt: 1,
+        status: AttemptStatus::Pending,
+        pr_author: "dev".to_owned(),
+        dispatched_at,
+        first_in_progress_at: None,
+        trigger_comment_id: Some(10),
+        baseline_check_run_id,
+        baseline_status_id: None,
+        baseline_review_id: None,
+        remote_review_id: None,
+        charged_window_start: None,
+        charged_credits: 0,
+        reservation_settled: false,
+    };
+    let make_ev = |captured_at: DateTime<Utc>,
+                   runs: Vec<GhCheckRun>,
+                   comments: Vec<GhIssueComment>| PrEvidence {
+        repo: repo(),
+        pr_number: pr(10),
+        head_sha: sha_205.clone(),
+        captured_at,
+        issue_comments: Some(PagedResult {
+            items: comments,
+            truncated: false,
+        }),
+        reviews: Some(PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        check_runs: Some(PagedResult {
+            items: runs,
+            truncated: false,
+        }),
+        commit_statuses: None,
+        remote_poll: RemotePollState::NotRequested,
+    };
+
+    // 1. Check run + comment replay matches BillingCycle QuotaDenied.
+    let r_before = receipt(parse_ts("2026-12-21T17:43:40Z"), None);
+    let ev_both = make_ev(
+        parse_ts("2026-12-21T17:57:40Z"),
+        runs.clone(),
+        comments.clone(),
+    );
+    assert_eq!(adapter.probe(&r_before, &ev_both), expected);
+
+    // 2. Check run only (comment omitted / stale) matches BillingCycle QuotaDenied.
+    let ev_check_only = make_ev(parse_ts("2026-12-21T17:57:40Z"), runs.clone(), Vec::new());
+    assert_eq!(adapter.probe(&r_before, &ev_check_only), expected);
+
+    // 3. Issue-comment fallback matches when no check run exists for `receipt.sha`.
+    let ev_comment_only = make_ev(
+        parse_ts("2026-12-21T17:44:00Z"),
+        Vec::new(),
+        comments.clone(),
+    );
+    assert_eq!(adapter.probe(&r_before, &ev_comment_only), expected);
+
+    // 4. Stale comment from before dispatch is ignored by temporal filter.
+    let r_after_comment = receipt(parse_ts("2026-12-21T17:57:20Z"), None);
+    let ev_stale_comment_only = make_ev(
+        parse_ts("2026-12-21T17:57:40Z"),
+        Vec::new(),
+        comments.clone(),
+    );
+    assert_eq!(
+        adapter.probe(&r_after_comment, &ev_stale_comment_only),
+        ProbeVerdict::Waiting
+    );
+
+    // 5. In-place check-run update (`id <= baseline_check_run_id`) requires
+    //    `floor(completed_at) > floor(dispatched_at)`.
+    let run_id = runs[0].id;
+    let r_same_sec = receipt(parse_ts("2026-12-21T17:57:34Z"), Some(run_id));
+    assert_eq!(
+        adapter.probe(&r_same_sec, &ev_check_only),
+        ProbeVerdict::Waiting
+    );
+
+    let r_one_sec_earlier = receipt(parse_ts("2026-12-21T17:57:33Z"), Some(run_id));
+    assert_eq!(adapter.probe(&r_one_sec_earlier, &ev_check_only), expected);
+
+    // 6. Matching check runs stay authoritative over un-SHA-tagged issue comments.
+    let app = GhApp {
+        id: 48_477,
+        slug: DEFAULT_SOURCERY_APP_SLUG.to_owned(),
+    };
+    let in_progress_run = GhCheckRun {
+        id: 900_101,
+        name: DEFAULT_SOURCERY_CHECK_NAME.to_owned(),
+        head_sha: sha_205.clone(),
+        status: "in_progress".to_owned(),
+        conclusion: None,
+        started_at: Some(parse_ts("2026-12-21T17:43:55Z")),
+        completed_at: None,
+        output_title: Some("Reviewing".to_owned()),
+        output_summary: None,
+        app: Some(app.clone()),
+    };
+    assert_eq!(
+        adapter.probe(
+            &r_before,
+            &make_ev(
+                parse_ts("2026-12-21T17:44:00Z"),
+                vec![in_progress_run],
+                comments.clone()
+            )
+        ),
+        ProbeVerdict::InProgress {
+            evidence: "check_run_in_progress".to_owned(),
+        }
+    );
+
+    let success_run = GhCheckRun {
+        id: 900_102,
+        name: DEFAULT_SOURCERY_CHECK_NAME.to_owned(),
+        head_sha: sha_205.clone(),
+        status: "completed".to_owned(),
+        conclusion: Some("success".to_owned()),
+        started_at: Some(parse_ts("2026-12-21T17:43:55Z")),
+        completed_at: Some(parse_ts("2026-12-21T17:43:59Z")),
+        output_title: Some("Review completed".to_owned()),
+        output_summary: None,
+        app: Some(app.clone()),
+    };
+    assert_eq!(
+        adapter.probe(
+            &r_before,
+            &make_ev(
+                parse_ts("2026-12-21T17:44:00Z"),
+                vec![success_run],
+                comments.clone()
+            )
+        ),
+        ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
+            evidence: "check_run_success".to_owned(),
+            billable_credits: None,
+        })
+    );
+
+    let other_skip_run = GhCheckRun {
+        id: 900_103,
+        name: DEFAULT_SOURCERY_CHECK_NAME.to_owned(),
+        head_sha: sha_205.clone(),
+        status: "completed".to_owned(),
+        conclusion: Some("skipped".to_owned()),
+        started_at: Some(parse_ts("2026-12-21T17:43:55Z")),
+        completed_at: Some(parse_ts("2026-12-21T17:43:59Z")),
+        output_title: Some("⏭️ Skipped".to_owned()),
+        output_summary: Some("Skipped for another reason.".to_owned()),
+        app: Some(app),
+    };
+    assert_eq!(
+        adapter.probe(
+            &r_before,
+            &make_ev(
+                parse_ts("2026-12-21T17:44:00Z"),
+                vec![other_skip_run],
+                comments
+            )
+        ),
+        ProbeVerdict::Waiting
     );
 }

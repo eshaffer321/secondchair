@@ -1,0 +1,17 @@
+[
+  {
+    "id": 7921184990,
+    "body": "Sorry @<user>, Sourcery didn't review this pull request. You've used all 10,000 of your free open source reviewed lines for this month.\n\nIf you need more lines, [choose a plan](https://app.sourcery.ai/dashboard/billing?connection=github&owner=<owner>&from_surface=github_bot&intent=open_source_allowance_used&placement=comment&choose_plan=1), or wait until 1 January 2027.",
+    "created_at": "2026-12-21T17:43:50Z",
+    "updated_at": "2026-12-21T17:43:50Z",
+    "user": {
+      "id": 58596630,
+      "login": "sourcery-ai[bot]",
+      "type": "Bot"
+    },
+    "performed_via_github_app": {
+      "id": 48477,
+      "slug": "sourcery-ai"
+    }
+  }
+]

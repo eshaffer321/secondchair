@@ -47,7 +47,7 @@ Running AI reviewers today usually forces an ugly trade-off:
 | **GitHub PR** | CodeRabbit | Posts `@coderabbitai review` comment; detects passing `"Review rate limited"` checks |
 | **GitHub PR** | Greptile | REST API v1 (`POST`/`GET`); settles on `billableCredits` and structured `403` responses |
 | **GitHub PR** | cubic | Comment trigger + check run/review polling *(live fixture verification pending)* |
-| **GitHub PR** | Sourcery | Comment trigger + check run/review polling *(OSS line-limit skip verified; normal/rate-limit fixtures pending)* |
+| **GitHub PR** | Sourcery | Comment trigger + check run/review polling *(per-PR & monthly OSS skips verified; normal/rolling rate-limit fixtures pending)* |
 
 ## Quickstart (Local CLI)
 
