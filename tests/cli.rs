@@ -3193,11 +3193,24 @@ fn run_fresh_and_instructions_forward_exact_argv_dedup_splice_and_subdir_root() 
         ]
     );
 
-    // 4. Global `--config` continues to work alongside `--instructions`, while `-c` is rejected.
+    // 4. Global `--config` continues to work alongside `--instructions` (and is
+    //    provably loaded: user config defaults to a `command` profile, which
+    //    would fail exit 2 without `--config` selecting `cr_alt`), while `-c`
+    //    is rejected.
+    let global_cfg_user = dir.path().join("global-cfg-user.toml");
+    fs::write(
+        &global_cfg_user,
+        format!(
+            "schema_version = 1\ndefault_order = [\"unused_cmd\"]\n\n[profiles.unused_cmd]\nkind = \"command\"\nbucket = \"unused_cmd\"\nargv = [{}]\n\n[profiles.cr_alt]\nkind = \"coderabbit-cli\"\nbucket = \"cr_alt\"\nargv = [{}, \"review\", \"--agent\", \"--base\", \"{{base}}\"]\n",
+            toml_path(&stub),
+            toml_path(&stub),
+        ),
+    )
+    .unwrap();
     let repo_cfg = repo.join("custom-secondchair.toml");
     fs::write(
         &repo_cfg,
-        "schema_version = 1\n[local]\nprofiles = [\"cr\"]\n",
+        "schema_version = 1\n[local]\nprofiles = [\"cr_alt\"]\n",
     )
     .unwrap();
     let out_global_cfg = bin()
@@ -3208,7 +3221,7 @@ fn run_fresh_and_instructions_forward_exact_argv_dedup_splice_and_subdir_root() 
             "--config",
             repo_cfg.to_str().unwrap(),
             "--user-config",
-            user_cfg.to_str().unwrap(),
+            global_cfg_user.to_str().unwrap(),
             "--state-file",
             state_file.to_str().unwrap(),
             "run",
@@ -3219,7 +3232,31 @@ fn run_fresh_and_instructions_forward_exact_argv_dedup_splice_and_subdir_root() 
         ])
         .output()
         .unwrap();
-    assert_eq!(exit_status_code(&out_global_cfg), 0);
+    assert_eq!(
+        exit_status_code(&out_global_cfg),
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&out_global_cfg.stderr)
+    );
+    let global_cfg_env = parse_envelope(&out_global_cfg);
+    assert_eq!(global_cfg_env["data"]["profile"], "cr_alt");
+    assert_eq!(global_cfg_env["warnings"].as_array().unwrap().len(), 0);
+    let recorded_global_cfg: Vec<String> = fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        recorded_global_cfg,
+        vec![
+            "review",
+            "--agent",
+            "--base",
+            "main",
+            "-c",
+            ".coderabbit/instructions/a.md",
+        ]
+    );
 
     let short_c = bin()
         .current_dir(&repo)

@@ -1033,6 +1033,11 @@ pub(crate) enum TargetFileState {
 /// `(repo_root, canonical_root)`, refusing symlinks, symlinked parents, and
 /// canonical escapes (`SyncError::SymlinkRefused`) as well as non-directory
 /// parents or non-regular leaves (`SyncError::OverwriteRefused`).
+///
+/// On case-insensitive filesystems, accepts an on-disk case/normalization
+/// variant residing in the exact same verified canonical parent directory with
+/// matching file type (and matching Unix `(dev, ino)`), returning the
+/// canonical on-disk path for [`TargetFileState::ExistingFile`].
 pub(crate) fn inspect_rel_path_readonly(
     repo_root: &Path,
     canonical_root: &Path,
@@ -1056,6 +1061,7 @@ fn inspect_rel_path_inner(
     rel: &str,
     mut tracked_dirs: Option<&mut BTreeMap<String, TrackedDir>>,
 ) -> Result<TargetFileState, SyncError> {
+    let allow_case_variants = tracked_dirs.is_none();
     let segments: Vec<&str> = rel.split('/').collect();
     let (&file_name, parent_segments) = segments
         .split_last()
@@ -1078,7 +1084,10 @@ fn inspect_rel_path_inner(
         if parent_missing {
             continue;
         }
-        if let Some(tracked) = preflight_dir(&cur, &expected_canon)? {
+        if let Some(tracked) = preflight_dir_inner(&cur, &expected_canon, allow_case_variants)? {
+            if allow_case_variants {
+                expected_canon = tracked.expected_canonical.clone();
+            }
             if let Some(dirs) = tracked_dirs.as_deref_mut() {
                 dirs.entry(rel_prefix.clone()).or_insert(tracked);
             }
@@ -1103,17 +1112,80 @@ fn inspect_rel_path_inner(
             }
             let canon = fs::canonicalize(&cur)
                 .map_err(|_| SyncError::SymlinkRefused { path: cur.clone() })?;
-            if canon != expected_canon {
-                return Err(SyncError::SymlinkRefused { path: cur });
-            }
-            Ok(TargetFileState::ExistingFile(cur))
+            let verified_canon =
+                verify_canonical_entry(&cur, &meta, &canon, &expected_canon, allow_case_variants)?;
+            Ok(TargetFileState::ExistingFile(if allow_case_variants {
+                verified_canon
+            } else {
+                cur
+            }))
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(TargetFileState::Missing(cur)),
         Err(source) => Err(SyncError::Io { path: cur, source }),
     }
 }
 
+fn verify_canonical_entry(
+    path: &Path,
+    meta: &fs::Metadata,
+    canonical: &Path,
+    expected_canonical: &Path,
+    allow_case_variants: bool,
+) -> Result<PathBuf, SyncError> {
+    if canonical == expected_canonical {
+        return Ok(canonical.to_path_buf());
+    }
+    if allow_case_variants && is_same_dir_case_variant(meta, canonical, expected_canonical) {
+        return Ok(canonical.to_path_buf());
+    }
+    Err(SyncError::SymlinkRefused {
+        path: path.to_path_buf(),
+    })
+}
+
+fn is_same_dir_case_variant(
+    meta: &fs::Metadata,
+    canonical: &Path,
+    expected_canonical: &Path,
+) -> bool {
+    if canonical.parent() != expected_canonical.parent() {
+        return false;
+    }
+    let Ok(canon_meta) = fs::symlink_metadata(canonical) else {
+        return false;
+    };
+    if canon_meta.file_type().is_symlink() {
+        return false;
+    }
+    let same_kind = (meta.file_type().is_file() && canon_meta.file_type().is_file())
+        || (meta.file_type().is_dir() && canon_meta.file_type().is_dir());
+    if !same_kind {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        file_id(&canon_meta) == file_id(meta)
+    }
+    #[cfg(not(unix))]
+    {
+        match (canonical.file_name(), expected_canonical.file_name()) {
+            (Some(a), Some(b)) => {
+                a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            }
+            _ => false,
+        }
+    }
+}
+
 fn preflight_dir(path: &Path, expected_canonical: &Path) -> Result<Option<TrackedDir>, SyncError> {
+    preflight_dir_inner(path, expected_canonical, false)
+}
+
+fn preflight_dir_inner(
+    path: &Path,
+    expected_canonical: &Path,
+    allow_case_variants: bool,
+) -> Result<Option<TrackedDir>, SyncError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -1129,14 +1201,16 @@ fn preflight_dir(path: &Path, expected_canonical: &Path) -> Result<Option<Tracke
             let canonical = fs::canonicalize(path).map_err(|_| SyncError::SymlinkRefused {
                 path: path.to_path_buf(),
             })?;
-            if canonical != expected_canonical {
-                return Err(SyncError::SymlinkRefused {
-                    path: path.to_path_buf(),
-                });
-            }
+            let verified_canonical = verify_canonical_entry(
+                path,
+                &meta,
+                &canonical,
+                expected_canonical,
+                allow_case_variants,
+            )?;
             Ok(Some(TrackedDir {
                 path: path.to_path_buf(),
-                expected_canonical: expected_canonical.to_path_buf(),
+                expected_canonical: verified_canonical,
                 #[cfg(unix)]
                 id: file_id(&meta),
             }))
@@ -1616,5 +1690,73 @@ mod tests {
         );
         assert!(!dir.path().join(SYNC_LOCK_RELATIVE_PATH).exists());
         assert!(!dir.path().join(".greptile").exists());
+    }
+
+    #[test]
+    fn readonly_inspection_allows_same_dir_case_variant_and_rejects_escapes_and_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("Dir");
+        fs::create_dir_all(&sub).unwrap();
+        let real_file = sub.join("Guide.md");
+        fs::write(&real_file, "# Guide\n").unwrap();
+        let sibling_file = sub.join("Other.md");
+        fs::write(&sibling_file, "# Other\n").unwrap();
+        let outside_file = other_dir.path().join("Guide.md");
+        fs::write(&outside_file, "# Outside\n").unwrap();
+
+        let canonical_root = canonicalize_repo_root(dir.path()).unwrap();
+        let real_canon = fs::canonicalize(&real_file).unwrap();
+        let sibling_canon = fs::canonicalize(&sibling_file).unwrap();
+        let outside_canon = fs::canonicalize(&outside_file).unwrap();
+        let real_meta = fs::symlink_metadata(&real_file).unwrap();
+
+        // Direct verifier: strict mode refuses differing spelling; readonly
+        // mode accepts only same-parent, same-inode, non-symlink variants.
+        let fake_expected = real_canon.parent().unwrap().join("guide.md");
+        assert!(matches!(
+            verify_canonical_entry(&real_file, &real_meta, &real_canon, &fake_expected, false),
+            Err(SyncError::SymlinkRefused { .. })
+        ));
+        assert_eq!(
+            verify_canonical_entry(&real_file, &real_meta, &real_canon, &fake_expected, true)
+                .unwrap(),
+            real_canon
+        );
+        // Different parent (escape) and different file in same parent must fail.
+        assert!(matches!(
+            verify_canonical_entry(&real_file, &real_meta, &outside_canon, &fake_expected, true),
+            Err(SyncError::SymlinkRefused { .. })
+        ));
+        #[cfg(unix)]
+        assert!(matches!(
+            verify_canonical_entry(&real_file, &real_meta, &sibling_canon, &fake_expected, true),
+            Err(SyncError::SymlinkRefused { .. })
+        ));
+
+        // End-to-end on case-insensitive filesystems (e.g., macOS APFS).
+        if fs::symlink_metadata(dir.path().join("dir/guide.md")).is_ok() {
+            match inspect_rel_path_readonly(dir.path(), &canonical_root, "dir/guide.md").unwrap() {
+                TargetFileState::ExistingFile(found) => assert_eq!(found, real_canon),
+                TargetFileState::Missing(p) => panic!("expected ExistingFile, got Missing({p:?})"),
+            }
+            // Strict `sync` path keeps exact-case check.
+            let mut tracked = BTreeMap::new();
+            assert!(matches!(
+                inspect_rel_path(dir.path(), &canonical_root, "dir/guide.md", &mut tracked),
+                Err(SyncError::SymlinkRefused { .. })
+            ));
+        }
+
+        // Symlink to the same file is always refused even in readonly mode.
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("sym.md");
+            std::os::unix::fs::symlink(&real_file, &sym).unwrap();
+            assert!(matches!(
+                inspect_rel_path_readonly(dir.path(), &canonical_root, "sym.md"),
+                Err(SyncError::SymlinkRefused { .. })
+            ));
+        }
     }
 }

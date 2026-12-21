@@ -1302,9 +1302,13 @@ fn validate_instruction_paths(
             continue;
         }
         match inspect_rel_path_readonly(worktree_root, &canonical_root, raw) {
-            Ok(TargetFileState::ExistingFile(_)) => {
-                seen.insert(raw.clone());
-                resolved.push(raw.clone());
+            Ok(TargetFileState::ExistingFile(canonical_path)) => {
+                let rel = canonical_relative_posix(&canonical_root, &canonical_path)
+                    .unwrap_or_else(|| raw.clone());
+                if seen.insert(rel.clone()) {
+                    seen.insert(raw.clone());
+                    resolved.push(rel);
+                }
             }
             Ok(TargetFileState::Missing(_)) => {
                 return Err(ValidationError::InvalidInstructionsPath {
@@ -1328,6 +1332,18 @@ fn validate_instruction_paths(
     Ok(resolved)
 }
 
+fn canonical_relative_posix(canonical_root: &Path, canonical_path: &Path) -> Option<String> {
+    let rel = canonical_path.strip_prefix(canonical_root).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => parts.push(seg.to_str()?),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 fn fallback_profile_for_report<'a>(
     report: &'a LocalRunReport,
     profile_kinds: &BTreeMap<ProviderName, ProviderKind>,
@@ -1335,9 +1351,17 @@ fn fallback_profile_for_report<'a>(
     let is_fallback =
         |profile: &ProviderName| profile_kinds.get(profile) != Some(&ProviderKind::CodeRabbitCli);
     match report {
-        LocalRunReport::Completed { profile, .. }
-        | LocalRunReport::GateFailed { profile, .. }
-        | LocalRunReport::DryRunSelected { profile, .. } => is_fallback(profile).then_some(profile),
+        LocalRunReport::Completed {
+            profile, attempts, ..
+        }
+        | LocalRunReport::GateFailed {
+            profile, attempts, ..
+        } => attempts
+            .iter()
+            .map(|a| &a.profile)
+            .find(|p| is_fallback(p))
+            .or_else(|| is_fallback(profile).then_some(profile)),
+        LocalRunReport::DryRunSelected { profile, .. } => is_fallback(profile).then_some(profile),
         LocalRunReport::AllExhausted { attempts, .. }
         | LocalRunReport::AllFailed { attempts, .. } => {
             attempts.iter().map(|a| &a.profile).find(|p| is_fallback(p))
@@ -2670,6 +2694,101 @@ mod tests {
                 (true, "secondchair")
             );
         }
+    }
+
+    #[test]
+    fn fallback_profile_for_report_checks_earlier_attempts_on_completed_and_gate_failed() {
+        use crate::local::{LocalAttemptOutcome, LocalAttemptRecord};
+
+        let cr = ProviderName::try_from("cr").unwrap();
+        let cr_backup = ProviderName::try_from("cr-backup").unwrap();
+        let cmd = ProviderName::try_from("cmd").unwrap();
+        let b_cr = BucketId::try_from("cr").unwrap();
+        let b_cr_backup = BucketId::try_from("cr-backup").unwrap();
+        let b_cmd = BucketId::try_from("cmd").unwrap();
+
+        let kinds = BTreeMap::from([
+            (cr.clone(), ProviderKind::CodeRabbitCli),
+            (cr_backup.clone(), ProviderKind::CodeRabbitCli),
+            (cmd.clone(), ProviderKind::Command),
+        ]);
+        let failed_cmd_attempt = LocalAttemptRecord {
+            profile: cmd.clone(),
+            bucket: b_cmd.clone(),
+            outcome: LocalAttemptOutcome::FailedTransient {
+                reason: "boom".to_owned(),
+                has_partial_stdout: false,
+                partial_stdout: None,
+                partial_stdout_truncated: false,
+                stderr: None,
+                stderr_truncated: false,
+            },
+        };
+        let ok_backup_attempt = LocalAttemptRecord {
+            profile: cr_backup.clone(),
+            bucket: b_cr_backup.clone(),
+            outcome: LocalAttemptOutcome::Completed {
+                exit_code: 0,
+                duration_ms: 5,
+                reused: false,
+                review_skipped: false,
+            },
+        };
+
+        let completed_after_cmd = LocalRunReport::Completed {
+            profile: cr_backup.clone(),
+            bucket: b_cr_backup.clone(),
+            exit_code: 0,
+            duration_ms: 5,
+            reused: false,
+            review_skipped: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            skipped: vec![],
+            attempts: vec![failed_cmd_attempt.clone(), ok_backup_attempt],
+        };
+        assert_eq!(
+            fallback_profile_for_report(&completed_after_cmd, &kinds),
+            Some(&cmd)
+        );
+
+        let gate_failed_after_cmd = LocalRunReport::GateFailed {
+            profile: cr_backup.clone(),
+            bucket: b_cr_backup,
+            exit_code: 2,
+            duration_ms: 5,
+            stdout: String::new(),
+            stderr: String::new(),
+            skipped: vec![],
+            attempts: vec![failed_cmd_attempt],
+        };
+        assert_eq!(
+            fallback_profile_for_report(&gate_failed_after_cmd, &kinds),
+            Some(&cmd)
+        );
+
+        let cr_only = LocalRunReport::Completed {
+            profile: cr.clone(),
+            bucket: b_cr.clone(),
+            exit_code: 0,
+            duration_ms: 5,
+            reused: false,
+            review_skipped: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            skipped: vec![],
+            attempts: vec![LocalAttemptRecord {
+                profile: cr,
+                bucket: b_cr,
+                outcome: LocalAttemptOutcome::Completed {
+                    exit_code: 0,
+                    duration_ms: 5,
+                    reused: false,
+                    review_skipped: false,
+                },
+            }],
+        };
+        assert_eq!(fallback_profile_for_report(&cr_only, &kinds), None);
     }
 
     #[test]

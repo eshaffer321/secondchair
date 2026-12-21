@@ -358,12 +358,15 @@ fn has_agent_flag(argv: &[String]) -> bool {
     has_flag_before_double_dash(argv, "--agent")
 }
 
-/// Returns `true` if `argv[1..]` specifies `-c`, `-c=...`, `--config`, or
-/// `--config=...` before the first `"--"`.
+/// Returns `true` if `argv[1..]` specifies `-c`, `-c=...`, `-c<VALUE>`,
+/// `--config`, or `--config=...` before the first `"--"`.
 pub(crate) fn has_config_flag(argv: &[String]) -> bool {
     let end = argv_option_end(argv);
     argv.get(1..end).unwrap_or(&[]).iter().any(|arg| {
-        arg == "-c" || arg == "--config" || arg.starts_with("--config=") || arg.starts_with("-c=")
+        arg == "-c"
+            || arg == "--config"
+            || arg.starts_with("--config=")
+            || (arg.starts_with("-c") && arg.len() > 2)
     })
 }
 
@@ -935,6 +938,7 @@ mod tests {
         for argv in [
             vec!["coderabbit", "review", "-c", "a.yaml"],
             vec!["coderabbit", "review", "-c=a.yaml"],
+            vec!["coderabbit", "review", "-ca.yaml"],
             vec!["coderabbit", "review", "--config", "a.yaml"],
             vec!["coderabbit", "review", "--config=a.yaml"],
         ] {
@@ -943,7 +947,9 @@ mod tests {
         }
         for argv in [
             vec!["coderabbit", "review", "--agent"],
+            vec!["coderabbit", "review", "--color"],
             vec!["coderabbit", "review", "--", "-c", "a.yaml"],
+            vec!["coderabbit", "review", "--", "-ca.yaml"],
             vec!["coderabbit", "review", "--", "--config=a.yaml"],
             vec!["-c"],
             vec![],

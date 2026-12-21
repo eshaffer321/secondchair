@@ -1212,6 +1212,8 @@ async fn coderabbit_cli_rate_limit_fixture_sets_waittime_cooldown_cascades_and_r
             ("PATH", system_path()),
             ("FIXTURE_PATH", fixture_path.to_str().unwrap().to_owned()),
         ])),
+        fresh: false,
+        instructions: Vec::new(),
     };
 
     let report = run_local(
