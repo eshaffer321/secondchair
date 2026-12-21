@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
+use crate::duration::parse_human_duration;
 use crate::github::{GhActor, GhCheckRun, GhCommitStatus, GhIssueComment, GhPullReview};
-use crate::pr::duration::parse_human_duration;
 use crate::pr::state::PendingReceipt;
 use crate::pr::{AttemptDisposition, ProbeVerdict};
 use crate::quota::truncate_seconds;

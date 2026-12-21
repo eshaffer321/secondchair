@@ -17,6 +17,7 @@ use wiremock::matchers::{header, method, path, query_param, query_param_is_missi
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use secondchair::clock::Clock;
+use secondchair::duration::{MAX_HUMAN_DURATION_SECONDS, parse_human_duration};
 use secondchair::env::EnvLookup;
 use secondchair::error::{GitHubError, RemoteWriteTarget, StateError, ValidationError, exit_code};
 use secondchair::github::client::{
@@ -32,7 +33,6 @@ use secondchair::github::{
     append_marker, format_marker, parse_marker, parse_markers_in_body, select_latest_marker,
 };
 use secondchair::pr::compact::MAX_MAX_BYTES;
-use secondchair::pr::duration::{MAX_HUMAN_DURATION_SECONDS, parse_human_duration};
 use secondchair::pr::github_var::{
     DEFAULT_STATE_VARIABLE_NAME, GithubActionsVarStore, is_valid_actions_variable_name,
     require_ci_for_remote_write,

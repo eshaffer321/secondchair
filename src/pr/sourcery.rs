@@ -40,8 +40,8 @@ use std::fmt;
 
 use async_trait::async_trait;
 
+use crate::duration::parse_human_duration;
 use crate::error::ValidationError;
-use crate::pr::duration::parse_human_duration;
 use crate::pr::probe_helpers::{
     RankedSignal, SignalSource, check_run_signal_timestamp, comment_signal_timestamp,
     first_non_empty_line, issue_comment_matched_first_line, matches_check_run,

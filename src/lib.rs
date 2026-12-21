@@ -9,6 +9,7 @@ pub mod cli;
 pub mod clock;
 pub mod compiler;
 pub mod config;
+pub mod duration;
 pub mod env;
 pub mod error;
 pub mod github;

@@ -14,8 +14,8 @@
 
 use async_trait::async_trait;
 
+use crate::duration::parse_human_duration;
 use crate::error::ValidationError;
-use crate::pr::duration::parse_human_duration;
 use crate::pr::probe_helpers::{
     RankedSignal, SignalSource, comment_signal_timestamp, issue_comment_matched_first_line,
     matches_issue_comment, matches_pull_review, review_signal_timestamp, select_winning_verdict,

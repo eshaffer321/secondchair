@@ -8,7 +8,6 @@ pub mod coderabbit;
 pub mod compact;
 pub mod cubic;
 pub mod dispatch;
-pub mod duration;
 pub mod github_var;
 pub mod greptile;
 pub mod probe_helpers;
@@ -29,6 +28,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use tracing::debug;
 
 use crate::config::validate::validate_quota_cap;
+use crate::duration::parse_human_duration;
 use crate::env::EnvLookup;
 use crate::error::{GitHubError, ValidationError};
 use crate::github::{
@@ -36,7 +36,6 @@ use crate::github::{
     GitHubWriteClient, MarkerTrustPolicy, append_marker,
 };
 use crate::pr::compact::{CompactionConfig, MAX_MAX_BYTES, MIN_MAX_BYTES};
-use crate::pr::duration::parse_human_duration;
 use crate::pr::probe_helpers::{
     RankedSignal, SignalSource, check_run_header_matches_any, check_run_signal_timestamp,
     matches_any_anchored_prefix, matches_check_run, parse_retry_after_from_check_run,

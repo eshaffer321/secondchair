@@ -32,6 +32,7 @@ use tracing::debug;
 
 use crate::clock::{Clock, SystemClock};
 use crate::config::validate::is_valid_env_var_name;
+use crate::duration::parse_human_duration;
 use crate::env::EnvLookup;
 use crate::error::ValidationError;
 #[cfg(any(test, feature = "test-support"))]
@@ -41,7 +42,6 @@ use crate::github::client::{
     parse_base_url, redact_url_for_debug, same_origin,
 };
 use crate::github::retry::parse_retry_after;
-use crate::pr::duration::parse_human_duration;
 use crate::pr::probe_helpers::{first_non_empty_line, matches_anchored_prefix};
 use crate::pr::state::{PendingReceipt, classify_quota_reason, is_valid_remote_review_id};
 use crate::pr::{
@@ -1172,9 +1172,9 @@ mod tests {
     use chrono::TimeZone as _;
 
     use super::*;
+    use crate::duration::MAX_HUMAN_DURATION_SECONDS;
     use crate::env::test_support::MapEnv;
     use crate::pr::PagedResult;
-    use crate::pr::duration::MAX_HUMAN_DURATION_SECONDS;
     use crate::pr::state::format_attempt_id;
     use crate::types::{AttemptStatus, CommitSha, PrNumber};
 
