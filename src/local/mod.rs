@@ -40,10 +40,10 @@ use crate::types::{BucketId, CommitSha, CooldownKind, LimitScope, ProviderName, 
 /// `partial_stdout`) on [`LocalAttemptOutcome::FailedTransient`].
 pub const MAX_DIAGNOSTIC_SNIPPET_BYTES: usize = 4_096;
 
-/// Minimum length (in bytes) required before an `env_passthrough` value is
-/// added to the redaction needle set, preventing short flags such as `"1"` from
-/// corrupting diagnostic messages.
-const MIN_PASSTHROUGH_REDACTION_BYTES: usize = 8;
+/// Trivial scalar `env_passthrough` values excluded from redaction so flags
+/// such as `DEBUG=1` or `CI=true` do not corrupt diagnostic text.
+/// (`api_key_env` is always redacted regardless of value.)
+const TRIVIAL_PASSTHROUGH_VALUES: &[&str] = &["0", "1", "true", "false"];
 
 /// Runtime context supplied to [`LocalAdapter::run`].
 ///
@@ -612,19 +612,28 @@ async fn run_dry(
     Ok(LocalRunReport::DryRunAllExhausted { skipped })
 }
 
+fn is_trivial_passthrough_value(value: &str) -> bool {
+    TRIVIAL_PASSTHROUGH_VALUES
+        .iter()
+        .any(|trivial| value.eq_ignore_ascii_case(trivial))
+}
+
 fn collect_redaction_needles(profile: &LocalProfileConfig, env: &dyn EnvLookup) -> Vec<String> {
     let mut needles = BTreeSet::new();
     if let Some(key) = profile.api_key_env()
         && let Some(value) = env.get(key)
-        && !value.is_empty()
     {
-        needles.insert(value);
+        let cleaned = strip_terminal_and_control(&value);
+        if !cleaned.is_empty() {
+            needles.insert(cleaned);
+        }
     }
     for key in profile.env_passthrough() {
-        if let Some(value) = env.get(key)
-            && value.len() >= MIN_PASSTHROUGH_REDACTION_BYTES
-        {
-            needles.insert(value);
+        if let Some(value) = env.get(key) {
+            let cleaned = strip_terminal_and_control(&value);
+            if !cleaned.is_empty() && !is_trivial_passthrough_value(&cleaned) {
+                needles.insert(cleaned);
+            }
         }
     }
     let mut sorted: Vec<String> = needles.into_iter().collect();
@@ -640,51 +649,140 @@ fn sanitize_diagnostic_tail(
     let Some(raw) = raw else {
         return (None, upstream_truncated);
     };
-    let redacted = redact_exact(&raw, needles);
-    let cleaned = strip_terminal_and_control(&redacted);
-    let (tail, tail_trimmed) = if cleaned.len() > MAX_DIAGNOSTIC_SNIPPET_BYTES {
-        let mut start = cleaned.len() - MAX_DIAGNOSTIC_SNIPPET_BYTES;
-        while start < cleaned.len() && !cleaned.is_char_boundary(start) {
-            start += 1;
-        }
-        (cleaned[start..].to_owned(), true)
-    } else {
-        (cleaned, false)
-    };
+    // Strip ANSI/control/bidi characters BEFORE redacting so split secrets
+    // (e.g., `SEC\x1b[0mRET` or `SEC\u{202e}RET`) cannot evade matching and
+    // reassemble afterward.
+    let cleaned = strip_terminal_and_control(&raw);
+    let (tail, tail_trimmed) =
+        redact_and_tail_bounded(&cleaned, needles, MAX_DIAGNOSTIC_SNIPPET_BYTES);
     let truncated = upstream_truncated || tail_trimmed;
     (non_empty(tail), truncated)
 }
 
-fn redact_exact(input: &str, needles: &[String]) -> String {
-    if needles.is_empty() || input.is_empty() {
-        return input.to_owned();
+/// Bounded tail accumulator that never retains more than roughly
+/// `2 * max_bytes` bytes while streaming redacted output, preventing repeated
+/// short secrets in a `10 MiB` stream from expanding memory before truncation.
+struct BoundedTail {
+    buf: String,
+    max_bytes: usize,
+    trimmed: bool,
+}
+
+impl BoundedTail {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: String::with_capacity(max_bytes.saturating_mul(2).min(16 * 1024)),
+            max_bytes,
+            trimmed: false,
+        }
     }
-    // Single-pass left-to-right longest-first replacement so inserted
-    // `[REDACTED]` markers are never re-scanned even for short `api_key_env` values.
-    let mut out = String::with_capacity(input.len());
-    let mut idx = 0;
-    let mut copied = 0;
+
+    fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if text.len() > self.max_bytes {
+            self.buf.clear();
+            self.trimmed = true;
+            let start = tail_char_boundary(text, self.max_bytes);
+            self.buf.push_str(&text[start..]);
+            return;
+        }
+        self.buf.push_str(text);
+        if self.buf.len() >= self.max_bytes.saturating_mul(2) {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.buf.len() > self.max_bytes {
+            let start = tail_char_boundary(&self.buf, self.max_bytes);
+            self.buf.drain(..start);
+            self.trimmed = true;
+        }
+    }
+
+    fn finish(mut self) -> (String, bool) {
+        self.compact();
+        (self.buf, self.trimmed)
+    }
+}
+
+fn tail_char_boundary(text: &str, max_bytes: usize) -> usize {
+    let mut start = text.len().saturating_sub(max_bytes);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+/// Single-pass left-to-right redaction that merges overlapping secret match
+/// spans into one `[REDACTED]` marker (so overlapping secrets leave no
+/// unmatched suffix), never re-scans inserted `[REDACTED]` markers, and keeps
+/// only the UTF-8-safe trailing `max_bytes` bytes in bounded memory.
+fn redact_and_tail_bounded(input: &str, needles: &[String], max_bytes: usize) -> (String, bool) {
+    if input.is_empty() {
+        return (String::new(), false);
+    }
+    if needles.is_empty() {
+        if input.len() > max_bytes {
+            let start = tail_char_boundary(input, max_bytes);
+            return (input[start..].to_owned(), true);
+        }
+        return (input.to_owned(), false);
+    }
+
+    let mut tail = BoundedTail::new(max_bytes);
+    let mut emitted_up_to = 0usize;
+    let mut active_span: Option<(usize, usize)> = None;
+    let mut idx = 0usize;
+
     while idx < input.len() {
         let rest = &input[idx..];
         let first = rest.as_bytes()[0];
-        if let Some(needle) = needles
+        let match_len = needles
             .iter()
             .find(|n| n.as_bytes()[0] == first && rest.starts_with(n.as_str()))
+            .map(String::len);
+
+        if let Some(len) = match_len {
+            let match_end = idx + len;
+            match &mut active_span {
+                Some((_span_start, span_end)) if idx < *span_end => {
+                    if match_end > *span_end {
+                        *span_end = match_end;
+                    }
+                }
+                Some((span_start, span_end)) => {
+                    tail.push_str(&input[emitted_up_to..*span_start]);
+                    tail.push_str("[REDACTED]");
+                    emitted_up_to = *span_end;
+                    active_span = Some((idx, match_end));
+                }
+                None => {
+                    active_span = Some((idx, match_end));
+                }
+            }
+        } else if let Some((span_start, span_end)) = active_span
+            && idx >= span_end
         {
-            out.push_str(&input[copied..idx]);
-            out.push_str("[REDACTED]");
-            idx += needle.len();
-            copied = idx;
-        } else {
-            let ch = rest.chars().next().expect("idx < input.len()");
-            idx += ch.len_utf8();
+            tail.push_str(&input[emitted_up_to..span_start]);
+            tail.push_str("[REDACTED]");
+            emitted_up_to = span_end;
+            active_span = None;
         }
+
+        let ch = rest.chars().next().expect("idx < input.len()");
+        idx += ch.len_utf8();
     }
-    if copied == 0 {
-        return input.to_owned();
+
+    if let Some((span_start, span_end)) = active_span {
+        tail.push_str(&input[emitted_up_to..span_start]);
+        tail.push_str("[REDACTED]");
+        emitted_up_to = span_end;
     }
-    out.push_str(&input[copied..]);
-    out
+    tail.push_str(&input[emitted_up_to..]);
+    tail.finish()
 }
 
 fn strip_terminal_and_control(input: &str) -> String {
@@ -722,7 +820,13 @@ fn strip_terminal_and_control(input: &str) -> String {
             '\u{9b}' => skip_csi(&mut chars),
             '\u{9d}' => skip_osc(&mut chars),
             '\n' | '\t' => out.push(ch),
-            '\x00'..='\x1f' | '\x7f' | '\u{80}'..='\u{9f}' => {}
+            '\x00'..='\x1f'
+            | '\x7f'
+            | '\u{80}'..='\u{9f}'
+            | '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => {}
             _ => out.push(ch),
         }
     }
@@ -1369,8 +1473,11 @@ mod tests {
             ("API_KEY", short_secret),
             ("PASSTHROUGH_SECRET", long_secret),
             ("SHORT_FLAG", short_flag),
+            ("ZERO_FLAG", "0"),
+            ("BOOL_TRUE", "TRUE"),
+            ("BOOL_FALSE", "false"),
             ("EXACT_EIGHT", "12345678"),
-            ("SEVEN_BYTES", "1234567"),
+            ("SHORT_CRED", "pw9"),
         ]);
         let mut profile = cmd_profile("b", None, None, 1, 60, 300);
         let LocalProfileConfig::Command(ref mut cmd) = profile else {
@@ -1380,8 +1487,11 @@ mod tests {
         cmd.env_passthrough = vec![
             "PASSTHROUGH_SECRET".to_owned(),
             "SHORT_FLAG".to_owned(),
+            "ZERO_FLAG".to_owned(),
+            "BOOL_TRUE".to_owned(),
+            "BOOL_FALSE".to_owned(),
             "EXACT_EIGHT".to_owned(),
-            "SEVEN_BYTES".to_owned(),
+            "SHORT_CRED".to_owned(),
         ];
 
         let needles = collect_redaction_needles(&profile, &env);
@@ -1390,15 +1500,16 @@ mod tests {
             vec![
                 long_secret.to_owned(),
                 "12345678".to_owned(),
-                short_secret.to_owned()
+                "pw9".to_owned(),
+                short_secret.to_owned(),
             ]
         );
 
-        // Redact-before-truncate with secret and multi-byte UTF-8 straddling the 4 KiB cut.
+        // Strip-then-redact-then-truncate with secret and multi-byte UTF-8 straddling the 4 KiB cut.
         let prefix = "é".repeat(200);
         let pad = "x".repeat(MAX_DIAGNOSTIC_SNIPPET_BYTES - 10);
         let raw = format!(
-            "{prefix}{long_secret}{pad}\x1b[31merr\x1b[0m\r\n\x00\x07\x7f\u{85}flag={short_flag}\tseven=1234567\teight=12345678\tab=ok"
+            "{prefix}{long_secret}{pad}\x1b[31merr\x1b[0m\r\n\x00\x07\x7f\u{85}flag={short_flag}\tzero=0\tbool=TRUE\tcred=pw9\teight=12345678\tab=ok"
         );
         let (out, truncated) = sanitize_diagnostic_tail(Some(raw), false, &needles);
         assert!(truncated);
@@ -1407,9 +1518,12 @@ mod tests {
         assert!(!text.contains(long_secret));
         assert!(!text.contains("1234567890"));
         assert!(!text.contains("12345678"));
+        assert!(!text.contains("pw9"));
         assert!(!text.contains("ab"));
         assert!(text.contains("flag=1"));
-        assert!(text.contains("seven=1234567"));
+        assert!(text.contains("zero=0"));
+        assert!(text.contains("bool=TRUE"));
+        assert!(text.contains("cred=[REDACTED]"));
         assert!(text.contains("eight=[REDACTED]"));
         assert!(text.contains("[REDACTED]=ok"));
         assert!(!text.contains('\x1b'));
@@ -1420,6 +1534,57 @@ mod tests {
         assert!(!text.contains('\u{85}'));
         assert!(text.contains('\n'));
         assert!(text.contains('\t'));
+
+        // ANSI-split and bidi-split secrets cannot evade redaction, and bidi controls are stripped.
+        let split_secret = "SECRETVALUE";
+        let split_raw = "a=SEC\x1b[0mRETVALUE b=SEC\u{202e}RETVALUE c=\u{061c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}ok";
+        let (split_out, split_trunc) = sanitize_diagnostic_tail(
+            Some(split_raw.to_owned()),
+            false,
+            &[split_secret.to_owned()],
+        );
+        assert!(!split_trunc);
+        assert_eq!(split_out.as_deref(), Some("a=[REDACTED] b=[REDACTED] c=ok"));
+
+        // Overlapping secrets merge into a single `[REDACTED]` span with zero unmatched suffix.
+        let (overlap_out, overlap_trunc) = sanitize_diagnostic_tail(
+            Some("pre-abcdefgh-post".to_owned()),
+            false,
+            &["abcdef".to_owned(), "defgh".to_owned()],
+        );
+        assert!(!overlap_trunc);
+        assert_eq!(overlap_out.as_deref(), Some("pre-[REDACTED]-post"));
+
+        // Triple chain overlap plus contained secret.
+        let (chain_out, _) = sanitize_diagnostic_tail(
+            Some("x=abcdefgh! y=abcd!".to_owned()),
+            false,
+            &[
+                "abcd".to_owned(),
+                "bc".to_owned(),
+                "cdef".to_owned(),
+                "efgh".to_owned(),
+            ],
+        );
+        assert_eq!(chain_out.as_deref(), Some("x=[REDACTED]! y=[REDACTED]!"));
+
+        // Adjacent non-overlapping secrets stay cleanly redacted.
+        let (adj_out, _) = sanitize_diagnostic_tail(
+            Some("abcdef".to_owned()),
+            false,
+            &["def".to_owned(), "abc".to_owned()],
+        );
+        assert_eq!(adj_out.as_deref(), Some("[REDACTED][REDACTED]"));
+
+        // Repeated 1-byte secret at 10 MiB scale stays bounded in memory and leaves no raw secret.
+        let repeated_raw = "q".repeat(10 * 1024 * 1024);
+        let (rep_out, rep_trunc) =
+            sanitize_diagnostic_tail(Some(repeated_raw), false, &["q".to_owned()]);
+        assert!(rep_trunc);
+        let rep_text = rep_out.unwrap();
+        assert!(rep_text.len() <= MAX_DIAGNOSTIC_SNIPPET_BYTES);
+        assert!(!rep_text.contains('q'));
+        assert!(rep_text.contains("[REDACTED]"));
 
         // Exact char-boundary advance when cut lands mid-character.
         let multi = format!("é{}", "a".repeat(MAX_DIAGNOSTIC_SNIPPET_BYTES - 1));

@@ -2948,7 +2948,7 @@ rate_limit_patterns = ["rate limit exceeded"]
     assert_eq!(big_obj["has_partial_stdout"], false);
     assert_eq!(big_obj["stderr_truncated"], true);
     let big_stderr = big_obj["stderr"].as_str().unwrap();
-    assert!(big_stderr.len() <= 4_096);
+    assert_eq!(big_stderr.len(), 4_096);
     assert!(big_stderr.chars().all(|c| c == 'A'));
     assert!(!big_stderr.contains("TAIL_AFTER_CAP"));
 
@@ -3001,5 +3001,6 @@ rate_limit_patterns = ["rate limit exceeded"]
     assert!(!human_stderr.contains(pass_sentinel));
     assert!(human_stderr.contains("    stderr:\n      stderr-line-1\n      stderr-line-2 key=[REDACTED] pass=[REDACTED] flag=1\n"));
     assert!(human_stderr.contains("    partial_stdout:\n      stdout-line-1\n      stdout-line-2 key=[REDACTED] pass=[REDACTED] flag=1\n"));
-    assert!(human_stderr.contains("    stderr (truncated):"));
+    let expected_big_block = format!("    stderr (truncated):\n      {}\n", "A".repeat(4_096));
+    assert!(human_stderr.contains(&expected_big_block));
 }
