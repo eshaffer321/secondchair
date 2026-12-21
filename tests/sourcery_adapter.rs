@@ -1744,7 +1744,7 @@ kind = "sourcery"
 enabled = true
 breaker_scope = "provider+author"
 monthly_cap = 20
-reset_day = 1
+reset_day = 15
 
 [[providers]]
 name = "greptile"
@@ -1786,6 +1786,7 @@ reset_day = 1
 
     // 2. Reconcile classifies the PR #10 skipped check run as BillingCycle QuotaDenied and cascades.
     clock.advance_secs(20);
+    let expected_delay = (expected_reset - clock.now()).to_std().unwrap();
     let r1 = reconcile_pr(
         &repo(),
         pr(10),
@@ -1805,7 +1806,7 @@ reset_day = 1
         } => {
             assert_eq!(provider, &pname("sourcery"));
             let expected = AttemptDisposition::QuotaDenied {
-                retry_after: None,
+                retry_after: Some(expected_delay),
                 scope: LimitScope::BillingCycle,
                 reason: OSS_LIMIT_REACHED_REASON.to_owned(),
             };
@@ -1919,11 +1920,15 @@ reset_day = 1
 fn sourcery_replays_pr10_20587f4_fixtures_and_enforces_check_run_authority() {
     let adapter = SourceryAdapter::with_defaults(pname("sourcery"));
     let sha_205: CommitSha = PR10_SHA_205.parse().unwrap();
-    let expected = ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-        retry_after: None,
-        scope: LimitScope::BillingCycle,
-        reason: OSS_LIMIT_REACHED_REASON.to_owned(),
-    });
+    let expected_reset = parse_ts("2027-01-01T00:00:00Z");
+    let expected_for = |captured_at: DateTime<Utc>| {
+        let delay = (expected_reset - captured_at).to_std().unwrap();
+        ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+            retry_after: Some(delay),
+            scope: LimitScope::BillingCycle,
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        })
+    };
 
     let runs = parse_check_runs_fixture(PR10_CHECK_RUNS_205);
     let comments = parse_comments_fixture(PR10_COMMENTS_205);
@@ -1976,32 +1981,31 @@ fn sourcery_replays_pr10_20587f4_fixtures_and_enforces_check_run_authority() {
 
     // 1. Check run + comment replay matches BillingCycle QuotaDenied.
     let r_before = receipt(parse_ts("2026-12-21T17:43:40Z"), None);
-    let ev_both = make_ev(
-        parse_ts("2026-12-21T17:57:40Z"),
-        runs.clone(),
-        comments.clone(),
+    let captured_check = parse_ts("2026-12-21T17:57:40Z");
+    let ev_both = make_ev(captured_check, runs.clone(), comments.clone());
+    assert_eq!(
+        adapter.probe(&r_before, &ev_both),
+        expected_for(captured_check)
     );
-    assert_eq!(adapter.probe(&r_before, &ev_both), expected);
 
     // 2. Check run only (comment omitted / stale) matches BillingCycle QuotaDenied.
-    let ev_check_only = make_ev(parse_ts("2026-12-21T17:57:40Z"), runs.clone(), Vec::new());
-    assert_eq!(adapter.probe(&r_before, &ev_check_only), expected);
+    let ev_check_only = make_ev(captured_check, runs.clone(), Vec::new());
+    assert_eq!(
+        adapter.probe(&r_before, &ev_check_only),
+        expected_for(captured_check)
+    );
 
     // 3. Issue-comment fallback matches when no check run exists for `receipt.sha`.
-    let ev_comment_only = make_ev(
-        parse_ts("2026-12-21T17:44:00Z"),
-        Vec::new(),
-        comments.clone(),
+    let captured_comment = parse_ts("2026-12-21T17:44:00Z");
+    let ev_comment_only = make_ev(captured_comment, Vec::new(), comments.clone());
+    assert_eq!(
+        adapter.probe(&r_before, &ev_comment_only),
+        expected_for(captured_comment)
     );
-    assert_eq!(adapter.probe(&r_before, &ev_comment_only), expected);
 
     // 4. Stale comment from before dispatch is ignored by temporal filter.
     let r_after_comment = receipt(parse_ts("2026-12-21T17:57:20Z"), None);
-    let ev_stale_comment_only = make_ev(
-        parse_ts("2026-12-21T17:57:40Z"),
-        Vec::new(),
-        comments.clone(),
-    );
+    let ev_stale_comment_only = make_ev(captured_check, Vec::new(), comments.clone());
     assert_eq!(
         adapter.probe(&r_after_comment, &ev_stale_comment_only),
         ProbeVerdict::Waiting
@@ -2017,7 +2021,10 @@ fn sourcery_replays_pr10_20587f4_fixtures_and_enforces_check_run_authority() {
     );
 
     let r_one_sec_earlier = receipt(parse_ts("2026-12-21T17:57:33Z"), Some(run_id));
-    assert_eq!(adapter.probe(&r_one_sec_earlier, &ev_check_only), expected);
+    assert_eq!(
+        adapter.probe(&r_one_sec_earlier, &ev_check_only),
+        expected_for(captured_check)
+    );
 
     // 6. Matching check runs stay authoritative over un-SHA-tagged issue comments.
     let app = GhApp {
@@ -2100,4 +2107,258 @@ fn sourcery_replays_pr10_20587f4_fixtures_and_enforces_check_run_authority() {
         ),
         ProbeVerdict::Waiting
     );
+}
+
+#[tokio::test]
+async fn sourcery_pr10_delayed_reconcile_after_reset_cascades_without_locking_january() {
+    let gh = MockServer::start().await;
+    let gr = MockServer::start().await;
+    let clock = StepClock::new(parse_ts("2026-12-31T23:55:00Z"));
+    let head_pr10: CommitSha = PR10_SHA_205.parse().unwrap();
+    let head_pr11 = sha('d');
+    let vars = VarBackend::new(None);
+    vars.mount(&gh).await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(10, &head_pr10, "bob")))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/11"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(11, &head_pr11, "carol")))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1,
+            "login": "secondchair-bot",
+            "type": "User"
+        })))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head_pr10}/statuses"
+        )))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&gh)
+        .await;
+
+    let comments_pr10 = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let comments_pr10_get = Arc::clone(&comments_pr10);
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/issues/10/comments"))
+        .respond_with(move |_req: &Request| {
+            ResponseTemplate::new(200).set_body_json(comments_pr10_get.lock().unwrap().clone())
+        })
+        .mount(&gh)
+        .await;
+    let comments_pr10_post = Arc::clone(&comments_pr10);
+    let clock_post = clock.clone();
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/secondchair/issues/10/comments"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let text = body["body"].as_str().unwrap().to_owned();
+            let c = comment_json(500, &text, clock_post.now(), "secondchair-bot", "User");
+            comments_pr10_post.lock().unwrap().push(c.clone());
+            ResponseTemplate::new(201).set_body_json(c)
+        })
+        .expect(1)
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/issues/11/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&gh)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/secondchair/issues/11/comments"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let text = body["body"].as_str().unwrap().to_owned();
+            ResponseTemplate::new(201).set_body_json(comment_json(
+                501,
+                &text,
+                parse_ts("2027-01-01T00:05:10Z"),
+                "secondchair-bot",
+                "User",
+            ))
+        })
+        .expect(1)
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/10/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    // Check run completed on Dec 31 23:56Z with the PR #10 monthly OSS allowance summary.
+    let mut delayed_fixture: Value = serde_json::from_str(PR10_CHECK_RUNS_205).unwrap();
+    delayed_fixture["check_runs"][0]["started_at"] = json!("2026-12-31T23:56:00Z");
+    delayed_fixture["check_runs"][0]["completed_at"] = json!("2026-12-31T23:56:00Z");
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head_pr10}/check-runs"
+        )))
+        .and(query_param("filter", "all"))
+        .and(query_param("check_name", DEFAULT_SOURCERY_CHECK_NAME))
+        .respond_with(ResponseTemplate::new(200).set_body_json(delayed_fixture))
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    // Greptile receives PR #10 cascade, never PR #11 (Sourcery is fresh in January).
+    Mock::given(method("GET"))
+        .and(path("/v1/repositories"))
+        .and(query_param("remoteUrl", "github.com/acme/secondchair"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": "repo-gr-1", "remoteUrl": "github.com/acme/secondchair" }
+        ])))
+        .expect(1)
+        .mount(&gr)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/code-reviews"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "rev-gr-dec31",
+            "status": "PENDING"
+        })))
+        .expect(1)
+        .mount(&gr)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/code-reviews/rev-gr-dec31"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "rev-gr-dec31",
+            "status": "COMPLETED",
+            "billableCredits": 1,
+            "headCommitKey": head_pr10.as_str()
+        })))
+        .expect(1)
+        .mount(&gr)
+        .await;
+
+    let repo_cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+
+[[providers]]
+name = "sourcery"
+kind = "sourcery"
+enabled = true
+monthly_cap = 20
+reset_day = 1
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+monthly_cap = 50
+credits_per_dispatch = 1
+reset_day = 1
+"#,
+    )
+    .unwrap();
+    let engine_cfg = repo_cfg
+        .build_pr_engine_config_with_loopback_for_tests(Some(&gr.uri()), Arc::new(clock.clone()))
+        .unwrap();
+    let (rt, store) = build_harness(&gh.uri(), &clock, TestEnv::with_greptile(GREPTILE_KEY));
+
+    // 1. Dispatch PR #10 on Dec 31 23:55Z -> sourcery.
+    let d10 = dispatch_pr(
+        &repo(),
+        pr(10),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        d10,
+        DispatchReport::Dispatched { ref receipt, .. } if receipt.provider == pname("sourcery")
+    ));
+
+    // 2. Reconcile on Jan 1 00:05Z (10m later, after reset): cascades PR #10 without setting
+    //    a February BillingCycle breaker.
+    clock.advance_secs(600);
+    let r1 = reconcile_pr(
+        &repo(),
+        pr(10),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        r1.settlement,
+        ReconcileSettlement::Resolved {
+            ref provider,
+            disposition: AttemptDisposition::Ineligible { ref reason },
+            ..
+        } if provider == &pname("sourcery") && reason == OSS_LIMIT_REACHED_REASON
+    ));
+    assert!(matches!(
+        r1.cascade,
+        Some(DispatchReport::Dispatched { ref receipt, .. })
+            if receipt.provider == pname("greptile") && receipt.remote_review_id.as_deref() == Some("rev-gr-dec31")
+    ));
+
+    let r2 = reconcile_pr(
+        &repo(),
+        pr(10),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        r2.settlement,
+        ReconcileSettlement::Resolved {
+            ref provider,
+            disposition: AttemptDisposition::Succeeded { .. },
+            ..
+        } if provider == &pname("greptile")
+    ));
+
+    let state = vars.state().unwrap();
+    let sourcery_state = &state.providers[&pname("sourcery")];
+    assert_eq!(sourcery_state.monthly_count, 0);
+    assert!(sourcery_state.exhausted_until.is_none());
+    assert!(sourcery_state.exhausted_reason.is_none());
+    assert!(sourcery_state.cooldown_until.is_none());
+    assert!(sourcery_state.author_cooldowns.is_empty());
+
+    // 3. Subsequent PR #11 on Jan 1 00:05:10Z selects sourcery directly (January stays open).
+    clock.advance_secs(10);
+    let d11 = dispatch_pr(
+        &repo(),
+        pr(11),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        d11,
+        DispatchReport::Dispatched { ref receipt, .. } if receipt.provider == pname("sourcery")
+    ));
 }

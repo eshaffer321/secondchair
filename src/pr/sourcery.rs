@@ -38,17 +38,24 @@
 //! ASCII parsers (no regex) strictly for two verified templates:
 //! - Per-PR OSS line-limit skip → [`AttemptDisposition::Ineligible`] with
 //!   reason `"OPEN_SOURCE_LINE_LIMIT_EXCEEDED"` (no cooldown).
-//! - Monthly OSS allowance skip → [`AttemptDisposition::QuotaDenied`] with
-//!   `scope: LimitScope::BillingCycle`, `retry_after: None`, and reason
-//!   `"OPEN_SOURCE_LIMIT_REACHED"`. Passing `retry_after: None` delegates the
-//!   reset timestamp to `monthly_window_bounds(now_sec, reset_day)` because the
-//!   captured `"or wait until 1 January 2027."` date string carries no timezone.
+//! - Monthly OSS allowance skip → anchored to the 1st of the next calendar
+//!   month UTC (`monthly_window_bounds(signal_ts, ResetDay::default())`) to
+//!   avoid both `reset_day != 1` overshoot and delayed-reconcile lockout into
+//!   the next fresh month. If `reset_at > truncate_seconds(evidence.captured_at)`,
+//!   emits [`AttemptDisposition::QuotaDenied`] with `scope: LimitScope::BillingCycle`,
+//!   `retry_after: Some(reset_at - captured_sec)`, and reason
+//!   `"OPEN_SOURCE_LIMIT_REACHED"`. If delayed reconciliation crosses
+//!   `reset_at`, emits [`AttemptDisposition::Ineligible`] with reason
+//!   `"OPEN_SOURCE_LIMIT_REACHED"` so the skipped PR cascades without setting a
+//!   stale billing-cycle breaker into the fresh month. (The captured `"or wait
+//!   until 1 January 2027."` string carries no timezone and is not parsed.)
 //!
 //! `output_summary` never emits `Succeeded` or `RollingWindow` rate limits.
 
 use std::fmt;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
 use crate::duration::parse_human_duration;
 use crate::error::ValidationError;
@@ -63,7 +70,8 @@ use crate::pr::{
     ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, trigger_mention_comment,
     validate_single_line_field,
 };
-use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
+use crate::quota::{monthly_window_bounds, truncate_seconds};
+use crate::types::{LimitScope, ProviderKind, ProviderName, ResetDay, TriggerMode};
 
 /// Default Sourcery manual-review mention command (`02 §4`, `04 §3.3`;
 /// provisional/`UNVERIFIED` pending `M0.8`).
@@ -188,20 +196,55 @@ fn matches_oss_monthly_allowance_skip(text: &str) -> bool {
     is_ascii_grouped_number(allowance)
 }
 
+/// Computes the disposition for Sourcery's verified monthly OSS allowance skip
+/// anchored to the signal's calendar month (`1st of next month 00:00:00Z`).
+///
+/// Computing `retry_after` relative to `captured_at` avoids two failure modes
+/// that `retry_after: None` would hit:
+/// 1. A non-`1` operator `reset_day` (e.g. `15`) extending the breaker past the
+///    1st of the next month when Sourcery's free OSS allowance resets.
+/// 2. A delayed reconcile crossing `00:00:00Z` on the 1st computing next
+///    month's cycle from `now_sec` and falsely locking Sourcery out for an
+///    entire fresh month.
+fn monthly_allowance_disposition(
+    signal_ts: DateTime<Utc>,
+    captured_at: DateTime<Utc>,
+) -> AttemptDisposition {
+    let captured_sec = truncate_seconds(captured_at);
+    let Some((_, reset_at)) = monthly_window_bounds(signal_ts, ResetDay::default()) else {
+        return AttemptDisposition::QuotaDenied {
+            retry_after: None,
+            scope: LimitScope::BillingCycle,
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        };
+    };
+    if reset_at > captured_sec {
+        AttemptDisposition::QuotaDenied {
+            retry_after: (reset_at - captured_sec).to_std().ok(),
+            scope: LimitScope::BillingCycle,
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        }
+    } else {
+        // Delayed reconcile crossed the reset boundary: release the reservation
+        // and cascade the skipped PR without locking out the fresh month.
+        AttemptDisposition::Ineligible {
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        }
+    }
+}
+
 /// Classifies Sourcery's two verified line-1 OSS skip templates.
-fn classify_oss_skip(text: &str) -> Option<AttemptDisposition> {
+fn classify_oss_skip(
+    text: &str,
+    signal_ts: DateTime<Utc>,
+    captured_at: DateTime<Utc>,
+) -> Option<AttemptDisposition> {
     if matches_oss_line_limit_skip(text) {
         Some(AttemptDisposition::Ineligible {
             reason: OSS_LINE_LIMIT_EXCEEDED_REASON.to_owned(),
         })
     } else if matches_oss_monthly_allowance_skip(text) {
-        Some(AttemptDisposition::QuotaDenied {
-            // Captured "or wait until 1 January 2027." carries no timezone;
-            // `None` delegates reset calculation to `monthly_window_bounds(now_sec, reset_day)`.
-            retry_after: None,
-            scope: LimitScope::BillingCycle,
-            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
-        })
+        Some(monthly_allowance_disposition(signal_ts, captured_at))
     } else {
         None
     }
@@ -363,8 +406,14 @@ impl PrAdapter for SourceryAdapter {
                         && run.conclusion.as_deref().is_some_and(|c| {
                             c.eq_ignore_ascii_case("skipped") || c.eq_ignore_ascii_case("neutral")
                         })
-                        && let Some(disposition) =
-                            run.output_summary.as_deref().and_then(classify_oss_skip)
+                        && let Some(signal_ts) = Some(check_run_signal_timestamp(run))
+                        && let Some(disposition) = run.output_summary.as_deref().and_then(|s| {
+                            classify_oss_skip(
+                                s,
+                                signal_ts.unwrap_or(receipt.dispatched_at),
+                                evidence.captured_at,
+                            )
+                        })
                     {
                         // Scoped strictly to Sourcery `completed` `skipped`/`neutral`
                         // runs and the two verified OSS templates: never emits
@@ -372,7 +421,7 @@ impl PrAdapter for SourceryAdapter {
                         signals.push(RankedSignal {
                             source: SignalSource::CheckRun,
                             id: run.id,
-                            timestamp: check_run_signal_timestamp(run),
+                            timestamp: signal_ts,
                             verdict: ProbeVerdict::Resolved(disposition),
                         });
                     }
@@ -400,7 +449,9 @@ impl PrAdapter for SourceryAdapter {
                         }),
                     });
                 } else if !has_matching_check_run
-                    && let Some(disposition) = classify_oss_skip(&comment.body)
+                    && let Some(comment_ts) = Some(comment_signal_timestamp(comment))
+                    && let Some(disposition) =
+                        classify_oss_skip(&comment.body, comment_ts, evidence.captured_at)
                 {
                     // Fallback only when no Sourcery check run exists for `receipt.sha`
                     // (issue comments carry no SHA, so SHA-bound check runs stay
@@ -410,7 +461,7 @@ impl PrAdapter for SourceryAdapter {
                     signals.push(RankedSignal {
                         source: SignalSource::IssueComment,
                         id: comment.id,
-                        timestamp: Some(comment_signal_timestamp(comment)),
+                        timestamp: Some(comment_ts),
                         verdict: ProbeVerdict::Resolved(disposition),
                     });
                 }
@@ -1570,8 +1621,10 @@ mod tests {
         let t0 = utc(12, 0, 0);
         let t1 = utc(12, 0, 10);
         let receipt = sample_receipt(t0);
+        let expected_reset = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let expected_delay = (expected_reset - truncate_seconds(t1)).to_std().unwrap();
         let expected = ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-            retry_after: None,
+            retry_after: Some(expected_delay),
             scope: LimitScope::BillingCycle,
             reason: OSS_LIMIT_REACHED_REASON.to_owned(),
         });
@@ -1854,5 +1907,74 @@ mod tests {
                 evidence: "check_run_in_progress".to_owned(),
             }
         );
+
+        // Delayed reconcile crossing the 1st-of-month boundary returns Ineligible
+        // with the exact allowlisted reason (no stale February lockout).
+        let dec_31_2356 = Utc.with_ymd_and_hms(2026, 12, 31, 23, 56, 0).unwrap();
+        let jan_01_0000 = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let jan_01_0005 = Utc.with_ymd_and_hms(2027, 1, 1, 0, 5, 0).unwrap();
+        let dec_31_2359 = Utc.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap();
+        let expected_ineligible = ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        });
+        let delayed_disp = AttemptDisposition::Ineligible {
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        };
+        assert_eq!(delayed_disp.sanitized(), delayed_disp);
+        assert!(format!("{delayed_disp:?}").contains(OSS_LIMIT_REACHED_REASON));
+        assert!(
+            serde_json::to_string(&delayed_disp)
+                .unwrap()
+                .contains(OSS_LIMIT_REACHED_REASON)
+        );
+
+        for (signal_ts, captured_at, want) in [
+            (
+                dec_31_2356,
+                dec_31_2359,
+                ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                    retry_after: Some(Duration::from_secs(1)),
+                    scope: LimitScope::BillingCycle,
+                    reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+                }),
+            ),
+            (dec_31_2356, jan_01_0000, expected_ineligible.clone()),
+            (dec_31_2356, jan_01_0005, expected_ineligible.clone()),
+        ] {
+            let dec_receipt =
+                sample_receipt(Utc.with_ymd_and_hms(2026, 12, 31, 23, 55, 0).unwrap());
+            let mut ev = empty_evidence(dec_receipt.sha.clone(), captured_at);
+            ev.check_runs
+                .as_mut()
+                .unwrap()
+                .items
+                .push(check_run_entry(CheckRunSpec {
+                    id: 406,
+                    head: dec_receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some("skipped"),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(skip_line),
+                    started_at: Some(signal_ts),
+                    completed_at: Some(signal_ts),
+                }));
+            assert_eq!(adapter.probe(&dec_receipt, &ev), want);
+        }
+
+        let dec_receipt = sample_receipt(Utc.with_ymd_and_hms(2026, 12, 31, 23, 55, 0).unwrap());
+        let mut ev = empty_evidence(dec_receipt.sha.clone(), jan_01_0005);
+        ev.issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(GhIssueComment {
+                id: 407,
+                body: skip_line.to_owned(),
+                created_at: dec_31_2356,
+                updated_at: dec_31_2356,
+                user: Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
+                performed_via_github_app: None,
+            });
+        assert_eq!(adapter.probe(&dec_receipt, &ev), expected_ineligible);
     }
 }
