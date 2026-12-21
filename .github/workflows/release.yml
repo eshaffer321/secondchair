@@ -1,9 +1,13 @@
 name: Release
 
-# Builds static Linux musl tarballs, generates SHA256SUMS, attests build provenance,
-# and publishes an immutable GitHub Release (requires "Enable immutable releases"
-# to be turned on in repository Settings -> General -> Releases).
+# Builds static Linux musl tarballs and native macOS tarballs (x86_64/aarch64),
+# generates SHA256SUMS, attests build provenance, and publishes an immutable
+# GitHub Release (requires "Enable immutable releases" to be turned on in
+# repository Settings -> General -> Releases).
 # Does NOT publish to crates.io (`Cargo.toml` keeps `publish = false`).
+# Automated Homebrew tap bumping (`eshaffer321/homebrew-tap`) is intentionally
+# omitted; as a follow-up, add a job using a user-created fine-grained PAT
+# (`HOMEBREW_TAP_GITHUB_TOKEN` with `Contents: read and write` on that tap).
 
 on:
   push:
@@ -33,6 +37,11 @@ jobs:
             os: ubuntu-24.04
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+          # Final GitHub-hosted Intel macOS runner (retires 2027-11-29).
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
     steps:
       - uses: actions/checkout@v6 # Node 24; pin to full commit SHA before release
         with:
@@ -78,6 +87,7 @@ jobs:
           fi
 
       - name: Install musl toolchain
+        if: endsWith(matrix.target, '-linux-musl')
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -92,6 +102,7 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build static musl binary
+        if: endsWith(matrix.target, '-linux-musl')
         env:
           TARGET: ${{ matrix.target }}
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -101,7 +112,16 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --target "$TARGET"
 
+      - name: Build native macOS binary
+        if: endsWith(matrix.target, '-apple-darwin')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET"
+
       - name: Verify binary is statically linked
+        if: endsWith(matrix.target, '-linux-musl')
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -118,7 +138,37 @@ jobs:
             exit 1
           fi
 
-      - name: Package release tarball
+      - name: Verify macOS binary linkage and smoke-run
+        if: endsWith(matrix.target, '-apple-darwin')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/secondchair"
+          test -x "$bin"
+          otool_output="$(otool -L "$bin")"
+          printf '%s\n' "$otool_output"
+          libs="$(printf '%s\n' "$otool_output" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//' | grep -v '^$' || true)"
+          if [[ -z "$libs" ]]; then
+            printf '::error::otool -L returned no linked libraries for %s\n' "$TARGET" >&2
+            exit 1
+          fi
+          bad_libs="$(printf '%s\n' "$libs" | grep -Ev '^(/usr/lib/|/System/Library/)' || true)"
+          if [[ -n "$bad_libs" ]]; then
+            printf '::error::unexpected non-system dynamic libraries for %s:\n%s\n' "$TARGET" "$bad_libs" >&2
+            exit 1
+          fi
+          version_output="$("$bin" --version)"
+          printf '%s\n' "$version_output"
+          expected_version="secondchair ${RELEASE_TAG#v}"
+          if [[ "$version_output" != "$expected_version" ]]; then
+            printf '::error::expected --version output %q, got %q\n' "$expected_version" "$version_output" >&2
+            exit 1
+          fi
+
+      - name: Package release tarball (Linux)
+        if: endsWith(matrix.target, '-linux-musl')
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
@@ -130,6 +180,21 @@ jobs:
           install -m 0755 "target/${TARGET}/release/secondchair" "${stage}/secondchair"
           archive="dist/secondchair-${RELEASE_TAG}-${TARGET}.tar.gz"
           tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$stage" secondchair
+          tar -tvzf "$archive"
+
+      - name: Package release tarball (macOS)
+        if: endsWith(matrix.target, '-apple-darwin')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          mkdir -p dist
+          install -m 0755 "target/${TARGET}/release/secondchair" "${stage}/secondchair"
+          archive="dist/secondchair-${RELEASE_TAG}-${TARGET}.tar.gz"
+          COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname "" --gname "" --no-xattrs --no-mac-metadata -czf "$archive" -C "$stage" secondchair
           tar -tvzf "$archive"
 
       - name: Upload release tarball
@@ -165,6 +230,8 @@ jobs:
           sha256sum \
             "secondchair-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz" \
             "secondchair-${RELEASE_TAG}-aarch64-unknown-linux-musl.tar.gz" \
+            "secondchair-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz" \
+            "secondchair-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz" \
             > SHA256SUMS
           cat SHA256SUMS
 
@@ -193,6 +260,8 @@ jobs:
             ${prerelease_args[@]+"${prerelease_args[@]}"} \
             "dist/secondchair-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz" \
             "dist/secondchair-${RELEASE_TAG}-aarch64-unknown-linux-musl.tar.gz" \
+            "dist/secondchair-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz" \
+            "dist/secondchair-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz" \
             dist/SHA256SUMS
 
       - name: Publish immutable release

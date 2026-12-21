@@ -1,6 +1,6 @@
 [package]
 name = "secondchair"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 rust-version = "1.89"
 description = "Stateful, quota-aware failover router for local and GitHub AI code reviewers"

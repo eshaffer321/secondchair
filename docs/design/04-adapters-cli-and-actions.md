@@ -244,6 +244,6 @@ jobs:
 ## 6. `action.yml` Distribution & Verification
 
 * Composite action (`shell: bash`), zero `${{ ... }}` inside `run:` (all inputs passed via `env:`).
-* **Initial prebuilt targets (`v0.1.0`):** `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (expand to macOS after canary validation).
+* **Initial prebuilt targets (`v0.1.0`):** `action.yml` selects `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (expand `action.yml` to macOS after canary validation; `.github/workflows/release.yml` also builds `aarch64-apple-darwin` and `x86_64-apple-darwin` tarballs for Homebrew distribution).
 * **Integrity (immutable-release safe):** Because GitHub immutable releases cannot move a tag after adding a checksum commit, `action.yml` verifies downloaded tarballs using **`gh attestation verify`** bound to the expected `--repo`, `--signer-workflow`, and `--source-digest` (matching the pinned action ref). If `gh` is absent, `action.yml` **fails closed** unless `allow-unattested-checksum: "true"` (verifies against `SHA256SUMS` from a separate two-stage wrapper tag/commit) or `build-from-source: "true"` is passed.
 * **Source fallback:** Runs `cargo build --release --locked --target-dir "$RUNNER_TEMP/secondchair-target"` with **`working-directory: ${{ github.action_path }}`** so Cargo never reads `.cargo/config.toml` from `"$GITHUB_WORKSPACE"`.

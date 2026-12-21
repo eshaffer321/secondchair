@@ -95,7 +95,7 @@ fn golden_files_match_byte_for_byte_and_are_deterministic() {
         assert_lf_single_trailing_newline(golden_name, actual);
         assert_eq!(actual, expected, "golden mismatch for {golden_name}");
         assert!(
-            !actual.contains("0.1.0-alpha.1"),
+            !actual.contains(env!("CARGO_PKG_VERSION")),
             "{golden_name} must not embed crate version"
         );
     }

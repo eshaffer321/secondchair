@@ -999,14 +999,37 @@ fn ci_release_and_deny_contracts() {
     let release = fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
     assert!(release.contains("permissions: {}"));
     assert!(release.contains("- \"v*\""));
-    assert!(release.contains("x86_64-unknown-linux-musl"));
-    assert!(release.contains("aarch64-unknown-linux-musl"));
+    let expected_targets = [
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+    ];
+    for target in expected_targets {
+        assert!(
+            release.contains(target),
+            "release.yml missing target `{target}`"
+        );
+    }
+    assert!(release.contains("os: macos-15\n"));
+    assert!(release.contains("os: macos-15-intel\n"));
+    assert!(release.contains("if: endsWith(matrix.target, '-linux-musl')"));
+    assert!(release.contains("if: endsWith(matrix.target, '-apple-darwin')"));
     assert!(release.contains("not a dynamic executable"));
+    assert!(release.contains("otool -L"));
+    assert!(release.contains("\"$bin\" --version"));
     assert!(release.contains("SHA256SUMS"));
     assert!(release.contains("actions/attest-build-provenance@v4"));
     assert!(release.contains("id-token: write"));
     assert!(release.contains("attestations: write"));
     assert!(release.contains("contents: write"));
+    let sums_pos = release
+        .find("sha256sum \\")
+        .expect("missing sha256sum command");
+    let sums_end = release[sums_pos..]
+        .find("> SHA256SUMS")
+        .expect("missing > SHA256SUMS redirect");
+    let sums_section = &release[sums_pos..sums_pos + sums_end];
     let draft_pos = release
         .find("gh release create \"$RELEASE_TAG\"")
         .expect("missing draft gh release create");
@@ -1019,11 +1042,24 @@ fn ci_release_and_deny_contracts() {
     let publish_pos = release
         .find("--draft=false")
         .expect("missing gh release edit --draft=false");
+    let draft_section = &release[draft_pos..publish_pos];
+    for target in expected_targets {
+        let archive = format!("secondchair-${{RELEASE_TAG}}-{target}.tar.gz");
+        assert!(
+            sums_section.contains(&archive),
+            "SHA256SUMS step missing `{archive}`"
+        );
+        assert!(
+            draft_section.contains(&format!("dist/{archive}")),
+            "gh release create step missing `dist/{archive}`"
+        );
+    }
     assert!(
         attest_pos < publish_pos && draft_pos + draft_flag_pos < publish_pos,
         "release must attest and create draft before publishing immutable release"
     );
     assert!(!release.contains("cargo publish"));
+    assert!(!release.contains("secrets.HOMEBREW_TAP_GITHUB_TOKEN"));
 
     let deny_raw = fs::read_to_string(repo_root().join("deny.toml")).unwrap();
     let deny: toml::Value = toml::from_str(&deny_raw).expect("deny.toml must be valid TOML");
