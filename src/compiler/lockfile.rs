@@ -930,7 +930,7 @@ fn apply_targets_inner(
     })
 }
 
-fn canonicalize_repo_root(repo_root: &Path) -> Result<PathBuf, SyncError> {
+pub(crate) fn canonicalize_repo_root(repo_root: &Path) -> Result<PathBuf, SyncError> {
     let canonical = fs::canonicalize(repo_root).map_err(|source| SyncError::Io {
         path: repo_root.to_path_buf(),
         source,
@@ -1024,9 +1024,21 @@ struct TrackedDir {
     id: FileId,
 }
 
-enum TargetFileState {
+pub(crate) enum TargetFileState {
     Missing(PathBuf),
     ExistingFile(PathBuf),
+}
+
+/// Read-only inspection of a validated repo-relative POSIX path under
+/// `(repo_root, canonical_root)`, refusing symlinks, symlinked parents, and
+/// canonical escapes (`SyncError::SymlinkRefused`) as well as non-directory
+/// parents or non-regular leaves (`SyncError::OverwriteRefused`).
+pub(crate) fn inspect_rel_path_readonly(
+    repo_root: &Path,
+    canonical_root: &Path,
+    rel: &str,
+) -> Result<TargetFileState, SyncError> {
+    inspect_rel_path_inner(repo_root, canonical_root, rel, None)
 }
 
 fn inspect_rel_path(
@@ -1034,6 +1046,15 @@ fn inspect_rel_path(
     canonical_root: &Path,
     rel: &str,
     tracked_dirs: &mut BTreeMap<String, TrackedDir>,
+) -> Result<TargetFileState, SyncError> {
+    inspect_rel_path_inner(repo_root, canonical_root, rel, Some(tracked_dirs))
+}
+
+fn inspect_rel_path_inner(
+    repo_root: &Path,
+    canonical_root: &Path,
+    rel: &str,
+    mut tracked_dirs: Option<&mut BTreeMap<String, TrackedDir>>,
 ) -> Result<TargetFileState, SyncError> {
     let segments: Vec<&str> = rel.split('/').collect();
     let (&file_name, parent_segments) = segments
@@ -1046,17 +1067,21 @@ fn inspect_rel_path(
     let mut parent_missing = false;
 
     for &seg in parent_segments {
-        if !rel_prefix.is_empty() {
-            rel_prefix.push('/');
+        if tracked_dirs.is_some() {
+            if !rel_prefix.is_empty() {
+                rel_prefix.push('/');
+            }
+            rel_prefix.push_str(seg);
         }
-        rel_prefix.push_str(seg);
         cur.push(seg);
         expected_canon.push(seg);
         if parent_missing {
             continue;
         }
         if let Some(tracked) = preflight_dir(&cur, &expected_canon)? {
-            tracked_dirs.entry(rel_prefix.clone()).or_insert(tracked);
+            if let Some(dirs) = tracked_dirs.as_deref_mut() {
+                dirs.entry(rel_prefix.clone()).or_insert(tracked);
+            }
         } else {
             parent_missing = true;
         }
