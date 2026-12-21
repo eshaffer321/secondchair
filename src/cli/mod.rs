@@ -31,11 +31,17 @@ use crate::cli::output::{
     write_human_sync, write_human_sync_check, write_human_sync_dry_run, write_json_envelope,
 };
 use crate::clock::Clock;
+use crate::compiler::lockfile::{
+    TargetFileState, canonicalize_repo_root, inspect_rel_path_readonly,
+    validate_relative_target_path,
+};
 use crate::compiler::{
     SyncApplyOptions, SyncCheckReport, SyncDryRunReport, SyncReport, apply_sync, check_sync,
     diff_sync, plan_sync,
 };
-use crate::config::detect::{detect_native_auto_review_for_config, warning_messages};
+use crate::config::detect::{
+    CODERABBIT_CONFIG_PATH, detect_native_auto_review_for_config, warning_messages,
+};
 use crate::config::{
     REPO_CONFIG_FILENAME, RepoConfig, RepoProviderConfig, UserConfig, default_user_config_path,
     is_valid_state_file_name, resolve_local_profiles,
@@ -49,6 +55,7 @@ use crate::github::client::{
     GitHubClientConfig, GitHubReadHttpClient, GitHubWriteHttpClient, ValidatedGitHubClientConfig,
     build_default_http_client,
 };
+use crate::local::coderabbit_cli::has_config_flag;
 use crate::local::state::{
     FileLocalStore, LOCAL_STATE_SCHEMA_VERSION, LocalState, ResetOptions, default_local_state_path,
 };
@@ -68,7 +75,7 @@ use crate::quota::{
     ONE_HOUR, QuotaLimits, SEVEN_DAYS, count_in_rolling_window, effective_monthly_count,
     is_valid_monthly_window_start, monthly_window_bounds, truncate_seconds,
 };
-use crate::types::{BucketId, CommitSha, PrNumber, ProviderName, RepoSlug, ResetDay};
+use crate::types::{BucketId, CommitSha, PrNumber, ProviderKind, ProviderName, RepoSlug, ResetDay};
 
 const FILE_BACKEND_NAME: &str = "file";
 const GITHUB_VAR_BACKEND_NAME: &str = "github_actions_var";
@@ -218,6 +225,22 @@ pub struct RunArgs {
     /// Evaluate profile readiness without writing state or spawning subprocesses.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Forward `--fresh` to `coderabbit-cli` profiles (deduplicated if already in `argv`).
+    #[arg(long)]
+    pub fresh: bool,
+
+    /// Repo-relative instruction file forwarded via `-c` to `coderabbit-cli` (repeatable).
+    ///
+    /// Prepends `.coderabbit.yaml` first when present as a regular file. Never accepts
+    /// `-c`/`--config` aliases (which collide with global `--config <PATH>`).
+    #[arg(
+        long = "instructions",
+        value_name = "PATH",
+        action = ArgAction::Append,
+        num_args = 1
+    )]
+    pub instructions: Vec<String>,
 }
 
 /// Arguments for `secondchair reset`.
@@ -744,8 +767,9 @@ fn emit_human_warnings<W: Write>(err: &mut W, warnings: &[String], quiet: bool) 
 /// Mirrors `clap`'s rules for this CLI: operates on raw `OsStr` bytes (so
 /// non-UTF-8 arguments never corrupt scanning), stops immediately at `--`,
 /// never skips a hyphen-prefixed token as a flag value (no flag enables
-/// `allow_hyphen_values`), scopes `--base` to `run` and `--bucket` to `reset`,
-/// and latches the first non-flag token as the subcommand slot.
+/// `allow_hyphen_values`), scopes `--base` and `--instructions` to `run` and
+/// `--bucket` to `reset`, and latches the first non-flag token as the
+/// subcommand slot.
 #[must_use]
 pub fn infer_json_and_command<I>(args: I) -> (bool, &'static str)
 where
@@ -774,7 +798,8 @@ where
         let takes_value = matches!(
             bytes,
             b"--config" | b"--user-config" | b"--state-file" | b"--state-backend"
-        ) || (bytes == b"--base" && command == Some("run"))
+        ) || (matches!(bytes, b"--base" | b"--instructions")
+            && command == Some("run"))
             || (bytes == b"--repo" && command == Some("status"))
             || (matches!(bytes, b"--bucket" | b"--repo" | b"--provider")
                 && command == Some("reset"))
@@ -1133,6 +1158,34 @@ async fn execute_run(
     };
 
     let profiles = resolve_local_profiles(&user_cfg, repo_cfg.as_ref())?;
+    let has_runtime_flags = args.fresh || !args.instructions.is_empty();
+    let profile_kinds: BTreeMap<ProviderName, ProviderKind> = if has_runtime_flags {
+        let kinds: BTreeMap<ProviderName, ProviderKind> = profiles
+            .iter()
+            .map(|(id, profile)| ((*id).clone(), profile.kind()))
+            .collect();
+        if !kinds
+            .values()
+            .any(|&kind| kind == ProviderKind::CodeRabbitCli)
+        {
+            return Err(ValidationError::NoCodeRabbitCliProfile.into());
+        }
+        if !args.instructions.is_empty() {
+            for (profile_id, profile) in &profiles {
+                if profile.kind() == ProviderKind::CodeRabbitCli && has_config_flag(profile.argv())
+                {
+                    return Err(ValidationError::CodeRabbitProfileConfigConflict {
+                        profile: (*profile_id).clone(),
+                    }
+                    .into());
+                }
+            }
+        }
+        kinds
+    } else {
+        BTreeMap::new()
+    };
+    let instructions = validate_instruction_paths(&worktree_root, &args.instructions)?;
     let state_path = resolve_state_file_path(
         paths.state_file.as_deref(),
         user_cfg.state_file.as_deref(),
@@ -1149,6 +1202,8 @@ async fn execute_run(
         state_file = %state_path.display(),
         profile_count = profiles.len(),
         dry_run = args.dry_run,
+        fresh = args.fresh,
+        instructions_count = instructions.len(),
         "starting local run"
     );
 
@@ -1167,6 +1222,8 @@ async fn execute_run(
         head_sha,
         repo: None,
         env,
+        fresh: args.fresh,
+        instructions,
     };
     let report = run_local(
         &profiles,
@@ -1178,11 +1235,115 @@ async fn execute_run(
     )
     .await?;
 
+    if has_runtime_flags
+        && let Some(fallback_profile) = fallback_profile_for_report(&report, &profile_kinds)
+    {
+        let flags = match (args.fresh, !args.instructions.is_empty()) {
+            (true, true) => "`--fresh` and `--instructions`",
+            (true, false) => "`--fresh`",
+            (false, true) => "`--instructions`",
+            (false, false) => unreachable!(),
+        };
+        warnings.push(format!(
+            "fell back to non-`coderabbit-cli` profile `{fallback_profile}`; ignored {flags}"
+        ));
+    }
+
     Ok(CommandExecution {
         command: "run",
         report: CommandReport::Run(Box::new(report)),
         warnings,
     })
+}
+
+fn validate_instruction_paths(
+    worktree_root: &Path,
+    raw_instructions: &[String],
+) -> Result<Vec<String>, CliError> {
+    if raw_instructions.is_empty() {
+        return Ok(Vec::new());
+    }
+    for raw in raw_instructions {
+        if raw.starts_with('-') {
+            return Err(ValidationError::InvalidInstructionsPath {
+                reason: "instruction path must not start with `-`",
+            }
+            .into());
+        }
+        if let Err(reason) = validate_relative_target_path(raw) {
+            return Err(ValidationError::InvalidInstructionsPath { reason }.into());
+        }
+    }
+
+    let canonical_root = canonicalize_repo_root(worktree_root).map_err(CliError::Sync)?;
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::new();
+
+    match inspect_rel_path_readonly(worktree_root, &canonical_root, CODERABBIT_CONFIG_PATH) {
+        Ok(TargetFileState::ExistingFile(_)) => {
+            seen.insert(CODERABBIT_CONFIG_PATH.to_owned());
+            resolved.push(CODERABBIT_CONFIG_PATH.to_owned());
+        }
+        Ok(TargetFileState::Missing(_)) => {}
+        Err(SyncError::SymlinkRefused { path }) => {
+            return Err(CliError::SymlinkRefused { path });
+        }
+        Err(SyncError::OverwriteRefused { .. }) => {
+            return Err(ValidationError::InvalidInstructionsPath {
+                reason: "`.coderabbit.yaml` must be a regular file",
+            }
+            .into());
+        }
+        Err(err) => return Err(CliError::Sync(err)),
+    }
+
+    for raw in raw_instructions {
+        if seen.contains(raw) {
+            continue;
+        }
+        match inspect_rel_path_readonly(worktree_root, &canonical_root, raw) {
+            Ok(TargetFileState::ExistingFile(_)) => {
+                seen.insert(raw.clone());
+                resolved.push(raw.clone());
+            }
+            Ok(TargetFileState::Missing(_)) => {
+                return Err(ValidationError::InvalidInstructionsPath {
+                    reason: "instruction file does not exist",
+                }
+                .into());
+            }
+            Err(SyncError::SymlinkRefused { path }) => {
+                return Err(CliError::SymlinkRefused { path });
+            }
+            Err(SyncError::OverwriteRefused { .. }) => {
+                return Err(ValidationError::InvalidInstructionsPath {
+                    reason: "instruction path must refer to a regular file",
+                }
+                .into());
+            }
+            Err(err) => return Err(CliError::Sync(err)),
+        }
+    }
+
+    Ok(resolved)
+}
+
+fn fallback_profile_for_report<'a>(
+    report: &'a LocalRunReport,
+    profile_kinds: &BTreeMap<ProviderName, ProviderKind>,
+) -> Option<&'a ProviderName> {
+    let is_fallback =
+        |profile: &ProviderName| profile_kinds.get(profile) != Some(&ProviderKind::CodeRabbitCli);
+    match report {
+        LocalRunReport::Completed { profile, .. }
+        | LocalRunReport::GateFailed { profile, .. }
+        | LocalRunReport::DryRunSelected { profile, .. } => is_fallback(profile).then_some(profile),
+        LocalRunReport::AllExhausted { attempts, .. }
+        | LocalRunReport::AllFailed { attempts, .. } => {
+            attempts.iter().map(|a| &a.profile).find(|p| is_fallback(p))
+        }
+        LocalRunReport::DryRunAllExhausted { .. } => None,
+    }
 }
 
 async fn execute_status(
@@ -2332,6 +2493,45 @@ mod tests {
         assert!(Cli::try_parse_from_checked(["secondchair", "status", "--repo", "a/b"]).is_ok());
         assert!(Cli::try_parse_from_checked(["secondchair", "init", "--force"]).is_ok());
         assert!(Cli::try_parse_from_checked(["secondchair", "reset", "--bucket", "none"]).is_err());
+
+        let run_flags = Cli::try_parse_from_checked([
+            "secondchair",
+            "--config",
+            "repo.toml",
+            "run",
+            "--fresh",
+            "--instructions",
+            ".coderabbit/instructions/a.md",
+            "--instructions",
+            ".coderabbit/instructions/b.md",
+        ])
+        .unwrap();
+        assert_eq!(run_flags.config.as_deref(), Some(Path::new("repo.toml")));
+        match run_flags.command {
+            Commands::Run(run) => {
+                assert!(run.fresh);
+                assert_eq!(
+                    run.instructions,
+                    vec![
+                        ".coderabbit/instructions/a.md",
+                        ".coderabbit/instructions/b.md"
+                    ]
+                );
+            }
+            other => panic!("expected run command, got {other:?}"),
+        }
+        // `run` must not alias `-c` (collides with global `--config`).
+        assert!(Cli::try_parse_from_checked(["secondchair", "run", "-c", "a.md"]).is_err());
+        // Space-separated hyphen value is rejected by clap; `=` bypass reaches validation.
+        assert!(
+            Cli::try_parse_from_checked(["secondchair", "run", "--instructions", "-flag"]).is_err()
+        );
+        let eq_hyphen =
+            Cli::try_parse_from_checked(["secondchair", "run", "--instructions=-flag"]).unwrap();
+        match eq_hyphen.command {
+            Commands::Run(run) => assert_eq!(run.instructions, vec!["-flag"]),
+            other => panic!("expected run command, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2349,6 +2549,53 @@ mod tests {
         assert_eq!(
             infer_json_and_command(to_os(&["secondchair", "run", "--base", "--json"])),
             (true, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "run", "--instructions", "--json"])),
+            (true, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&[
+                "secondchair",
+                "run",
+                "--instructions",
+                "a.md",
+                "--json"
+            ])),
+            (true, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&[
+                "secondchair",
+                "run",
+                "--instructions=-flag",
+                "--json"
+            ])),
+            (true, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "--instructions", "run", "status"])),
+            (false, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&[
+                "secondchair",
+                "status",
+                "--instructions",
+                "run",
+                "--json"
+            ])),
+            (true, "status")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&[
+                "secondchair",
+                "run",
+                "--instructions",
+                "--",
+                "--json"
+            ])),
+            (false, "run")
         );
         assert_eq!(
             infer_json_and_command(to_os(&["secondchair", "--config", "--json", "status"])),
@@ -2432,6 +2679,8 @@ mod tests {
         let run_cmd = Commands::Run(RunArgs {
             base: None,
             dry_run: false,
+            fresh: false,
+            instructions: Vec::new(),
         });
         let status_cmd = Commands::Status(StatusArgs { repo: None });
         let repo: RepoSlug = "acme/secondchair".parse().unwrap();

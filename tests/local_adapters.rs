@@ -509,6 +509,8 @@ async fn env_allowlist_strips_secrets_and_passes_only_allowed_vars_to_subprocess
         head_sha: None,
         repo: None,
         env: Arc::new(env),
+        fresh: false,
+        instructions: Vec::new(),
     };
 
     let mut profile = command_profile("bucket-a", vec![script]);
@@ -557,6 +559,8 @@ async fn placeholder_substitution_in_subprocess_does_not_split_words_or_mangle_j
         head_sha: Some(sha.clone()),
         repo: Some(repo),
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
+        fresh: false,
+        instructions: Vec::new(),
     };
 
     let profile = command_profile(
@@ -615,6 +619,8 @@ async fn missing_api_key_env_returns_failed_config_refunds_and_cascades() {
         head_sha: None,
         repo: None,
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
+        fresh: false,
+        instructions: Vec::new(),
     };
 
     let report = run_local(
@@ -695,6 +701,8 @@ async fn git_diff_stdin_mode_pipes_diff_enforces_limit_and_handles_early_exit() 
             ("HOME", home_dir.to_str().unwrap().to_owned()),
             ("PROFILE_SECRET", "must-not-reach-git".to_owned()),
         ])),
+        fresh: false,
+        instructions: Vec::new(),
     };
 
     // Normal diff piped on stdin.
@@ -739,6 +747,8 @@ async fn git_diff_stdin_mode_pipes_diff_enforces_limit_and_handles_early_exit() 
         head_sha: None,
         repo: None,
         env: Arc::clone(&rt.env),
+        fresh: false,
+        instructions: Vec::new(),
     };
     assert!(matches!(
         exact_adapter.run(&bad_rt, Duration::from_secs(10)).await,
@@ -790,6 +800,8 @@ async fn command_adapter_exit_zero_stays_completed_and_nonzero_rate_limit_sets_c
         head_sha: None,
         repo: None,
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
+        fresh: false,
+        instructions: Vec::new(),
     };
 
     // Exit 0 mentioning "rate limit" stays Completed.
@@ -869,6 +881,8 @@ async fn coderabbit_cli_ndjson_and_agentless_fallback_invariants() {
         head_sha: None,
         repo: None,
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
+        fresh: false,
+        instructions: Vec::new(),
     };
 
     let fallback_marker = dir.path().join("fallback-ran");
@@ -1285,11 +1299,14 @@ async fn timeout_kills_surviving_descendant_holding_pipes_open_and_preserves_par
             ("PATH", system_path()),
             ("PID_FILE", pid_file.to_str().unwrap().to_owned()),
         ])),
+        fresh: false,
+        instructions: Vec::new(),
     };
     let argv = vec![script];
     let passthrough = vec!["PID_FILE".to_owned()];
     let spec = SubprocessSpec {
         argv: &argv,
+        extra_args: &[],
         stdin_mode: StdinMode::None,
         max_stdin_bytes: 0,
         env_passthrough: &passthrough,
@@ -1353,11 +1370,14 @@ async fn finished_child_with_lingering_descendant_returns_exited_promptly_and_ki
             ("PATH", system_path()),
             ("PID_FILE", pid_file.to_str().unwrap().to_owned()),
         ])),
+        fresh: false,
+        instructions: Vec::new(),
     };
     let argv = vec![script];
     let passthrough = vec!["PID_FILE".to_owned()];
     let spec = SubprocessSpec {
         argv: &argv,
+        extra_args: &[],
         stdin_mode: StdinMode::None,
         max_stdin_bytes: 0,
         env_passthrough: &passthrough,
@@ -1457,6 +1477,8 @@ fn env_allowlist_worker() {
         head_sha: None,
         repo: None,
         env: Arc::new(OsEnv),
+        fresh: false,
+        instructions: Vec::new(),
     };
     let adapter = CommandAdapter::new(ProviderName::try_from("real-env").unwrap(), profile);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1529,11 +1551,14 @@ async fn cancelling_subprocess_future_kills_surviving_descendant() {
             ("PATH", system_path()),
             ("PID_FILE", pid_file.to_str().unwrap().to_owned()),
         ])),
+        fresh: false,
+        instructions: Vec::new(),
     };
     let argv = vec![script];
     let passthrough = vec!["PID_FILE".to_owned()];
     let spec = SubprocessSpec {
         argv: &argv,
+        extra_args: &[],
         stdin_mode: StdinMode::None,
         max_stdin_bytes: 0,
         env_passthrough: &passthrough,
@@ -1580,10 +1605,13 @@ async fn output_exceeding_10_mib_per_stream_is_capped_without_deadlocking() {
         head_sha: None,
         repo: None,
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
+        fresh: false,
+        instructions: Vec::new(),
     };
     let argv = vec![script];
     let spec = SubprocessSpec {
         argv: &argv,
+        extra_args: &[],
         stdin_mode: StdinMode::None,
         max_stdin_bytes: 0,
         env_passthrough: &[],
@@ -1644,6 +1672,8 @@ async fn run_local_dry_run_writes_nothing_and_cascade_persists_per_profile_expir
         head_sha: None,
         repo: None,
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
+        fresh: false,
+        instructions: Vec::new(),
     };
 
     // Dry run creates neither state directory, state file, lock file, nor subprocess.
@@ -1757,6 +1787,8 @@ async fn run_local_cascade_skips_exhausted_cooling_down_and_failed_profiles_and_
         head_sha: None,
         repo: None,
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
+        fresh: false,
+        instructions: Vec::new(),
     };
 
     // Seed `b-ex` to hourly cap 1, and put `b-cd` into cooldown.
@@ -1823,4 +1855,119 @@ async fn run_local_cascade_skips_exhausted_cooling_down_and_failed_profiles_and_
         1,
         "already-attempted profile must never be re-run in a single run_local() call"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn coderabbit_cli_splices_extra_args_before_double_dash_and_command_ignores_them() {
+    let dir = tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "cr-args",
+        "for a in \"$@\"; do printf '%s\\n' \"$a\"; done\nprintf '{\"type\":\"complete\",\"status\":\"review_completed\",\"reused\":false}\\n'",
+    );
+    let rt = LocalRuntime {
+        worktree_root: dir.path().to_path_buf(),
+        base_ref: "main".to_owned(),
+        head_sha: None,
+        repo: None,
+        env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
+        fresh: true,
+        instructions: vec![".coderabbit.yaml".to_owned(), "doc-{base}.md".to_owned()],
+    };
+
+    // 1. Splices before `--` and leaves literal `{base}` untouched.
+    let profile = CodeRabbitCliProfile {
+        bucket: BucketId::try_from("cr").unwrap(),
+        argv: vec![
+            script.clone(),
+            "review".to_owned(),
+            "--agent".to_owned(),
+            "--base".to_owned(),
+            "{base}".to_owned(),
+            "--".to_owned(),
+            "src/lib.rs".to_owned(),
+        ],
+        hourly_cap: None,
+        rolling_7d_cap: None,
+        monthly_cap: None,
+        reset_day: ResetDay::default(),
+        credits_per_dispatch: NonZeroU32::MIN,
+        cooldown_minutes_fallback: 60,
+        timeout_seconds: 60,
+        api_key_env: None,
+        env_passthrough: vec![],
+    };
+    let adapter = CodeRabbitCliAdapter::new(ProviderName::try_from("cr").unwrap(), profile.clone());
+    let LocalOutcome::Completed { stdout, .. } = adapter.run(&rt, Duration::from_secs(10)).await
+    else {
+        panic!("expected Completed");
+    };
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "review",
+            "--agent",
+            "--base",
+            "main",
+            "--fresh",
+            "-c",
+            ".coderabbit.yaml",
+            "doc-{base}.md",
+            "--",
+            "src/lib.rs",
+            r#"{"type":"complete","status":"review_completed","reused":false}"#,
+        ]
+    );
+
+    // 2. Existing `--config=` before `--` returns FailedConfig without spawning.
+    let mut conflict = profile;
+    conflict.argv = vec![
+        script.clone(),
+        "review".to_owned(),
+        "--agent".to_owned(),
+        "--config=existing.yaml".to_owned(),
+    ];
+    let conflict_adapter =
+        CodeRabbitCliAdapter::new(ProviderName::try_from("cr").unwrap(), conflict);
+    assert!(matches!(
+        conflict_adapter.run(&rt, Duration::from_secs(10)).await,
+        LocalOutcome::FailedConfig { ref reason } if !reason.contains("existing.yaml")
+    ));
+
+    // 3. NUL byte in runtime instructions returns FailedConfig without spawning.
+    let nul_rt = LocalRuntime {
+        worktree_root: dir.path().to_path_buf(),
+        base_ref: "main".to_owned(),
+        head_sha: None,
+        repo: None,
+        env: Arc::clone(&rt.env),
+        fresh: false,
+        instructions: vec!["bad\0secret.md".to_owned()],
+    };
+    assert!(matches!(
+        adapter.run(&nul_rt, Duration::from_secs(10)).await,
+        LocalOutcome::FailedConfig { ref reason } if reason.contains("NUL") && !reason.contains("secret")
+    ));
+
+    // 4. `CommandAdapter` ignores `rt.fresh` and `rt.instructions`.
+    let cmd_script = write_script(
+        dir.path(),
+        "cmd-args",
+        "for a in \"$@\"; do printf '%s\\n' \"$a\"; done",
+    );
+    let cmd_adapter = CommandAdapter::new(
+        ProviderName::try_from("cmd").unwrap(),
+        command_profile(
+            "cmd",
+            vec![cmd_script, "--base".to_owned(), "{base}".to_owned()],
+        ),
+    );
+    let LocalOutcome::Completed { stdout, .. } =
+        cmd_adapter.run(&rt, Duration::from_secs(10)).await
+    else {
+        panic!("expected Completed");
+    };
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["--base", "main"]);
 }

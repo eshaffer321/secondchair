@@ -139,6 +139,7 @@ impl LocalAdapter for CommandAdapter {
     async fn run(&self, rt: &LocalRuntime, timeout: Duration) -> LocalOutcome {
         let spec = SubprocessSpec {
             argv: &self.profile.argv,
+            extra_args: &[],
             stdin_mode: self.profile.stdin_mode,
             max_stdin_bytes: self.profile.max_stdin_bytes,
             env_passthrough: &self.profile.env_passthrough,

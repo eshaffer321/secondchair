@@ -55,6 +55,8 @@ pub struct LocalRuntime {
     pub head_sha: Option<CommitSha>,
     pub repo: Option<RepoSlug>,
     pub env: Arc<dyn EnvLookup>,
+    pub fresh: bool,
+    pub instructions: Vec<String>,
 }
 
 impl fmt::Debug for LocalRuntime {
@@ -64,6 +66,8 @@ impl fmt::Debug for LocalRuntime {
             .field("base_ref", &self.base_ref)
             .field("head_sha", &self.head_sha)
             .field("repo", &self.repo)
+            .field("fresh", &self.fresh)
+            .field("instructions_count", &self.instructions.len())
             .field("env", &"[REDACTED]")
             .finish()
     }
@@ -985,6 +989,8 @@ mod tests {
             head_sha: None,
             repo: None,
             env: Arc::new(MapEnv::default()),
+            fresh: false,
+            instructions: Vec::new(),
         }
     }
 
@@ -1408,9 +1414,12 @@ mod tests {
             head_sha: None,
             repo: None,
             env: Arc::new(MapEnv::from_pairs([("API_KEY", secret)])),
+            fresh: false,
+            instructions: vec![".coderabbit/instructions/sk-secret.md".to_owned()],
         };
         let debug = format!("{rt:?}");
         assert!(!debug.contains(secret));
+        assert!(!debug.contains("sk-secret.md"));
 
         let report = LocalRunReport::DryRunAllExhausted {
             skipped: vec![LocalSkippedProfile {

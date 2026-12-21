@@ -49,6 +49,10 @@ const KNOWN_PLACEHOLDERS: &[&str] = &["{pr}", "{repo}", "{head_sha}", "{base}"];
 /// credentials or accidentally pasted values are never formatted.
 pub struct SubprocessSpec<'a> {
     pub argv: &'a [String],
+    /// Runtime arguments spliced before the first `--` in `argv[1..]` (or
+    /// appended if absent) verbatim after placeholder substitution on `argv`.
+    /// Never passed through [`substitute_arg`]; still checked for NUL bytes.
+    pub extra_args: &'a [String],
     pub stdin_mode: StdinMode,
     pub max_stdin_bytes: usize,
     pub env_passthrough: &'a [String],
@@ -59,6 +63,7 @@ impl fmt::Debug for SubprocessSpec<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SubprocessSpec")
             .field("argv", &RedactedCount(self.argv.len()))
+            .field("extra_args", &RedactedCount(self.extra_args.len()))
             .field("stdin_mode", &self.stdin_mode)
             .field("max_stdin_bytes", &self.max_stdin_bytes)
             .field(
@@ -236,6 +241,37 @@ pub fn resolve_argv(
     Ok((program.clone(), args))
 }
 
+/// Returns the exclusive index ending the option region of `argv` (the index of
+/// the first `"--"` in `argv[1..]`, or `argv.len()` if absent).
+pub(crate) fn argv_option_end(argv: &[String]) -> usize {
+    argv.iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(idx, arg)| (arg == "--").then_some(idx))
+        .unwrap_or(argv.len())
+}
+
+/// Splices `extra_args` verbatim into resolved `args` right before the first
+/// `"--"` present in `raw_argv[1..]` (or appends if absent), rejecting NUL
+/// bytes without echoing rejected values.
+pub(crate) fn splice_extra_args(
+    raw_argv: &[String],
+    args: &mut Vec<String>,
+    extra_args: &[String],
+) -> Result<(), String> {
+    if extra_args.is_empty() {
+        return Ok(());
+    }
+    for extra in extra_args {
+        if extra.contains('\0') {
+            return Err("runtime extra argument contains a NUL byte".to_owned());
+        }
+    }
+    let insert_at = argv_option_end(raw_argv).saturating_sub(1).min(args.len());
+    args.splice(insert_at..insert_at, extra_args.iter().cloned());
+    Ok(())
+}
+
 fn build_base_env(env: &dyn EnvLookup) -> ChildEnv {
     let mut allowed = BTreeMap::new();
     for &key in BASE_ENV_ALLOWLIST {
@@ -328,10 +364,13 @@ pub(crate) async fn run_subprocess_with_cap(
     }
 
     let placeholders = Placeholders::from_runtime(rt);
-    let (program, args) = match resolve_argv(spec.argv, &placeholders) {
+    let (program, mut args) = match resolve_argv(spec.argv, &placeholders) {
         Ok(resolved) => resolved,
         Err(reason) => return SubprocessOutcome::ConfigError { reason },
     };
+    if let Err(reason) = splice_extra_args(spec.argv, &mut args, spec.extra_args) {
+        return SubprocessOutcome::ConfigError { reason };
+    }
 
     let child_env = match build_child_env(rt.env.as_ref(), spec.env_passthrough, spec.api_key_env) {
         Ok(env) => env,
@@ -1224,9 +1263,11 @@ mod tests {
     #[test]
     fn subprocess_spec_debug_redacts_argv_and_env_names() {
         let argv = vec!["tool".to_owned(), "--token=sk-inline-secret".to_owned()];
+        let extra = vec!["--fresh".to_owned(), "secret-path.md".to_owned()];
         let passthrough = vec!["MY_SECRET_VAR".to_owned()];
         let spec = SubprocessSpec {
             argv: &argv,
+            extra_args: &extra,
             stdin_mode: StdinMode::None,
             max_stdin_bytes: 1024,
             env_passthrough: &passthrough,
@@ -1234,7 +1275,72 @@ mod tests {
         };
         let debug = format!("{spec:?}");
         assert!(!debug.contains("sk-inline-secret"));
+        assert!(!debug.contains("secret-path.md"));
         assert!(!debug.contains("MY_SECRET_VAR"));
         assert!(!debug.contains("CODERABBIT_API_KEY"));
+    }
+
+    #[test]
+    fn splice_extra_args_inserts_before_double_dash_bypasses_placeholders_and_rejects_nul() {
+        let raw_argv = vec![
+            "coderabbit".to_owned(),
+            "review".to_owned(),
+            "--base".to_owned(),
+            "{base}".to_owned(),
+            "--".to_owned(),
+            "src/lib.rs".to_owned(),
+        ];
+        let placeholders = Placeholders {
+            pr: None,
+            repo: None,
+            head_sha: None,
+            base: "main",
+        };
+        let (_prog, mut args) = resolve_argv(&raw_argv, &placeholders).unwrap();
+        let extra = vec![
+            "--fresh".to_owned(),
+            "-c".to_owned(),
+            "doc-{base}.md".to_owned(),
+        ];
+        splice_extra_args(&raw_argv, &mut args, &extra).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "review",
+                "--base",
+                "main",
+                "--fresh",
+                "-c",
+                "doc-{base}.md",
+                "--",
+                "src/lib.rs"
+            ]
+        );
+
+        // A substituted `--` from `{base}` must not shift the splice position.
+        let raw_no_dd = vec![
+            "coderabbit".to_owned(),
+            "review".to_owned(),
+            "--base".to_owned(),
+            "{base}".to_owned(),
+        ];
+        let dd_placeholders = Placeholders {
+            pr: None,
+            repo: None,
+            head_sha: None,
+            base: "--",
+        };
+        let (_prog, mut dd_args) = resolve_argv(&raw_no_dd, &dd_placeholders).unwrap();
+        splice_extra_args(&raw_no_dd, &mut dd_args, &["--fresh".to_owned()]).unwrap();
+        assert_eq!(dd_args, vec!["review", "--base", "--", "--fresh"]);
+
+        // Empty raw_argv does not panic and NUL bytes in extra_args fail without echoing.
+        let mut empty_args = Vec::new();
+        splice_extra_args(&[], &mut empty_args, &["ok".to_owned()]).unwrap();
+        assert_eq!(empty_args, vec!["ok"]);
+
+        let err = splice_extra_args(&raw_argv, &mut args, &["bad\0secret".to_owned()]).unwrap_err();
+        assert!(err.contains("NUL"));
+        assert!(!err.contains("secret"));
     }
 }

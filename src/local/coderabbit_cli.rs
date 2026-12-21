@@ -34,7 +34,8 @@ use tracing::warn;
 use crate::config::{CodeRabbitCliProfile, StdinMode};
 use crate::duration::parse_human_duration;
 use crate::local::subprocess::{
-    SubprocessOutcome, SubprocessSpec, format_signal_reason, non_empty, run_subprocess,
+    SubprocessOutcome, SubprocessSpec, argv_option_end, format_signal_reason, non_empty,
+    run_subprocess,
 };
 use crate::local::{LocalAdapter, LocalOutcome, LocalRuntime};
 use crate::types::{BucketId, LimitScope, ProviderName};
@@ -328,8 +329,13 @@ impl LocalAdapter for CodeRabbitCliAdapter {
             );
         }
 
+        let extra_args = match build_extra_args(&self.profile_id, &self.profile.argv, rt) {
+            Ok(args) => args,
+            Err(reason) => return LocalOutcome::FailedConfig { reason },
+        };
         let spec = SubprocessSpec {
             argv: &self.profile.argv,
+            extra_args: &extra_args,
             stdin_mode: StdinMode::None,
             max_stdin_bytes: 0,
             env_passthrough: &self.profile.env_passthrough,
@@ -340,11 +346,46 @@ impl LocalAdapter for CodeRabbitCliAdapter {
     }
 }
 
+fn has_flag_before_double_dash(argv: &[String], flag: &str) -> bool {
+    let end = argv_option_end(argv);
+    argv.get(1..end)
+        .unwrap_or(&[])
+        .iter()
+        .any(|arg| arg == flag)
+}
+
 fn has_agent_flag(argv: &[String]) -> bool {
-    argv.iter()
-        .skip(1)
-        .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| arg == "--agent")
+    has_flag_before_double_dash(argv, "--agent")
+}
+
+/// Returns `true` if `argv[1..]` specifies `-c`, `-c=...`, `--config`, or
+/// `--config=...` before the first `"--"`.
+pub(crate) fn has_config_flag(argv: &[String]) -> bool {
+    let end = argv_option_end(argv);
+    argv.get(1..end).unwrap_or(&[]).iter().any(|arg| {
+        arg == "-c" || arg == "--config" || arg.starts_with("--config=") || arg.starts_with("-c=")
+    })
+}
+
+fn build_extra_args(
+    profile_id: &ProviderName,
+    argv: &[String],
+    rt: &LocalRuntime,
+) -> Result<Vec<String>, String> {
+    let mut extra = Vec::new();
+    if rt.fresh && !has_flag_before_double_dash(argv, "--fresh") {
+        extra.push("--fresh".to_owned());
+    }
+    if !rt.instructions.is_empty() {
+        if has_config_flag(argv) {
+            return Err(format!(
+                "coderabbit-cli profile `{profile_id}` already specifies `-c`/`--config` in `argv` and cannot be combined with `--instructions`"
+            ));
+        }
+        extra.push("-c".to_owned());
+        extra.extend(rt.instructions.iter().cloned());
+    }
+    Ok(extra)
 }
 
 fn classify_plain_exit(
@@ -887,6 +928,68 @@ mod tests {
             "--agent".to_owned()
         ]));
         assert!(!has_agent_flag(&["--agent".to_owned()]));
+    }
+
+    #[test]
+    fn has_config_flag_and_build_extra_args_respect_double_dash_and_dedup_fresh() {
+        for argv in [
+            vec!["coderabbit", "review", "-c", "a.yaml"],
+            vec!["coderabbit", "review", "-c=a.yaml"],
+            vec!["coderabbit", "review", "--config", "a.yaml"],
+            vec!["coderabbit", "review", "--config=a.yaml"],
+        ] {
+            let owned: Vec<String> = argv.into_iter().map(str::to_owned).collect();
+            assert!(has_config_flag(&owned), "expected conflict for {owned:?}");
+        }
+        for argv in [
+            vec!["coderabbit", "review", "--agent"],
+            vec!["coderabbit", "review", "--", "-c", "a.yaml"],
+            vec!["coderabbit", "review", "--", "--config=a.yaml"],
+            vec!["-c"],
+            vec![],
+        ] {
+            let owned: Vec<String> = argv.into_iter().map(str::to_owned).collect();
+            assert!(
+                !has_config_flag(&owned),
+                "unexpected conflict for {owned:?}"
+            );
+        }
+
+        let id = ProviderName::try_from("coderabbit-cli").unwrap();
+        let rt = LocalRuntime {
+            worktree_root: std::path::PathBuf::from("."),
+            base_ref: "main".to_owned(),
+            head_sha: None,
+            repo: None,
+            env: std::sync::Arc::new(crate::env::test_support::MapEnv::default()),
+            fresh: true,
+            instructions: vec![".coderabbit.yaml".to_owned(), "doc-{base}.md".to_owned()],
+        };
+        let already_fresh: Vec<String> = ["coderabbit", "review", "--fresh", "--agent"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            build_extra_args(&id, &already_fresh, &rt).unwrap(),
+            vec!["-c", ".coderabbit.yaml", "doc-{base}.md"]
+        );
+
+        let fresh_after_dd: Vec<String> = ["coderabbit", "review", "--agent", "--", "--fresh"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            build_extra_args(&id, &fresh_after_dd, &rt).unwrap(),
+            vec!["--fresh", "-c", ".coderabbit.yaml", "doc-{base}.md"]
+        );
+
+        let conflict: Vec<String> = ["coderabbit", "review", "--config=custom.yaml"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let err = build_extra_args(&id, &conflict, &rt).unwrap_err();
+        assert!(err.contains("coderabbit-cli"));
+        assert!(!err.contains("custom.yaml"));
     }
 
     #[test]

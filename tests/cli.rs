@@ -3004,3 +3004,627 @@ rate_limit_patterns = ["rate limit exceeded"]
     let expected_big_block = format!("    stderr (truncated):\n      {}\n", "A".repeat(4_096));
     assert!(human_stderr.contains(&expected_big_block));
 }
+
+#[cfg(unix)]
+#[test]
+fn run_fresh_and_instructions_forward_exact_argv_dedup_splice_and_subdir_root() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    let subdir = repo.join("nested").join("pkg");
+    let state_file = dir.path().join("state").join("local-state.json");
+    let argv_log = dir.path().join("argv.log");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&subdir).unwrap();
+    init_git_repo(&repo, &home, "main");
+
+    let instr_dir = repo.join(".coderabbit").join("instructions");
+    fs::create_dir_all(&instr_dir).unwrap();
+    fs::write(instr_dir.join("a.md"), "# A\n").unwrap();
+    fs::write(instr_dir.join("b.md"), "# B\n").unwrap();
+    fs::write(repo.join("doc-{base}.md"), "# Literal placeholder\n").unwrap();
+    fs::write(repo.join(".coderabbit.yaml"), "version: 3\n").unwrap();
+
+    let stub = write_script(
+        dir.path(),
+        "cr-stub",
+        &format!(
+            ": > {}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {}; done\nprintf '{{\"type\":\"complete\",\"status\":\"review_completed\",\"reused\":false}}\\n'",
+            sh_quote(&argv_log),
+            sh_quote(&argv_log),
+        ),
+    );
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"cr\"]\n\n[profiles.cr]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\nargv = [{}, \"review\", \"--agent\", \"--base\", \"{{base}}\"]\n",
+            toml_path(&stub)
+        ),
+    )
+    .unwrap();
+
+    // 1. With `.coderabbit.yaml` present, duplicates & caller `.coderabbit.yaml`
+    //    are deduplicated, `.coderabbit.yaml` is first, literal `{base}` is
+    //    preserved verbatim, and running from a nested subdir resolves against
+    //    `worktree_root`.
+    let out = bin()
+        .current_dir(&subdir)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--fresh",
+            "--instructions",
+            ".coderabbit/instructions/a.md",
+            "--instructions",
+            ".coderabbit/instructions/b.md",
+            "--instructions",
+            ".coderabbit/instructions/a.md",
+            "--instructions",
+            ".coderabbit.yaml",
+            "--instructions",
+            "doc-{base}.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&out),
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env = parse_envelope(&out);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["warnings"].as_array().unwrap().len(), 0);
+    let recorded: Vec<String> = fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            "review",
+            "--agent",
+            "--base",
+            "main",
+            "--fresh",
+            "-c",
+            ".coderabbit.yaml",
+            ".coderabbit/instructions/a.md",
+            ".coderabbit/instructions/b.md",
+            "doc-{base}.md",
+        ]
+    );
+
+    // 2. Without `.coderabbit.yaml`, omit it from `-c`.
+    fs::remove_file(repo.join(".coderabbit.yaml")).unwrap();
+    let out_no_cfg = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--instructions",
+            ".coderabbit/instructions/a.md",
+            "--instructions",
+            ".coderabbit/instructions/b.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&out_no_cfg), 0);
+    let recorded_no_cfg: Vec<String> = fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        recorded_no_cfg,
+        vec![
+            "review",
+            "--agent",
+            "--base",
+            "main",
+            "-c",
+            ".coderabbit/instructions/a.md",
+            ".coderabbit/instructions/b.md",
+        ]
+    );
+
+    // 3. `profile.argv` with `--fresh` and `--` deduplicates `--fresh` and splices before `--`.
+    let splice_cfg = dir.path().join("splice-user.toml");
+    fs::write(
+        &splice_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"cr\"]\n\n[profiles.cr]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\nargv = [{}, \"review\", \"--agent\", \"--fresh\", \"--base\", \"{{base}}\", \"--\", \"src/main.rs\"]\n",
+            toml_path(&stub)
+        ),
+    )
+    .unwrap();
+    let out_splice = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            splice_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--fresh",
+            "--instructions",
+            ".coderabbit/instructions/a.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&out_splice), 0);
+    let recorded_splice: Vec<String> = fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        recorded_splice,
+        vec![
+            "review",
+            "--agent",
+            "--fresh",
+            "--base",
+            "main",
+            "-c",
+            ".coderabbit/instructions/a.md",
+            "--",
+            "src/main.rs",
+        ]
+    );
+
+    // 4. Global `--config` continues to work alongside `--instructions`, while `-c` is rejected.
+    let repo_cfg = repo.join("custom-secondchair.toml");
+    fs::write(
+        &repo_cfg,
+        "schema_version = 1\n[local]\nprofiles = [\"cr\"]\n",
+    )
+    .unwrap();
+    let out_global_cfg = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--config",
+            repo_cfg.to_str().unwrap(),
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--instructions",
+            ".coderabbit/instructions/a.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&out_global_cfg), 0);
+
+    let short_c = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args(["--json", "run", "-c", ".coderabbit/instructions/a.md"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&short_c),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    let missing_val = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args(["run", "--instructions", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&missing_val),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    let missing_env = parse_envelope(&missing_val);
+    assert_eq!(missing_env["command"], "run");
+    assert_eq!(missing_env["error"]["code"], "usage_error");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_cascade_never_forwards_fresh_or_instructions_to_command_and_warns() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    let state_file = dir.path().join("state").join("local-state.json");
+    let cmd_argv_log = dir.path().join("cmd-argv.log");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo, &home, "main");
+    let instr_dir = repo.join(".coderabbit").join("instructions");
+    fs::create_dir_all(&instr_dir).unwrap();
+    fs::write(instr_dir.join("a.md"), "# A\n").unwrap();
+    fs::write(repo.join(".coderabbit.yaml"), "version: 3\n").unwrap();
+
+    let cr_stub = write_script(
+        dir.path(),
+        "cr-rl",
+        "echo 'Error: Review rate limited' >&2\nexit 1",
+    );
+    let cmd_stub = write_script(
+        dir.path(),
+        "cmd-stub",
+        &format!(
+            ": > {}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {}; done\necho cmd-ok",
+            sh_quote(&cmd_argv_log),
+            sh_quote(&cmd_argv_log),
+        ),
+    );
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"cr\", \"cmd\"]\n\n[profiles.cr]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\nargv = [{}, \"review\", \"--agent\", \"--base\", \"{{base}}\"]\n\n[profiles.cmd]\nkind = \"command\"\nbucket = \"cmd\"\nargv = [{}, \"--base\", \"{{base}}\"]\n",
+            toml_path(&cr_stub),
+            toml_path(&cmd_stub)
+        ),
+    )
+    .unwrap();
+
+    let out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--fresh",
+            "--instructions",
+            ".coderabbit/instructions/a.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&out), 0);
+    let env = parse_envelope(&out);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["data"]["action"], "completed");
+    assert_eq!(env["data"]["profile"], "cmd");
+    let warnings = env["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "warnings={warnings:?}");
+    let warning = warnings[0].as_str().unwrap();
+    assert!(warning.contains("cmd"), "warning={warning}");
+    assert!(warning.contains("--fresh"), "warning={warning}");
+    assert!(warning.contains("--instructions"), "warning={warning}");
+
+    let cmd_args: Vec<String> = fs::read_to_string(&cmd_argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(cmd_args, vec!["--base", "main"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn run_instructions_validation_and_symlinks_fail_before_spawn_or_state_mutation() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    let outside = dir.path().join("outside");
+    let state_file = dir.path().join("state").join("local-state.json");
+    let spawn_marker = dir.path().join("spawned");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    init_git_repo(&repo, &home, "main");
+
+    fs::write(outside.join("secret.md"), "outside\n").unwrap();
+    fs::create_dir_all(repo.join("dir_target")).unwrap();
+    fs::write(repo.join("valid.md"), "# Valid\n").unwrap();
+    let fifo_path = repo.join("pipe.md");
+    let mkfifo_status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+    assert!(mkfifo_status.success(), "mkfifo failed");
+
+    let stub = write_script(
+        dir.path(),
+        "cr-never",
+        &format!(
+            "touch {}\nprintf '{{\"type\":\"complete\",\"status\":\"review_completed\"}}\\n'",
+            sh_quote(&spawn_marker)
+        ),
+    );
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"cr\"]\n\n[profiles.cr]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\nargv = [{}, \"review\", \"--agent\", \"--base\", \"{{base}}\"]\n",
+            toml_path(&stub)
+        ),
+    )
+    .unwrap();
+
+    // Exit 2 validation failures (including `--instructions=-flag` bypass, FIFO,
+    // directory, missing file, traversal, reserved paths), both live and `--dry-run`.
+    for bad in [
+        "../outside/secret.md",
+        "a/../valid.md",
+        "./valid.md",
+        "/abs/path.md",
+        "a\\b.md",
+        "a:b.md",
+        ".git/HEAD",
+        ".secondchair/sync.lock",
+        ".secondchair.toml",
+        ".SecondChair.toml",
+        "missing.md",
+        ".coderabbit.yaml",
+        "dir_target",
+        "pipe.md",
+        "-flag",
+    ] {
+        let flag = format!("--instructions={bad}");
+        for extra in [vec![], vec!["--dry-run"]] {
+            let mut cmd = bin();
+            cmd.current_dir(&repo).env("HOME", &home).args([
+                "--json",
+                "--user-config",
+                user_cfg.to_str().unwrap(),
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "run",
+                "--base",
+                "main",
+                &flag,
+            ]);
+            cmd.args(&extra);
+            let out = cmd.output().unwrap();
+            assert_eq!(
+                exit_status_code(&out),
+                i32::from(exit_code::USAGE_OR_VALIDATION),
+                "bad={bad:?} extra={extra:?} stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let env = parse_envelope(&out);
+            assert_eq!(env["error"]["code"], "validation_error");
+            // Static rule text names the reserved `.secondchair.toml` constant
+            // in lowercase; raw caller input (including `.SecondChair.toml`)
+            // must never be echoed.
+            if bad != ".secondchair.toml" {
+                assert!(
+                    !String::from_utf8_lossy(&out.stdout).contains(bad)
+                        && !String::from_utf8_lossy(&out.stderr).contains(bad),
+                    "raw rejected instruction payload leaked for bad={bad:?}"
+                );
+            }
+            assert!(!spawn_marker.exists(), "spawned for bad={bad:?}");
+            assert!(!state_file.exists(), "state created for bad={bad:?}");
+        }
+    }
+
+    // No `coderabbit-cli` profile resolved -> exit 2 upfront for both `--fresh` and `--instructions`.
+    let cmd_only_cfg = dir.path().join("cmd-only.toml");
+    fs::write(
+        &cmd_only_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"cmd\"]\n\n[profiles.cmd]\nkind = \"command\"\nbucket = \"cmd\"\nargv = [{}]\n",
+            toml_path(&stub)
+        ),
+    )
+    .unwrap();
+    for flags in [
+        vec!["--fresh"],
+        vec!["--instructions", "valid.md"],
+        vec!["--fresh", "--dry-run"],
+    ] {
+        let out = bin()
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .args([
+                "--json",
+                "--user-config",
+                cmd_only_cfg.to_str().unwrap(),
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "run",
+                "--base",
+                "main",
+            ])
+            .args(&flags)
+            .output()
+            .unwrap();
+        assert_eq!(
+            exit_status_code(&out),
+            i32::from(exit_code::USAGE_OR_VALIDATION),
+            "flags={flags:?}"
+        );
+        assert!(!spawn_marker.exists());
+        assert!(!state_file.exists());
+    }
+
+    // `profile.argv` already containing `-c`/`--config`/`--config=` -> exit 2 for `--instructions` (and still allows `--fresh`).
+    for (name, extra_argv) in [
+        ("short", r#""-c", "secret-profile.yaml""#),
+        ("long", r#""--config", "secret-profile.yaml""#),
+        ("eq", r#""--config=secret-profile.yaml""#),
+    ] {
+        let conflict_cfg = dir.path().join(format!("conflict-{name}.toml"));
+        fs::write(
+            &conflict_cfg,
+            format!(
+                "schema_version = 1\ndefault_order = [\"cr\"]\n\n[profiles.cr]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\nargv = [{}, \"review\", \"--agent\", {extra_argv}, \"--base\", \"{{base}}\"]\n",
+                toml_path(&stub)
+            ),
+        )
+        .unwrap();
+        for mode in [vec![], vec!["--dry-run"]] {
+            let out = bin()
+                .current_dir(&repo)
+                .env("HOME", &home)
+                .args([
+                    "--json",
+                    "--user-config",
+                    conflict_cfg.to_str().unwrap(),
+                    "--state-file",
+                    state_file.to_str().unwrap(),
+                    "run",
+                    "--base",
+                    "main",
+                    "--instructions",
+                    "valid.md",
+                ])
+                .args(&mode)
+                .output()
+                .unwrap();
+            assert_eq!(
+                exit_status_code(&out),
+                i32::from(exit_code::USAGE_OR_VALIDATION),
+                "name={name} mode={mode:?}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stdout).contains("secret-profile.yaml")
+                    && !String::from_utf8_lossy(&out.stderr).contains("secret-profile.yaml")
+            );
+            assert!(!spawn_marker.exists());
+            assert!(!state_file.exists());
+        }
+    }
+
+    // Symlink refusals (Unix) -> exit 3 before spawn or state mutation.
+    use std::os::unix::fs::symlink;
+    symlink(outside.join("secret.md"), repo.join("sym-file.md")).unwrap();
+    symlink(outside.join("does-not-exist.md"), repo.join("dangling.md")).unwrap();
+    symlink(&outside, repo.join(".coderabbit")).unwrap();
+    for bad in ["sym-file.md", "dangling.md", ".coderabbit/secret.md"] {
+        for extra in [vec![], vec!["--dry-run"]] {
+            let out = bin()
+                .current_dir(&repo)
+                .env("HOME", &home)
+                .args([
+                    "--json",
+                    "--user-config",
+                    user_cfg.to_str().unwrap(),
+                    "--state-file",
+                    state_file.to_str().unwrap(),
+                    "run",
+                    "--base",
+                    "main",
+                    "--instructions",
+                    bad,
+                ])
+                .args(&extra)
+                .output()
+                .unwrap();
+            assert_eq!(
+                exit_status_code(&out),
+                i32::from(exit_code::OVERWRITE_OR_SYMLINK),
+                "bad={bad:?} extra={extra:?} stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let env = parse_envelope(&out);
+            assert_eq!(env["error"]["code"], "symlink_refused");
+            assert!(!spawn_marker.exists());
+            assert!(!state_file.exists());
+        }
+    }
+
+    // Symlinked `.coderabbit.yaml` refuses `--instructions` (exit 3), while plain `--fresh` still runs.
+    symlink(outside.join("secret.md"), repo.join(".coderabbit.yaml")).unwrap();
+    let sym_cfg_out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--instructions",
+            "valid.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&sym_cfg_out),
+        i32::from(exit_code::OVERWRITE_OR_SYMLINK)
+    );
+    assert!(!spawn_marker.exists());
+    assert!(!state_file.exists());
+
+    let fresh_only = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--fresh",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&fresh_only), 0);
+    assert!(spawn_marker.exists());
+
+    // Non-regular `.coderabbit.yaml` (FIFO) refuses `--instructions` with exit 2.
+    fs::remove_file(repo.join(".coderabbit.yaml")).unwrap();
+    fs::remove_file(&spawn_marker).unwrap();
+    fs::remove_file(&state_file).unwrap();
+    let cfg_fifo = Command::new("mkfifo")
+        .arg(repo.join(".coderabbit.yaml"))
+        .status()
+        .unwrap();
+    assert!(cfg_fifo.success());
+    let fifo_cfg_out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--instructions",
+            "valid.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&fifo_cfg_out),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    assert!(!spawn_marker.exists());
+    assert!(!state_file.exists());
+}

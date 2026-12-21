@@ -291,6 +291,21 @@ pub enum ValidationError {
     )]
     InvalidBaseRef,
 
+    /// Intentionally omits the raw rejected path so unexpected payloads or
+    /// accidentally pasted secrets are never echoed into error messages or logs.
+    #[error("invalid `--instructions` path: {reason}")]
+    InvalidInstructionsPath { reason: &'static str },
+
+    #[error(
+        "`--fresh` and `--instructions` require at least one resolved `coderabbit-cli` profile"
+    )]
+    NoCodeRabbitCliProfile,
+
+    #[error(
+        "`coderabbit-cli` profile `{profile}` already specifies `-c`/`--config` in `argv` and cannot be combined with `--instructions`"
+    )]
+    CodeRabbitProfileConfigConflict { profile: ProviderName },
+
     #[error("the argument `--verbose` cannot be used with `--quiet`")]
     ConflictingVerbosityFlags,
 

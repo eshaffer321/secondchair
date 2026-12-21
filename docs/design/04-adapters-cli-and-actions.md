@@ -47,6 +47,7 @@ Linear ASCII scanner (no `chrono`, no backtracking regexes), shared by PR adapte
 
 ### 2.2 `coderabbit-cli` (Structured NDJSON)
 * Default `argv`: `["coderabbit", "review", "--agent", "--base", "{base}"]`; default `timeout_seconds = 900` (15 min per CodeRabbit CLI guidance).
+* Runtime flags (`--fresh`, `--instructions <PATH>`): spliced via `SubprocessSpec::extra_args` right before the first `"--"` in `profile.argv[1..]` (or appended if absent) **after** placeholder substitution on `profile.argv` (so instruction filenames containing `{base}`/`{repo}`/`{head_sha}`/`{pr}` pass through verbatim, still checking NUL bytes). `--fresh` is deduplicated if already present before `"--"`. `--instructions` emits `-c` followed by validated repo-relative paths in first-seen order (deduplicated), prepending `.coderabbit.yaml` first when present as a regular file (and refusing symlinked/non-regular `.coderabbit.yaml`), and fails with exit `2` (`ValidationError` / `LocalOutcome::FailedConfig`) if `profile.argv[1..]` already specifies `-c`/`--config` before `"--"`. Both flags are ignored by `command` profiles (with a warning appended when falling back).
 * Parses NDJSON events from `stdout`:
   * `type: "heartbeat"` → liveness (ignored for outcome).
   * `type: "complete"`, `status: "review_completed"` → `LocalOutcome::Completed { reused, review_skipped: false, .. }` (if `reused == true`, reservation is released instead of debited).
@@ -114,7 +115,7 @@ Global flags: `--config <path>`, `--user-config <path>`, `--state-file <path>`, 
 
 | Subcommand | Flags | Milestone | Notes |
 | :--- | :--- | :---: | :--- |
-| `run` | `[--base <branch>] [--dry-run]` | M1A | Local cascade over `UserConfig` profiles (optional `[local].profiles` from `.secondchair.toml`). Default `--base`: `origin/HEAD` → `main` → `master` → exit `2`. |
+| `run` | `[--base <branch>] [--dry-run] [--fresh] [--instructions <path>...]` | M1A | Local cascade over `UserConfig` profiles (optional `[local].profiles` from `.secondchair.toml`). Default `--base`: `origin/HEAD` → `main` → `master` → exit `2`. `--fresh` and repeatable repo-relative `--instructions` apply strictly to `coderabbit-cli` (no `-c`/`--config` alias; exit `2` if no `coderabbit-cli` profile resolves, path is invalid/missing/non-regular/starts with `-`, or `profile.argv` already specifies `-c`/`--config`; exit `3` on symlink/escape; warns on fallback). |
 | `status` | *(no `--repo`)* | M1A | Reads `LocalState` (buckets, cooldowns, active reservations, `1h`/`7d`/monthly counts). |
 | `reset` | `[--bucket <id>] [--clear-reservations]` | M1A | Clears local cooldowns (and optionally stuck reservations) in `LocalState`. |
 | `status` | `--repo <owner/repo>` | M1B | Read-only `GET` of `SECONDCHAIR_STATE` + local native auto-review check. |
