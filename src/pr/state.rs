@@ -81,7 +81,11 @@ const ALLOWLISTED_IN_PROGRESS_PHRASES: &[&str] = &[
 
 const ALLOWLISTED_NOOP_REASONS: &[&str] = &["no_op", "NO_REVIEWABLE_FILES", "NO_REVIEW_NEEDED"];
 
-const ALLOWLISTED_INELIGIBLE_REASONS: &[&str] = &["ineligible", "AUTHOR_NOT_COVERED"];
+const ALLOWLISTED_INELIGIBLE_REASONS: &[&str] = &[
+    "ineligible",
+    "AUTHOR_NOT_COVERED",
+    "OPEN_SOURCE_LINE_LIMIT_EXCEEDED",
+];
 
 const ALLOWLISTED_TRANSIENT_REASONS: &[&str] = &[
     "transient_failure",

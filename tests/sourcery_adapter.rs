@@ -465,12 +465,14 @@ async fn sourcery_trigger_posts_marker_aligns_clock_and_maps_errors_over_wiremoc
     );
     assert_no_sentinels(&format!("{conn_err:?}"), "connect error debug");
 
-    // 5. Debug redacts custom mention_command/bot_login/status_context.
+    // 5. Debug redacts custom mention_command/bot_login/app_slug/check_name/status_context.
     let custom = SourceryAdapter::new(
         pname("sourcery"),
         SourceryConfig {
             mention_command: format!("@sourcery-ai review {MENTION_SENTINEL}"),
             bot_login: format!("{MENTION_SENTINEL}[bot]"),
+            app_slug: format!("{MENTION_SENTINEL}-app"),
+            check_name: format!("{MENTION_SENTINEL}-check"),
             status_context: format!("{MENTION_SENTINEL} review"),
         },
     )

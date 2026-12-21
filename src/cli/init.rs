@@ -1329,7 +1329,7 @@ app_slug = "disabled-cubic"
     }
 
     #[test]
-    fn workflow_includes_enabled_sourcery_bot_login_without_polluting_app_slugs() {
+    fn workflow_includes_enabled_sourcery_bot_login_and_app_slug() {
         let dir = tempdir().unwrap();
         let cfg_path = dir.path().join("custom.secondchair.toml");
         let toml = r#"
@@ -1350,6 +1350,7 @@ name = "sourcery-disabled"
 kind = "sourcery"
 enabled = false
 bot_login = "disabled-sourcery[bot]"
+app_slug = "disabled-sourcery-app"
 "#;
         let cfg = RepoConfig::from_toml_str(toml).unwrap();
         let yaml = render_workflow(&cfg);
@@ -1359,16 +1360,15 @@ bot_login = "disabled-sourcery[bot]"
         assert!(yaml.contains(
             "contains(fromJSON('[\"coderabbitai[bot]\",\"sourcery-ai[bot]\"]'), github.event.review.user.login)"
         ));
-        assert!(
-            yaml.contains(
-                "contains(fromJSON('[\"coderabbitai\"]'), github.event.check_run.app.slug)"
-            )
-        );
+        assert!(yaml.contains(
+            "contains(fromJSON('[\"coderabbitai\",\"sourcery-ai\"]'), github.event.check_run.app.slug)"
+        ));
         assert!(!yaml.contains("disabled-sourcery"));
+        assert!(!yaml.contains("disabled-sourcery-app"));
         assert!(!yaml.contains("        env:\n"));
         assert_no_run_step(&yaml);
 
-        // Sourcery-only config renders an empty check_run app_slug allowlist.
+        // Sourcery-only config renders `"sourcery-ai"` in the check_run app_slug allowlist.
         let sourcery_only = RepoConfig::from_toml_str(
             r#"
 schema_version = 1
@@ -1387,7 +1387,11 @@ enabled = true
         assert!(only_yaml.contains(
             "contains(fromJSON('[\"sourcery-ai[bot]\"]'), github.event.review.user.login)"
         ));
-        assert!(only_yaml.contains("contains(fromJSON('[]'), github.event.check_run.app.slug)"));
+        assert!(
+            only_yaml.contains(
+                "contains(fromJSON('[\"sourcery-ai\"]'), github.event.check_run.app.slug)"
+            )
+        );
         assert_no_run_step(&only_yaml);
 
         // `run_init_with_config` preserves the custom config and renders sourcery allowlists.
@@ -1413,12 +1417,11 @@ enabled = true
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), toml);
         let written_wf = fs::read_to_string(dir.path().join(WORKFLOW_RELATIVE_PATH)).unwrap();
         assert!(written_wf.contains("sourcery-ai[bot]"));
-        assert!(
-            written_wf.contains(
-                "contains(fromJSON('[\"coderabbitai\"]'), github.event.check_run.app.slug)"
-            )
-        );
+        assert!(written_wf.contains(
+            "contains(fromJSON('[\"coderabbitai\",\"sourcery-ai\"]'), github.event.check_run.app.slug)"
+        ));
         assert!(!written_wf.contains("disabled-sourcery"));
+        assert!(!written_wf.contains("disabled-sourcery-app"));
 
         // Starter `.secondchair.toml` stays focused on v0.1 (`coderabbit` + `greptile`).
         let starter_cfg = RepoConfig::from_toml_str(render_starter_repo_config()).unwrap();

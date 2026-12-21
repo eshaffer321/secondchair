@@ -56,7 +56,13 @@ pub const DEFAULT_SOURCERY_MENTION_COMMAND: &str = "@sourcery-ai review";
 /// Default Sourcery GitHub bot login (provisional/`UNVERIFIED` pending `M0.8`; `02 §4`).
 pub const DEFAULT_SOURCERY_BOT_LOGIN: &str = "sourcery-ai[bot]";
 
-/// Default Sourcery commit-status context (provisional/`UNVERIFIED` pending `M0.8`; `02 §4`).
+/// Default Sourcery GitHub App slug (verified from PR #342 check runs; `M0.8`, `02 §4`).
+pub const DEFAULT_SOURCERY_APP_SLUG: &str = "sourcery-ai";
+
+/// Default Sourcery check-run name (verified from PR #342 check runs; `M0.8`, `02 §4`).
+pub const DEFAULT_SOURCERY_CHECK_NAME: &str = "Sourcery review";
+
+/// Legacy default Sourcery commit-status context (deprecated compatibility field; `02 §4`).
 pub const DEFAULT_SOURCERY_STATUS_CONTEXT: &str = "Sourcery review";
 
 /// Provisional anchored commit-status `description` prefixes for rate-limited
@@ -103,6 +109,9 @@ const PROVISIONAL_RATE_LIMIT_COMMENT_PREFIXES: &[&str] = &[
 pub struct SourceryConfig {
     pub mention_command: String,
     pub bot_login: String,
+    pub app_slug: String,
+    pub check_name: String,
+    /// Deprecated legacy commit-status context kept accepted for compatibility.
     pub status_context: String,
 }
 
@@ -111,6 +120,8 @@ impl fmt::Debug for SourceryConfig {
         f.debug_struct("SourceryConfig")
             .field("mention_command", &"[REDACTED]")
             .field("bot_login", &"[REDACTED]")
+            .field("app_slug", &"[REDACTED]")
+            .field("check_name", &"[REDACTED]")
             .field("status_context", &"[REDACTED]")
             .finish()
     }
@@ -121,6 +132,8 @@ impl Default for SourceryConfig {
         Self {
             mention_command: DEFAULT_SOURCERY_MENTION_COMMAND.to_owned(),
             bot_login: DEFAULT_SOURCERY_BOT_LOGIN.to_owned(),
+            app_slug: DEFAULT_SOURCERY_APP_SLUG.to_owned(),
+            check_name: DEFAULT_SOURCERY_CHECK_NAME.to_owned(),
             status_context: DEFAULT_SOURCERY_STATUS_CONTEXT.to_owned(),
         }
     }
@@ -132,6 +145,8 @@ impl SourceryConfig {
     pub fn validate(&self, provider: &ProviderName) -> Result<(), ValidationError> {
         validate_single_line_field(provider, "mention_command", &self.mention_command)?;
         validate_single_line_field(provider, "bot_login", &self.bot_login)?;
+        validate_single_line_field(provider, "app_slug", &self.app_slug)?;
+        validate_single_line_field(provider, "check_name", &self.check_name)?;
         validate_single_line_field(provider, "status_context", &self.status_context)?;
         Ok(())
     }
@@ -140,6 +155,8 @@ impl SourceryConfig {
         Self {
             mention_command: self.mention_command.trim().to_owned(),
             bot_login: self.bot_login.trim().to_owned(),
+            app_slug: self.app_slug.trim().to_owned(),
+            check_name: self.check_name.trim().to_owned(),
             status_context: self.status_context.trim().to_owned(),
         }
     }
@@ -560,6 +577,8 @@ mod tests {
             DEFAULT_SOURCERY_MENTION_COMMAND
         );
         assert_eq!(adapter.config().bot_login, DEFAULT_SOURCERY_BOT_LOGIN);
+        assert_eq!(adapter.config().app_slug, DEFAULT_SOURCERY_APP_SLUG);
+        assert_eq!(adapter.config().check_name, DEFAULT_SOURCERY_CHECK_NAME);
         assert_eq!(
             adapter.config().status_context,
             DEFAULT_SOURCERY_STATUS_CONTEXT
@@ -584,6 +603,8 @@ mod tests {
             SourceryConfig {
                 mention_command: format!("  @sourcery-ai review {sentinel}  "),
                 bot_login: format!(" {sentinel}[bot] "),
+                app_slug: format!(" {sentinel}-app "),
+                check_name: format!(" {sentinel}-check "),
                 status_context: format!(" {sentinel} review "),
             },
         )
@@ -593,6 +614,8 @@ mod tests {
             format!("@sourcery-ai review {sentinel}")
         );
         assert_eq!(trimmed.config().bot_login, format!("{sentinel}[bot]"));
+        assert_eq!(trimmed.config().app_slug, format!("{sentinel}-app"));
+        assert_eq!(trimmed.config().check_name, format!("{sentinel}-check"));
         assert_eq!(
             trimmed.config().status_context,
             format!("{sentinel} review")
@@ -612,6 +635,14 @@ mod tests {
             },
             SourceryConfig {
                 bot_login: String::new(),
+                ..SourceryConfig::default()
+            },
+            SourceryConfig {
+                app_slug: format!("bad\0{sentinel}"),
+                ..SourceryConfig::default()
+            },
+            SourceryConfig {
+                check_name: "\t".to_owned(),
                 ..SourceryConfig::default()
             },
             SourceryConfig {
