@@ -121,13 +121,23 @@ pub enum GreptileTier {
 }
 
 impl GreptileTier {
-    /// Returns the canonical lowercase wire value (`"base"`, `"plus"`, or `"apex"`).
+    /// Returns the canonical lowercase config value (`"base"`, `"plus"`, or `"apex"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Base => "base",
             Self::Plus => "plus",
             Self::Apex => "apex",
+        }
+    }
+
+    /// Returns the uppercase Greptile REST API v1 wire value (`"BASE"`, `"PLUS"`, or `"APEX"`).
+    #[must_use]
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Base => "BASE",
+            Self::Plus => "PLUS",
+            Self::Apex => "APEX",
         }
     }
 }
@@ -478,7 +488,7 @@ impl PrAdapter for GreptileAdapter {
             change_type: "MERGE_REQUEST",
             merge_request_key: ctx.pr_number.to_string(),
             post: self.config.post_comments,
-            tier: self.config.tier,
+            tier: self.config.tier.map(GreptileTier::as_wire_str),
         };
 
         // Never auto-retry POST /v1/code-reviews on 5xx or timeout (`01 §5`, `04 §3.2`).
@@ -1014,7 +1024,7 @@ struct CreateCodeReviewBody<'a> {
     merge_request_key: String,
     post: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tier: Option<GreptileTier>,
+    tier: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -1023,15 +1033,21 @@ struct WireCreateCodeReviewResponse {
     id: Option<String>,
 }
 
-/// Provisional `GET /v1/repositories` response envelope (M0.3 calibration
-/// pending; `05 §3`). Accepts a bare JSON array or a wrapper object, requiring
-/// each repository entry and wrapper to be a JSON object.
+/// `GET /v1/repositories` response envelope. Live Greptile API v1 returns
+/// `{ "items": [...], "nextCursor": ... }` (verified 2026-12-22); legacy/mock
+/// array, `repositories`, and `data` wrappers remain accepted.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum WireRepositoryList {
+    WrappedItems(JsonObject<WireItemsWrapper>),
     Array(Vec<JsonObject<WireRepository>>),
     WrappedRepositories(JsonObject<WireRepositoriesWrapper>),
     WrappedData(JsonObject<WireDataWrapper>),
+}
+
+#[derive(Deserialize)]
+struct WireItemsWrapper {
+    items: Vec<JsonObject<WireRepository>>,
 }
 
 #[derive(Deserialize)]
@@ -1047,6 +1063,7 @@ struct WireDataWrapper {
 impl WireRepositoryList {
     fn into_vec(self) -> Vec<WireRepository> {
         let wrapped = match self {
+            Self::WrappedItems(JsonObject(w)) => w.items,
             Self::Array(items) => items,
             Self::WrappedRepositories(JsonObject(w)) => w.repositories,
             Self::WrappedData(JsonObject(w)) => w.data,
@@ -1902,6 +1919,25 @@ mod tests {
             resolve_single_repository_id(list.into_vec(), "github.com/acme/secondchair")
         };
         assert_eq!(parse(r#"[{"id": "repo-1"}]"#).as_deref(), Some("repo-1"));
+        assert_eq!(
+            parse(
+                r#"{"items":[{"id":"3054678","name":"eshaffer321/secondchair","scm":"github","remoteUrl":"github.com/eshaffer321/secondchair","createdAt":"2026-12-17T20:38:36.995Z","updatedAt":"2026-12-22T20:58:42.102Z"}],"nextCursor":null}"#
+            ),
+            None
+        );
+        // Live Greptile API v1 `{ "items": [...], "nextCursor": null }` shape.
+        let live_list: WireRepositoryList = serde_json::from_str(
+            r#"{"items":[{"id":"3054678","name":"eshaffer321/secondchair","scm":"github","remoteUrl":"github.com/eshaffer321/secondchair","createdAt":"2026-12-17T20:38:36.995Z","updatedAt":"2026-12-22T20:58:42.102Z"}],"nextCursor":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_single_repository_id(
+                live_list.into_vec(),
+                "github.com/eshaffer321/secondchair"
+            )
+            .as_deref(),
+            Some("3054678")
+        );
         assert_eq!(
             parse(r#"{"repositories": [{"repositoryId": " repo-2 "}]}"#).as_deref(),
             Some("repo-2")

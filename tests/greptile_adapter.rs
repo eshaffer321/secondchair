@@ -926,7 +926,7 @@ async fn test_05_trigger_post_code_reviews_matrix() {
                 "changeType": "MERGE_REQUEST",
                 "mergeRequestKey": "30",
                 "post": false,
-                "tier": "apex"
+                "tier": "APEX"
             }),
         ),
         (
@@ -937,7 +937,7 @@ async fn test_05_trigger_post_code_reviews_matrix() {
                 "changeType": "MERGE_REQUEST",
                 "mergeRequestKey": "30",
                 "post": true,
-                "tier": "plus"
+                "tier": "PLUS"
             }),
         ),
         (
@@ -1848,7 +1848,10 @@ async fn test_09_billable_credits_settlement_and_coderabbit_to_greptile_cascade(
     Mock::given(method("GET"))
         .and(path("/v1/repositories"))
         .and(query_param("remoteUrl", "github.com/acme/secondchair"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id": "repo-61"}])))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"items": [{"id": "repo-61"}], "nextCursor": null})),
+        )
         .expect(1)
         .mount(&gr_srv)
         .await;
@@ -1859,7 +1862,7 @@ async fn test_09_billable_credits_settlement_and_coderabbit_to_greptile_cascade(
             "changeType": "MERGE_REQUEST",
             "mergeRequestKey": "61",
             "post": true,
-            "tier": "base"
+            "tier": "BASE"
         })))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "rev-61"})))
         .expect(1)

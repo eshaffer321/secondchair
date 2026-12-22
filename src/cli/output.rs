@@ -19,7 +19,8 @@ use crate::local::state::{CooldownReason, LocalReservation, SkipReason};
 use crate::local::{LocalAttemptOutcome, LocalAttemptRecord, LocalRunReport, LocalSkippedProfile};
 use crate::pr::state::{AuthorCooldown, PendingReceipt};
 use crate::pr::{
-    AttemptDisposition, DispatchReport, ReconcileBatchReport, ReconcileOutcome, ReconcileSettlement,
+    AttemptDisposition, DispatchReport, PrSkipReason, ReconcileBatchReport, ReconcileOutcome,
+    ReconcileSettlement, SkippedProvider,
 };
 use crate::quota::truncate_seconds;
 use crate::types::{
@@ -774,13 +775,14 @@ pub fn write_human_dispatch<WO: Write, WE: Write>(
             pr_number,
             sha,
             notified,
-            ..
+            skipped,
         } => {
             writeln!(
                 out,
                 "all providers exhausted for PR #{pr_number} ({}; notified={notified})",
                 sha.short()
             )?;
+            write_skipped_providers(out, skipped)?;
         }
         DispatchReport::DryRunSelected {
             provider,
@@ -793,8 +795,9 @@ pub fn write_human_dispatch<WO: Write, WE: Write>(
                 "dry-run: would dispatch to `{provider}` (attempt {attempt}, would_supersede={would_supersede})"
             )?;
         }
-        DispatchReport::DryRunAllExhausted { .. } => {
+        DispatchReport::DryRunAllExhausted { skipped } => {
             writeln!(out, "dry-run: all configured PR providers are exhausted")?;
+            write_skipped_providers(out, skipped)?;
         }
     }
     out.flush()
@@ -1073,6 +1076,80 @@ const fn disposition_label(disposition: &AttemptDisposition) -> &'static str {
         AttemptDisposition::ConfigError { .. } => "config_error",
         AttemptDisposition::QuotaDenied { .. } => "quota_denied",
         AttemptDisposition::Uncertain { .. } => "uncertain",
+    }
+}
+
+fn write_skipped_providers<W: Write>(out: &mut W, skipped: &[SkippedProvider]) -> io::Result<()> {
+    for entry in skipped {
+        writeln!(
+            out,
+            "  - {}: {}",
+            entry.provider,
+            format_pr_skip_reason(&entry.reason)
+        )?;
+    }
+    Ok(())
+}
+
+fn format_pr_skip_reason(reason: &PrSkipReason) -> String {
+    match reason {
+        PrSkipReason::Disabled => "disabled".to_owned(),
+        PrSkipReason::AlreadyAttempted => "already attempted".to_owned(),
+        PrSkipReason::Cooldown {
+            until,
+            reason: Some(detail),
+            ..
+        } => format!(
+            "cooldown until {} ({detail})",
+            until.to_rfc3339_opts(SecondsFormat::Secs, true)
+        ),
+        PrSkipReason::Cooldown {
+            until,
+            reason: None,
+            ..
+        } => format!(
+            "cooldown until {}",
+            until.to_rfc3339_opts(SecondsFormat::Secs, true)
+        ),
+        PrSkipReason::AuthorCooldown { until, reason } => format!(
+            "author cooldown until {} ({reason})",
+            until.to_rfc3339_opts(SecondsFormat::Secs, true)
+        ),
+        PrSkipReason::BillingCycleExhausted {
+            until,
+            reason: Some(detail),
+        } => format!(
+            "billing cycle exhausted until {} ({detail})",
+            until.to_rfc3339_opts(SecondsFormat::Secs, true)
+        ),
+        PrSkipReason::BillingCycleExhausted {
+            until,
+            reason: None,
+        } => format!(
+            "billing cycle exhausted until {}",
+            until.to_rfc3339_opts(SecondsFormat::Secs, true)
+        ),
+        PrSkipReason::HourlyCapExceeded { count, cap, .. } => {
+            format!("hourly cap exceeded ({count}/{cap})")
+        }
+        PrSkipReason::Rolling7dCapExceeded { count, cap, .. } => {
+            format!("7d cap exceeded ({count}/{cap})")
+        }
+        PrSkipReason::MonthlyCapExceeded { used, cap, .. } => {
+            format!("monthly cap exceeded ({used}/{cap})")
+        }
+        PrSkipReason::Rejected { disposition } => {
+            let label = disposition_label(disposition);
+            match disposition {
+                AttemptDisposition::Succeeded { .. } => label.to_owned(),
+                AttemptDisposition::NoOp { reason }
+                | AttemptDisposition::Ineligible { reason }
+                | AttemptDisposition::TransientFailure { reason }
+                | AttemptDisposition::ConfigError { reason, .. }
+                | AttemptDisposition::QuotaDenied { reason, .. }
+                | AttemptDisposition::Uncertain { reason } => format!("{label} ({reason})"),
+            }
+        }
     }
 }
 
@@ -1497,5 +1574,53 @@ mod tests {
         let c_err_text = String::from_utf8(c_err).unwrap();
         assert!(!c_err_text.contains("stderr-line-1"));
         assert!(!c_err_text.contains("partial-line-1"));
+    }
+
+    #[test]
+    fn human_dispatch_exhausted_prints_per_provider_reasons() {
+        let skipped = vec![
+            SkippedProvider {
+                provider: ProviderName::try_from("coderabbit").unwrap(),
+                reason: PrSkipReason::Rejected {
+                    disposition: AttemptDisposition::ConfigError {
+                        reason: "auth_rejected".to_owned(),
+                        billing_inactive: false,
+                    },
+                },
+            },
+            SkippedProvider {
+                provider: ProviderName::try_from("greptile").unwrap(),
+                reason: PrSkipReason::Rejected {
+                    disposition: AttemptDisposition::TransientFailure {
+                        reason: "transient_failure".to_owned(),
+                    },
+                },
+            },
+        ];
+        let report = DispatchReport::AllExhausted {
+            pr_number: crate::types::PrNumber::try_from(15u64).unwrap(),
+            sha: crate::types::CommitSha::try_from("44c2d653c56129964b2946a01bc93efabf05f659")
+                .unwrap(),
+            notified: false,
+            skipped: skipped.clone(),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        write_human_dispatch(&mut out, &mut err, &report, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "all providers exhausted for PR #15 (44c2d653; notified=false)\n  - coderabbit: config_error (auth_rejected)\n  - greptile: transient_failure (transient_failure)\n"
+        );
+
+        let dry = DispatchReport::DryRunAllExhausted { skipped };
+        let mut dry_out = Vec::new();
+        let mut dry_err = Vec::new();
+        write_human_dispatch(&mut dry_out, &mut dry_err, &dry, false).unwrap();
+        assert!(
+            String::from_utf8(dry_out)
+                .unwrap()
+                .contains("  - coderabbit: config_error (auth_rejected)\n")
+        );
     }
 }
