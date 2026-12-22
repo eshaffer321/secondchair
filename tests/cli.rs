@@ -682,8 +682,8 @@ argv = [{fail}]
     fs::write(
         &stderr_only_cfg,
         format!(
-            "schema_version = 1\ndefault_order = [\"so\"]\n[profiles.so]\nkind = \"command\"\nbucket = \"so\"\nargv = [\"{}\"]\n",
-            stderr_only_script.display()
+            "schema_version = 1\ndefault_order = [\"so\"]\n[profiles.so]\nkind = \"command\"\nbucket = \"so\"\nargv = [{}]\n",
+            toml_path(&stderr_only_script)
         ),
     )
     .unwrap();
