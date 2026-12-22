@@ -13,7 +13,7 @@ Use `secondchair` with `--json` for structured output (logs stay on `stderr`; st
   ```bash
   secondchair run --base <base> --json
   ```
-  Omit `--base` to default to `origin/HEAD` → `main` → `master`. Add `--dry-run` to preview without running a subprocess or writing state. Pass `--fresh` to request an uncached review or repeatable repo-relative `--instructions <path>` (e.g., V3 `.coderabbit/instructions/*.md`) for `coderabbit-cli` profiles — `.coderabbit.yaml` is prepended automatically when present as a regular file, no `-c`/`--config` alias exists, symlinks/traversal are refused, and fallback `command` profiles ignore these flags with a warning.
+  Omit `--base` to default to `origin/HEAD` → `main` → `master`. Add `--dry-run` to preview without running a subprocess or writing state. On successful `--json` runs with non-empty `stdout`, `data.stderr` is cleared by default (keeping noisy CLI traces such as Codex tool logs out of context; failures and stderr-only successes keep `stderr`, and `--include-stderr` opts back in). Pass `--fresh` to request an uncached review or repeatable repo-relative `--instructions <path>` (e.g., V3 `.coderabbit/instructions/*.md`) for `coderabbit-cli` profiles — `.coderabbit.yaml` is prepended automatically when present as a regular file, no `-c`/`--config` alias exists, symlinks/traversal are refused, and fallback `command` profiles ignore these flags with a warning.
 - **Check local quota buckets & cooldowns:**
   ```bash
   secondchair status --json

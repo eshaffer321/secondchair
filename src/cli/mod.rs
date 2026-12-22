@@ -241,6 +241,10 @@ pub struct RunArgs {
         num_args = 1
     )]
     pub instructions: Vec<String>,
+
+    /// Include raw child `stderr` in `--json` output on successful runs when `stdout` is non-empty.
+    #[arg(long)]
+    pub include_stderr: bool,
 }
 
 /// Arguments for `secondchair reset`.
@@ -1050,7 +1054,9 @@ async fn execute_inner(
     };
 
     match &cli.command {
-        Commands::Run(args) => execute_run(&paths, args, cwd, env, clock, cancelled).await,
+        Commands::Run(args) => {
+            execute_run(&paths, args, cli.json, cwd, env, clock, cancelled).await
+        }
         Commands::Status(args) => match &args.repo {
             None => execute_status(&paths, env.as_ref(), clock, cancelled).await,
             Some(repo) => {
@@ -1111,9 +1117,11 @@ async fn execute_inner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_run(
     paths: &ResolvedPathFlags,
     args: &RunArgs,
+    json: bool,
     cwd: &Path,
     env: Arc<dyn EnvLookup>,
     clock: Arc<dyn Clock>,
@@ -1225,7 +1233,7 @@ async fn execute_run(
         fresh: args.fresh,
         instructions,
     };
-    let report = run_local(
+    let mut report = run_local(
         &profiles,
         &store,
         &rt,
@@ -1234,6 +1242,17 @@ async fn execute_run(
         },
     )
     .await?;
+
+    // Keep calling agents' context windows clean: omit verbose child `stderr`
+    // traces (e.g. Codex tool-call logs) in `--json` mode when a successful run
+    // already produced review output on `stdout`, unless opted back in.
+    if json
+        && !args.include_stderr
+        && let LocalRunReport::Completed { stdout, stderr, .. } = &mut report
+        && !stdout.trim().is_empty()
+    {
+        stderr.clear();
+    }
 
     if has_runtime_flags
         && let Some(fallback_profile) = fallback_profile_for_report(&report, &profile_kinds)
@@ -2800,6 +2819,7 @@ mod tests {
             dry_run: false,
             fresh: false,
             instructions: Vec::new(),
+            include_stderr: false,
         });
         let status_cmd = Commands::Status(StatusArgs { repo: None });
         let repo: RepoSlug = "acme/secondchair".parse().unwrap();

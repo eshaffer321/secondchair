@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 ## [Unreleased] — Draft `v0.1.0` (M1B Canary), `v0.1.1` (M2 Live Fixtures), & `v0.2.0`
 
 ### Fixed
+- **Clean `--json` stdout on noisy CLIs (`secondchair run --include-stderr`):** Successful `secondchair run --json` invocations now clear `data.stderr` when `stdout` contains non-whitespace output (keeping verbose child traces such as `codex review` tool logs out of calling agents' context windows while retaining the `"stderr"` key for compatibility). Failures, human-mode output, and stderr-only successes (empty/whitespace `stdout`) keep `stderr`; pass `--include-stderr` to opt back into full child `stderr` on success.
 - **Sourcery monthly OSS allowance skip (PR #12 / issue #11):** Classified the verified PR #10 line-1 skip template (`"Sorry @<user>, Sourcery didn't review this pull request. You've used all <M> of your free open source reviewed lines for this month."`) anchored to the signal's next UTC month-start (`monthly_window_bounds(signal_ts, ResetDay::default())`) — returning `QuotaDenied` (`LimitScope::BillingCycle`, `OPEN_SOURCE_LIMIT_REACHED`, regardless of configured `reset_day`) before reset, or `Ineligible` (`OPEN_SOURCE_LIMIT_REACHED`) when delayed reconciliation crosses the reset boundary so the skipped PR cascades without locking out the fresh month. Unified `reconcile_pr` / `reconcile_unconfirmed` settlement to use `evidence.captured_at` so post-capture network I/O cannot shift relative `retry_after` deadlines past reset.
 
 ### Pending Before Tagging `v0.1.0`
