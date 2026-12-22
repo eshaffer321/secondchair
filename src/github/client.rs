@@ -77,8 +77,7 @@ const HINT_FORBIDDEN_DEFAULT: &str = "missing required repository or token permi
 const HINT_FORBIDDEN_USER: &str = "authenticated user endpoint is not available for GitHub App installation tokens; configure routing.trusted_marker_authors";
 const HINT_FORBIDDEN_VARIABLES: &str =
     "token lacks `Actions variables` repository permission (read and write)";
-const HINT_FORBIDDEN_COMMENTS: &str =
-    "token lacks `Issues: write` or `Pull requests: write` repository permission";
+const HINT_FORBIDDEN_COMMENTS: &str = "token lacks `Pull requests: write` repository permission for PR comments (even if `Issues: write` is granted)";
 const HINT_FORBIDDEN_CHECKS: &str = "token lacks `Checks: read` permission (fine-grained PATs cannot call the Checks API; use built-in GITHUB_TOKEN)";
 
 /// Builds a shared `reqwest::Client` configured with `secondchair`'s timeouts,

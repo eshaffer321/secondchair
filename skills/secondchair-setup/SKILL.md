@@ -46,7 +46,7 @@ Walk the user through setup step by step. Run `secondchair <cmd> --help` if unsu
    ```
    Confirm native auto-review is disabled in vendor configs when using remote PR routing (otherwise both native bot and `secondchair` trigger reviews).
 3. **Configure GitHub secrets** (remind the user; never inspect or print secret values):
-   - `SECONDCHAIR_GITHUB_TOKEN` (fine-grained PAT or GitHub App with `Variables: read and write`, plus either `Issues: read and write` or `Pull requests: read and write`).
+   - `SECONDCHAIR_GITHUB_TOKEN` (fine-grained PAT or GitHub App with `Variables: read and write`, `Issues: read and write`, and `Pull requests: read and write` — verified live that `Issues: read and write` alone returns `403` on PR comments even though GitHub's header lists `issues=write; pull_requests=write`).
    - `GREPTILE_API_KEY` (only if `greptile` is enabled).
    - `SECONDCHAIR_STATE` is created automatically by the Action on first run — no manual variable setup needed.
 4. **Production hardening before enabling widely:**

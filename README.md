@@ -109,7 +109,7 @@ Add one secret to your repository (or org):
 
 | Secret | Minimum Permissions | Purpose |
 | :--- | :--- | :--- |
-| `SECONDCHAIR_GITHUB_TOKEN` | `Variables: read/write`, and either `Issues: read/write` or `Pull requests: read/write` | Persist `SECONDCHAIR_STATE` and post PR trigger comments |
+| `SECONDCHAIR_GITHUB_TOKEN` | `Variables: read/write`, `Issues: read/write`, `Pull requests: read/write` *(live-verified: `Issues` alone returned `403` on PR comments)* | Persist `SECONDCHAIR_STATE` and post PR trigger comments |
 | `GREPTILE_API_KEY` | Greptile API key | Only needed if `greptile` is enabled |
 
 *(GitHub's built-in `GITHUB_TOKEN` handles all read requests, including the Checks API, so fine-grained PATs work cleanly. Turn off each bot's native auto-review — or let `secondchair sync` do it — so only `secondchair` triggers reviews.)*
