@@ -40,7 +40,7 @@ use secondchair::pr::sourcery::{
     DEFAULT_SOURCERY_APP_SLUG, DEFAULT_SOURCERY_BOT_LOGIN, DEFAULT_SOURCERY_CHECK_NAME,
     DEFAULT_SOURCERY_MENTION_COMMAND, SourceryAdapter, SourceryConfig,
 };
-use secondchair::pr::state::{PendingReceipt, PrState, format_attempt_id};
+use secondchair::pr::state::{AttemptLedgerEntry, PendingReceipt, PrState, format_attempt_id};
 use secondchair::pr::{
     AttemptDisposition, DispatchReport, EvidenceRequirements, PagedResult, PrAdapter,
     PrDispatchContext, PrEvidence, PrRuntime, PrSkipReason, ProbeVerdict, ReconcileSettlement,
@@ -2361,4 +2361,165 @@ reset_day = 1
         d11,
         DispatchReport::Dispatched { ref receipt, .. } if receipt.provider == pname("sourcery")
     ));
+}
+
+#[tokio::test]
+async fn sourcery_unconfirmed_marker_recovery_uses_capture_time_not_post_io_clock() {
+    let gh = MockServer::start().await;
+    let clock = StepClock::new(parse_ts("2026-12-31T23:59:50Z"));
+    let head_pr10: CommitSha = PR10_SHA_205.parse().unwrap();
+    let expected_reset = parse_ts("2027-01-01T00:00:00Z");
+
+    let mut initial = PrState::empty_for_repo(REPO_ID, parse_ts("2026-12-31T23:59:40Z"));
+    initial.pending_dispatches.insert(
+        pr(10),
+        PendingReceipt {
+            attempt_id: format_attempt_id(pr(10), &head_pr10, 1),
+            pr_number: pr(10),
+            sha: head_pr10.clone(),
+            provider: pname("sourcery"),
+            provider_kind: ProviderKind::Sourcery,
+            trigger_mode: TriggerMode::Comment,
+            attempt: 1,
+            status: AttemptStatus::Unconfirmed,
+            pr_author: "bob".to_owned(),
+            dispatched_at: parse_ts("2026-12-31T23:59:35Z"),
+            first_in_progress_at: None,
+            trigger_comment_id: None,
+            baseline_check_run_id: None,
+            baseline_status_id: None,
+            baseline_review_id: None,
+            remote_review_id: None,
+            charged_window_start: None,
+            charged_credits: 0,
+            reservation_settled: false,
+        },
+    );
+    initial.attempt_ledger.push(AttemptLedgerEntry {
+        pr_number: pr(10),
+        sha: head_pr10.clone(),
+        last_attempt: 1,
+        attempted_providers: vec![pname("sourcery")],
+        completed_provider: None,
+        terminal_state: None,
+        exhausted_notified: false,
+        updated_at: parse_ts("2026-12-31T23:59:35Z"),
+    });
+    let vars = VarBackend::new(Some(&initial));
+    vars.mount(&gh).await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(10, &head_pr10, "bob")))
+        .mount(&gh)
+        .await;
+
+    // Simulate network I/O latency during `trust_cache.get_or_resolve` advancing
+    // the clock across the Jan 1 00:00:00Z boundary after evidence capture.
+    let clock_user = clock.clone();
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(move |_req: &Request| {
+            clock_user.advance_secs(20);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": 1,
+                "login": "secondchair-bot",
+                "type": "User"
+            }))
+        })
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    let marker_body = format!(
+        "@sourcery-ai review\n<!-- secondchair:v1 provider=sourcery sha={head_pr10} attempt=1 -->"
+    );
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/issues/10/comments"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([comment_json(
+                600,
+                &marker_body,
+                parse_ts("2026-12-31T23:59:40Z"),
+                "secondchair-bot",
+                "User"
+            )])),
+        )
+        // 1: reconcile evidence, 2: cascade marker scan.
+        .expect(2)
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/10/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    let mut fixture: Value = serde_json::from_str(PR10_CHECK_RUNS_205).unwrap();
+    fixture["check_runs"][0]["started_at"] = json!("2026-12-31T23:59:45Z");
+    fixture["check_runs"][0]["completed_at"] = json!("2026-12-31T23:59:45Z");
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head_pr10}/check-runs"
+        )))
+        .and(query_param("filter", "all"))
+        .and(query_param("check_name", DEFAULT_SOURCERY_CHECK_NAME))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture))
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    let repo_cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+
+[[providers]]
+name = "sourcery"
+kind = "sourcery"
+enabled = true
+monthly_cap = 20
+reset_day = 1
+"#,
+    )
+    .unwrap();
+    let engine_cfg = repo_cfg
+        .build_pr_engine_config_with_loopback_for_tests(None, Arc::new(clock.clone()))
+        .unwrap();
+    let (rt, store) = build_harness(&gh.uri(), &clock, TestEnv::empty());
+
+    let out = reconcile_pr(
+        &repo(),
+        pr(10),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out.settlement,
+        ReconcileSettlement::Resolved {
+            ref provider,
+            disposition: AttemptDisposition::QuotaDenied {
+                retry_after: Some(d),
+                scope: LimitScope::BillingCycle,
+                ref reason,
+            },
+            ..
+        } if provider == &pname("sourcery")
+            && d == Duration::from_secs(10)
+            && reason == OSS_LIMIT_REACHED_REASON
+    ));
+
+    let state = vars.state().unwrap();
+    let sourcery_state = &state.providers[&pname("sourcery")];
+    // Must land on exact 2027-01-01T00:00:00Z, NOT 2027-01-01T00:00:20Z.
+    assert_eq!(sourcery_state.exhausted_until, Some(expected_reset));
+    assert_eq!(
+        sourcery_state.exhausted_reason.as_deref(),
+        Some(OSS_LIMIT_REACHED_REASON)
+    );
 }

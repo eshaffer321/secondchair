@@ -372,7 +372,6 @@ async fn reconcile_one_pending(
             configured_limits,
             store,
             rt,
-            clock,
             trust_cache,
             dry_run,
         )
@@ -380,7 +379,9 @@ async fn reconcile_one_pending(
     } else {
         // 6. Pending receipt probe (`01 §4` rows 14–22).
         let verdict = adapter.probe(&receipt, &evidence);
-        let tctx = config.transition_context(configured_limits, clock.now(), dry_run);
+        // Share `evidence.captured_at` with `probe` so relative `retry_after`
+        // durations never drift past their reset deadline during settlement.
+        let tctx = config.transition_context(configured_limits, evidence.captured_at, dry_run);
         let update = reconcile_pending(
             state,
             pr_number,
@@ -441,7 +442,6 @@ async fn reconcile_unconfirmed(
     configured_limits: &BTreeMap<ProviderName, QuotaLimits>,
     store: &GithubActionsVarStore,
     rt: &PrRuntime,
-    clock: &dyn Clock,
     trust_cache: &mut MarkerTrustCache,
     dry_run: bool,
 ) -> Result<ReconcileTransition, EngineError> {
@@ -485,8 +485,10 @@ async fn reconcile_unconfirmed(
             });
 
             if let Some(found) = matched {
-                let now = clock.now();
-                let tctx = config.transition_context(configured_limits, now, dry_run);
+                // Share `evidence.captured_at` with `probe` so trust-lookup I/O
+                // cannot shift relative `retry_after` deadlines past reset.
+                let tctx =
+                    config.transition_context(configured_limits, evidence.captured_at, dry_run);
                 let adopt_update = reconcile_pending(
                     state,
                     pr_number,
@@ -557,7 +559,7 @@ async fn reconcile_unconfirmed(
     }
 
     let verdict = adapter.probe(receipt, evidence);
-    let tctx = config.transition_context(configured_limits, clock.now(), dry_run);
+    let tctx = config.transition_context(configured_limits, evidence.captured_at, dry_run);
     let update = reconcile_pending(
         state,
         pr_number,
