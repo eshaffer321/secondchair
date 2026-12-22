@@ -1146,8 +1146,9 @@ fn format_pr_skip_reason(reason: &PrSkipReason) -> String {
             format!("monthly cap exceeded ({used}/{cap})")
         }
         PrSkipReason::Rejected { disposition } => {
-            let label = disposition_label(disposition);
-            match disposition {
+            let sanitized = disposition.sanitized();
+            let label = disposition_label(&sanitized);
+            match sanitized {
                 AttemptDisposition::Succeeded { .. } => label.to_owned(),
                 AttemptDisposition::NoOp { reason }
                 | AttemptDisposition::Ineligible { reason }
