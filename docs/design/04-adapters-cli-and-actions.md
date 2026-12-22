@@ -239,7 +239,7 @@ jobs:
 | Token | Credential | Minimum Repository Permissions | Used For |
 | :--- | :--- | :--- | :--- |
 | `github-read-token` | Built-in `GITHUB_TOKEN` (App token) | `contents: read`, `checks: read`, `statuses: read`, `pull-requests: read`, `issues: read` | All GitHub `GET` requests (including Checks API) |
-| `github-write-token` | `SECONDCHAIR_GITHUB_TOKEN` (fine-grained PAT or GitHub App) | `Variables: read and write`, `Issues: read and write`, `Pull requests: read and write` | `GET/POST/PATCH /actions/variables`, `POST /issues/{n}/comments` (and `GET /user` for PAT identity) |
+| `github-write-token` | `SECONDCHAIR_GITHUB_TOKEN` (fine-grained PAT or GitHub App) | `Variables: read and write`, plus either `Issues: read and write` or `Pull requests: read and write` | `GET/POST/PATCH /actions/variables`, `POST /issues/{n}/comments` (and `GET /user` for PAT identity) |
 
 ## 6. `action.yml` Distribution & Verification
 
