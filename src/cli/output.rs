@@ -710,6 +710,13 @@ pub fn write_human_dispatch<WO: Write, WE: Write>(
 ) -> io::Result<()> {
     if let Some(json_err) = dispatch_report_error(report, fail_on_exhausted) {
         writeln!(err, "error: {}", json_err.message)?;
+        match report {
+            DispatchReport::AllExhausted { skipped, .. }
+            | DispatchReport::DryRunAllExhausted { skipped } => {
+                write_skipped_providers(err, skipped)?;
+            }
+            _ => {}
+        }
         err.flush()?;
         return Ok(());
     }
@@ -1613,7 +1620,9 @@ mod tests {
             "all providers exhausted for PR #15 (44c2d653; notified=false)\n  - coderabbit: config_error (auth_rejected)\n  - greptile: transient_failure (transient_failure)\n"
         );
 
-        let dry = DispatchReport::DryRunAllExhausted { skipped };
+        let dry = DispatchReport::DryRunAllExhausted {
+            skipped: skipped.clone(),
+        };
         let mut dry_out = Vec::new();
         let mut dry_err = Vec::new();
         write_human_dispatch(&mut dry_out, &mut dry_err, &dry, false).unwrap();
@@ -1621,6 +1630,25 @@ mod tests {
             String::from_utf8(dry_out)
                 .unwrap()
                 .contains("  - coderabbit: config_error (auth_rejected)\n")
+        );
+
+        let mut fail_out = Vec::new();
+        let mut fail_err = Vec::new();
+        write_human_dispatch(&mut fail_out, &mut fail_err, &report, true).unwrap();
+        assert!(fail_out.is_empty());
+        let fail_err_text = String::from_utf8(fail_err).unwrap();
+        assert!(fail_err_text.starts_with("error: "));
+        assert!(fail_err_text.contains("  - coderabbit: config_error (auth_rejected)\n"));
+        assert!(fail_err_text.contains("  - greptile: transient_failure (transient_failure)\n"));
+
+        let mut dry_fail_out = Vec::new();
+        let mut dry_fail_err = Vec::new();
+        write_human_dispatch(&mut dry_fail_out, &mut dry_fail_err, &dry, true).unwrap();
+        assert!(dry_fail_out.is_empty());
+        let dry_fail_err_text = String::from_utf8(dry_fail_err).unwrap();
+        assert!(dry_fail_err_text.starts_with("error: "));
+        assert!(
+            dry_fail_err_text.contains("  - greptile: transient_failure (transient_failure)\n")
         );
     }
 }
