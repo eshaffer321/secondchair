@@ -779,7 +779,14 @@ fn zero_expressions_inside_any_run_block_across_action_workflows_and_init() {
         let content = fs::read_to_string(&path).expect("read workflow");
         let label = path.file_name().unwrap().to_string_lossy();
         let count = assert_no_expressions_in_run_blocks(&label, &content);
-        assert!(count >= 1, "expected at least one `run:` block in {label}");
+        if label == "secondchair.yml" {
+            assert_eq!(
+                count, 0,
+                "secondchair.yml should delegate entirely to the composite action with zero `run:` blocks"
+            );
+        } else {
+            assert!(count >= 1, "expected at least one `run:` block in {label}");
+        }
     }
 
     // Check `secondchair init` workflow output for starter and custom configs.
