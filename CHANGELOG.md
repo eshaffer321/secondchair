@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 
 ## [Unreleased] — Draft `v0.1.0` (M1B Canary), `v0.1.1` (M2 Live Fixtures), & `v0.2.0`
 
+### Fixed
+- **CodeRabbit live in-place rate-limit comment parsing (`M0.2`, PR #17):** Captured the sanitized live rate-limit payload (`tests/fixtures/coderabbit/pr17_a6cd368_issue_comments.json`) showing `coderabbitai[bot]` edits its placeholder comment in place (`created_at < dispatched_at < updated_at`) with `<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->`, `> [!WARNING]` / `> ## Review limit reached`, and `> **Next included review available in <duration>.**` while leaving the `CodeRabbit` check run at `skipped`. Added anchored top-block parsing and wait-duration extraction in `src/pr/coderabbit.rs`, requiring a matching `Run configuration` commit SHA when accepting in-place edits (`created_at < dispatched_at`).
+
 ### Pending Before Tagging `v0.1.0`
 - Run live Milestone 0 checks (`M0.1–M0.3`, `M0.5–M0.7`), save sanitized vendor fixtures under `tests/fixtures/`, and update the `UNVERIFIED` rows in `docs/design/05-adrs-and-open-questions.md`.
 - Enable GitHub **Immutable releases** on the repository, pin workflow third-party actions to full commit SHAs, bump `Cargo.toml` / `Cargo.lock` to `0.1.0`, and verify the live ~1-week sandbox canary (normal review, forced CodeRabbit→Greptile cascade, closed-mid-flight PR, force-push supersede, and fork PR).

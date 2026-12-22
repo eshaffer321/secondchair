@@ -5,20 +5,29 @@
 //! probes strictly against declared `issue_comments`, `pull_reviews`, and
 //! `check_runs` using [`crate::pr::probe_helpers`].
 //!
-//! # Provisional templates (M0.3)
+//! # Verified live format vs. provisional templates (M0.2 / M0.3)
 //!
-//! Live Milestone 0 empirical items (`M0.1`–`M0.3` in
-//! `docs/design/05-adrs-and-open-questions.md` §3) remain `UNVERIFIED`. The
-//! anchored header and comment-first-line prefixes below are provisional and
-//! should be calibrated against captured M0.3 sandbox fixtures once collected.
+//! Live capture on `eshaffer321/secondchair` PR #17 (`a6cd368`,
+//! `tests/fixtures/coderabbit/pr17_a6cd368_issue_comments.json`) verified that
+//! CodeRabbit emits rate limits by **editing** its auto-generated comment in
+//! place (`created_at < dispatched_at < updated_at`) while leaving the
+//! `CodeRabbit` check run at `skipped` (`"Review skipped: automatic reviews are
+//! disabled"`). The structured matcher below handles that exact anchored header
+//! block (including in-place updates matching `receipt.sha` under `Run
+//! configuration`). Other `M0.1`–`M0.3` templates remain provisional in
+//! `docs/design/05-adrs-and-open-questions.md` §3.
 
 use async_trait::async_trait;
 
+use std::time::Duration;
+
 use crate::duration::parse_human_duration;
 use crate::error::ValidationError;
+use crate::github::GhIssueComment;
 use crate::pr::probe_helpers::{
-    RankedSignal, SignalSource, comment_signal_timestamp, issue_comment_matched_first_line,
-    matches_issue_comment, matches_pull_review, review_signal_timestamp, select_winning_verdict,
+    RankedSignal, SignalSource, comment_signal_timestamp, floor_second, is_bot_actor,
+    issue_comment_matched_first_line, matches_issue_comment, matches_pull_review,
+    review_signal_timestamp, select_winning_verdict,
 };
 use crate::pr::state::PendingReceipt;
 use crate::pr::{
@@ -62,11 +71,169 @@ const PROVISIONAL_BENIGN_NOOP_CHECK_HEADERS: &[&str] = &[
 /// rate-limit issue comments (M0.3 calibration pending; `05 §3`).
 const PROVISIONAL_RATE_LIMIT_COMMENT_PREFIXES: &[&str] = &[
     "Review rate limited",
+    "Review limit reached",
     "Rate limit exceeded",
     "Rate limit reached",
     "CodeRabbit rate limit",
     "Too many reviews",
 ];
+
+/// Allowed leading HTML comment lines preceding CodeRabbit's structured alert
+/// block (verified against PR #17 comment `7971137621`, `M0.2`).
+const CODERABBIT_GENERATED_MARKER: &str = "<!-- coderabbit-ai-generated:v1 -->";
+const CODERABBIT_SUMMARIZE_MARKER: &str =
+    "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->";
+const CODERABBIT_RATE_LIMITED_MARKER: &str =
+    "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->";
+const CODERABBIT_ALERT_HEADER: &str = "[!WARNING]";
+const CODERABBIT_RATE_LIMIT_HEADING: &str = "## Review limit reached";
+const CODERABBIT_WAIT_PREFIX: &str = "Next included review available in ";
+
+/// Matches CodeRabbit's verified `M0.2` structured rate-limit comment (PR #17):
+/// leading HTML markers followed immediately by a `> [!WARNING]` blockquote
+/// containing `## Review limit reached` (and optionally
+/// `**Next included review available in <duration>.**` before `<details>`).
+///
+/// Returns `Some(retry_after)` when the anchored header block matches, or
+/// `None` otherwise. Never scans past the top alert block.
+fn parse_structured_rate_limit_comment(body: &str) -> Option<Option<Duration>> {
+    let mut saw_rate_limit_marker = false;
+    let mut in_warning_block = false;
+    let mut saw_heading = false;
+    let mut retry_after = None;
+
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if !in_warning_block {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == CODERABBIT_RATE_LIMITED_MARKER {
+                saw_rate_limit_marker = true;
+                continue;
+            }
+            if trimmed == CODERABBIT_GENERATED_MARKER || trimmed == CODERABBIT_SUMMARIZE_MARKER {
+                continue;
+            }
+            if saw_rate_limit_marker
+                && let Some(after_quote) = trimmed.strip_prefix('>')
+                && after_quote
+                    .trim()
+                    .eq_ignore_ascii_case(CODERABBIT_ALERT_HEADER)
+            {
+                in_warning_block = true;
+                continue;
+            }
+            return None;
+        }
+
+        let Some(inner) = trimmed.strip_prefix('>').map(str::trim) else {
+            break;
+        };
+        if inner.starts_with("<details") {
+            break;
+        }
+        if inner.eq_ignore_ascii_case(CODERABBIT_RATE_LIMIT_HEADING) {
+            saw_heading = true;
+        } else if retry_after.is_none() {
+            let unbolded = inner.trim_matches('*').trim();
+            if let Some(wait_tail) = unbolded.strip_prefix(CODERABBIT_WAIT_PREFIX) {
+                retry_after = parse_human_duration(wait_tail);
+            }
+        }
+    }
+
+    saw_heading.then_some(retry_after)
+}
+
+/// Returns `true` when CodeRabbit's `<details>...Run configuration` section
+/// records `- **Commit**: [<short>](<https://.../commit/<expected_sha>>)`.
+///
+/// Used strictly to verify in-place edits (`created_at < dispatched_at <
+/// updated_at`) belong to `receipt.sha` so unrelated edits on an old commit's
+/// rate-limit comment cannot trip a false cooldown.
+fn has_run_config_commit_sha(body: &str, expected_sha: &str) -> bool {
+    let mut in_run_config = false;
+    for raw_line in body.lines() {
+        let inner = raw_line.trim().trim_start_matches('>').trim();
+        if !in_run_config {
+            if inner.contains("<summary>")
+                && inner.contains("Run configuration")
+                && inner.contains("</summary>")
+            {
+                in_run_config = true;
+            }
+            continue;
+        }
+        if inner == "</details>" {
+            in_run_config = false;
+            continue;
+        }
+        let Some(rest) = inner.strip_prefix("- **Commit**: [") else {
+            continue;
+        };
+        let Some((short_sha, rest)) = rest.split_once("](") else {
+            continue;
+        };
+        let rest = rest.strip_prefix('<').unwrap_or(rest);
+        let Some((raw_url, _)) = rest.split_once(')') else {
+            continue;
+        };
+        let url = raw_url.strip_suffix('>').unwrap_or(raw_url);
+        if !url.starts_with("https://") {
+            continue;
+        }
+        let Some((_, full_sha)) = url.rsplit_once("/commit/") else {
+            continue;
+        };
+        if !short_sha.is_empty()
+            && full_sha.eq_ignore_ascii_case(expected_sha)
+            && full_sha.len() >= short_sha.len()
+            && full_sha[..short_sha.len()].eq_ignore_ascii_case(short_sha)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Matches a CodeRabbit rate-limit issue comment (either a new comment matching
+/// the provisional first-line prefixes or structured `M0.2` header, or an
+/// in-place-edited structured `M0.2` comment whose `Run configuration` commit
+/// matches `receipt.sha` and `updated_at > dispatched_at`).
+fn match_rate_limit_comment(
+    comment: &GhIssueComment,
+    receipt: &PendingReceipt,
+    bot_login: &str,
+) -> Option<(chrono::DateTime<chrono::Utc>, Option<Duration>)> {
+    if !is_bot_actor(comment.user.as_ref(), bot_login)
+        || receipt.trigger_comment_id == Some(comment.id)
+    {
+        return None;
+    }
+    if matches_issue_comment(comment, receipt, bot_login) {
+        if let Some(line) =
+            issue_comment_matched_first_line(comment, PROVISIONAL_RATE_LIMIT_COMMENT_PREFIXES)
+        {
+            return Some((
+                comment_signal_timestamp(comment),
+                parse_human_duration(line),
+            ));
+        }
+        if let Some(retry_after) = parse_structured_rate_limit_comment(&comment.body) {
+            return Some((comment_signal_timestamp(comment), retry_after));
+        }
+        return None;
+    }
+    let updated_sec = floor_second(comment.updated_at);
+    if updated_sec > floor_second(receipt.dispatched_at)
+        && has_run_config_commit_sha(&comment.body, receipt.sha.as_str())
+        && let Some(retry_after) = parse_structured_rate_limit_comment(&comment.body)
+    {
+        return Some((updated_sec, retry_after));
+    }
+    None
+}
 
 /// Struct-driven configuration for [`CodeRabbitAdapter`] (`02 §4`, `04 §3.1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,19 +364,15 @@ impl PrAdapter for CodeRabbitAdapter {
 
         if let Some(page) = &evidence.issue_comments {
             for comment in &page.items {
-                if !matches_issue_comment(comment, receipt, &self.config.bot_login) {
-                    continue;
-                }
-                if let Some(line) = issue_comment_matched_first_line(
-                    comment,
-                    PROVISIONAL_RATE_LIMIT_COMMENT_PREFIXES,
-                ) {
+                if let Some((timestamp, retry_after)) =
+                    match_rate_limit_comment(comment, receipt, &self.config.bot_login)
+                {
                     signals.push(RankedSignal {
                         source: SignalSource::IssueComment,
                         id: comment.id,
-                        timestamp: Some(comment_signal_timestamp(comment)),
+                        timestamp: Some(timestamp),
                         verdict: ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                            retry_after: parse_human_duration(line),
+                            retry_after,
                             scope: LimitScope::RollingWindow,
                             reason: "review_rate_limited".to_owned(),
                         }),
@@ -951,6 +1114,140 @@ mod tests {
             adapter.probe(&receipt, &ev_tie),
             ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
                 retry_after: Some(Duration::from_secs(720)),
+                scope: LimitScope::RollingWindow,
+                reason: "review_rate_limited".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn replays_pr17_in_place_rate_limit_fixture_and_rejects_spoofs_and_stale_edits() {
+        let adapter = CodeRabbitAdapter::with_defaults(pname("coderabbit"));
+        let comments: Vec<GhIssueComment> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/coderabbit/pr17_a6cd368_issue_comments.json"
+        ))
+        .unwrap();
+        assert_eq!(comments.len(), 1);
+        let live_comment = &comments[0];
+
+        let sha_pr17: CommitSha = "a6cd368197427afb3ac0a6290377bd04cc8c5193".parse().unwrap();
+        let dispatched_at = Utc.with_ymd_and_hms(2026, 12, 22, 23, 4, 44).unwrap();
+        let captured_at = Utc.with_ymd_and_hms(2026, 12, 22, 23, 15, 0).unwrap();
+
+        let mut receipt = sample_receipt(dispatched_at);
+        receipt.sha = sha_pr17.clone();
+        receipt.trigger_comment_id = Some(7_971_143_241);
+
+        // Exact PR #17 replay: created_at (23:04:32Z) < dispatched_at (23:04:44Z)
+        // < updated_at (23:04:51Z), commit matches Run configuration.
+        let mut ev = empty_evidence(sha_pr17.clone(), captured_at);
+        ev.check_runs.as_mut().unwrap().items.push(GhCheckRun {
+            id: 100,
+            name: "CodeRabbit".to_owned(),
+            head_sha: sha_pr17.clone(),
+            status: "completed".to_owned(),
+            conclusion: Some("skipped".to_owned()),
+            started_at: Some(Utc.with_ymd_and_hms(2026, 12, 22, 23, 4, 30).unwrap()),
+            completed_at: Some(Utc.with_ymd_and_hms(2026, 12, 22, 23, 4, 32).unwrap()),
+            output_title: Some("Review skipped: automatic reviews are disabled".to_owned()),
+            output_summary: Some("Result: Skipped".to_owned()),
+            app: Some(GhApp {
+                id: 347_564,
+                slug: "coderabbitai".to_owned(),
+            }),
+        });
+        ev.issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(live_comment.clone());
+        assert_eq!(
+            adapter.probe(&receipt, &ev),
+            ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                retry_after: Some(Duration::from_secs(720)),
+                scope: LimitScope::RollingWindow,
+                reason: "review_rate_limited".to_owned(),
+            })
+        );
+
+        // Mismatched SHA on an in-place-edited comment is rejected (prevents
+        // stale Autofix checkbox toggles on an older commit from tripping cooldown).
+        let mut other_sha_receipt = receipt.clone();
+        other_sha_receipt.sha = sha('1');
+        let mut ev_other_sha = empty_evidence(other_sha_receipt.sha.clone(), captured_at);
+        ev_other_sha
+            .issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(live_comment.clone());
+        assert_eq!(
+            adapter.probe(&other_sha_receipt, &ev_other_sha),
+            ProbeVerdict::Waiting
+        );
+
+        // In-place edit whose updated_at <= dispatched_at is ignored.
+        let mut stale_comment = live_comment.clone();
+        stale_comment.updated_at = dispatched_at;
+        let mut ev_stale = empty_evidence(sha_pr17.clone(), captured_at);
+        ev_stale
+            .issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(stale_comment);
+        assert_eq!(adapter.probe(&receipt, &ev_stale), ProbeVerdict::Waiting);
+
+        // Non-bot / spoofed bot author is ignored.
+        let mut spoofed_author = live_comment.clone();
+        spoofed_author.user = Some(bot_actor("evil-bot[bot]"));
+        let mut ev_spoof = empty_evidence(sha_pr17.clone(), captured_at);
+        ev_spoof
+            .issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(spoofed_author);
+        assert_eq!(adapter.probe(&receipt, &ev_spoof), ProbeVerdict::Waiting);
+
+        // Missing HTML marker or free-body echo cannot trigger rate limit.
+        let mut body_echo = live_comment.clone();
+        body_echo.created_at = captured_at;
+        body_echo.body = format!("Summary text\n\n{}", live_comment.body);
+        let mut ev_echo = empty_evidence(sha_pr17.clone(), captured_at);
+        ev_echo
+            .issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(body_echo);
+        assert_eq!(adapter.probe(&receipt, &ev_echo), ProbeVerdict::Waiting);
+
+        // Newly posted structured comment (created_at >= dispatched_at) matches
+        // even without a Run configuration commit block.
+        let mut compact_new = live_comment.clone();
+        compact_new.created_at = Utc.with_ymd_and_hms(2026, 12, 22, 23, 5, 0).unwrap();
+        compact_new.updated_at = compact_new.created_at;
+        compact_new.body = concat!(
+            "<!-- coderabbit-ai-generated:v1 -->\n",
+            "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n\n",
+            "> [!WARNING]\n",
+            "> ## Review limit reached\n",
+            ">\n",
+            "> **Next included review available in 8 minutes.**\n",
+        )
+        .to_owned();
+        let mut ev_new = empty_evidence(sha_pr17, captured_at);
+        ev_new
+            .issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(compact_new);
+        assert_eq!(
+            adapter.probe(&receipt, &ev_new),
+            ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                retry_after: Some(Duration::from_secs(480)),
                 scope: LimitScope::RollingWindow,
                 reason: "review_rate_limited".to_owned(),
             })

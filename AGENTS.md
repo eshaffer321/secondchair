@@ -48,7 +48,7 @@ src/
     transitions.rs          # Pure, deterministic transition functions covering all 01 §4 rows, resets, adoption, & dry_run
     github_var.rs           # (1B.2) `GithubActionsVarStore` (REST-only, AtomicBool existence tracking, pre-write `PrState::validate`) & `GITHUB_ACTIONS=true` exclusive-CI-writer guard
     probe_helpers.rs        # (1B.2) Whole-second truncation, authenticity/temporal/baseline filters, two-phase same-endpoint ID then cross-endpoint precedence, anchored template matchers
-    coderabbit.rs           # (1B.3) Comment-only CodeRabbit `PrAdapter` (provisional M0.3 anchored templates, passing rate-limited check precedence)
+    coderabbit.rs           # (1B.3) Comment-only CodeRabbit `PrAdapter` (verified PR #17 M0.2 in-place rate-limit comment + fixture; other M0.1–M0.3 templates provisional)
     cubic.rs                # (2.1) Comment-only cubic `PrAdapter` (provisional/`UNVERIFIED` M0.8 defaults & anchored templates, passing rate-limited check precedence, redacted `Debug`)
     sourcery.rs             # (2.2) Comment-only sourcery `PrAdapter` (`check_runs` without `commit_statuses`, verified PR #342 per-PR `Ineligible` & PR #10 monthly `BillingCycle` OSS skips, normal/rolling rate-limit M0.8 templates provisional, redacted `Debug`)
     greptile.rs             # (1B.4) REST API v1 Greptile `PrAdapter` (provisional M0.3 repo lookup, structured 403 decoding, & FAILED quota templates; `billableCredits` & `headCommitKey`)
