@@ -1108,4 +1108,29 @@ mod tests {
             read_bounded_no_symlink_with_hook(repo.path(), GREPTILE_CONFIG_PATH, Some(&swap));
         assert!(matches!(result, BoundedRead::Symlink));
     }
+
+    #[test]
+    fn coderabbit_detector_handles_v3_configs() {
+        let cases = [
+            (
+                "# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v3.json\nversion: 3\nreviews:\n  auto_review:\n    enabled: false\n  behavior:\n    profile: chill\n",
+                EnabledScan::False,
+            ),
+            (
+                "version: 3\nreviews:\n  auto_review:\n    enabled: true\n",
+                EnabledScan::Active,
+            ),
+            (
+                "version: 3\nreviews:\n  auto_review:\n    pause_after_reviewed_commits: 8\n  behavior:\n    profile: chill\nfun:\n  tone_instructions: \"direct\"\n",
+                EnabledScan::Missing,
+            ),
+            (
+                "version: 3\nreviews:\n  behavior:\n    profile: chill\nfun:\n  tone_instructions: \"direct\"\n",
+                EnabledScan::Missing,
+            ),
+        ];
+        for (yaml, expected) in cases {
+            assert_eq!(scan_coderabbit_auto_review(yaml), expected, "yaml={yaml}");
+        }
+    }
 }

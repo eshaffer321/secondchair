@@ -386,15 +386,25 @@ pub enum ValidationError {
     #[error("`--config` path resolves to a `sync` output file; choose a different config path")]
     ConfigConflictsWithSyncTarget,
 
+    /// Intentionally omits the raw `--action-repo` string so unexpected input cannot leak.
+    #[error("invalid `--action-repo`: expected `owner/repo`")]
+    InvalidActionRepo,
+
+    /// Intentionally omits the raw `--action-ref` string so unexpected input cannot leak.
+    #[error(
+        "invalid `--action-ref`: expected a SemVer tag (`vX.Y.Z` with optional prerelease) or a 40/64-character lowercase hex commit SHA"
+    )]
+    InvalidActionRef,
+
     /// Intentionally omits the raw `tone_instructions` text so review content or
     /// accidentally embedded secrets are never echoed into error output or logs.
     #[error(
-        "CodeRabbit `reviews.tone_instructions` length ({chars} characters) exceeds maximum of {max} characters"
+        "CodeRabbit `tone_instructions` length ({chars} characters) exceeds maximum of {max} characters"
     )]
     ToneInstructionsTooLong { chars: usize, max: usize },
 
     #[error("unsupported `sync.coderabbit_schema_version` {found}: expected {expected}")]
-    UnsupportedCodeRabbitSchemaVersion { found: u32, expected: u32 },
+    UnsupportedCodeRabbitSchemaVersion { found: u32, expected: &'static str },
 
     /// Intentionally omits the raw rejected ID so unexpected content or secrets
     /// are never echoed into error messages or logs.

@@ -51,12 +51,29 @@ use crate::config::detect::{detect_native_auto_review_for_config, warning_messag
 use crate::config::{REPO_CONFIG_FILENAME, RepoConfig, RepoProviderConfig, resolve_local_profiles};
 use crate::env::EnvLookup;
 use crate::error::{ConfigError, ValidationError};
+use crate::types::RepoSlug;
 
 /// Relative path to the generated GitHub Actions workflow.
 pub const WORKFLOW_RELATIVE_PATH: &str = ".github/workflows/secondchair.yml";
 
+/// Default GitHub repository referenced in generated `.github/workflows/secondchair.yml`.
+pub const DEFAULT_ACTION_REPO: &str = "eshaffer321/secondchair";
+
+/// Default Git tag referenced in generated `.github/workflows/secondchair.yml`,
+/// coupled to the CLI crate version so generated workflows stay reproducible offline.
+pub const DEFAULT_ACTION_REF: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 /// Warning reminding operators to pin action references to full commit SHAs.
-pub const WORKFLOW_PIN_WARNING: &str = "replace `<owner>/secondchair@v0.1.0` and `actions/checkout@v6` in `.github/workflows/secondchair.yml` with full commit SHAs before enabling in production";
+#[must_use]
+pub fn workflow_pin_warning(action_repo: &str, action_ref: &str) -> String {
+    if is_commit_sha(action_ref) {
+        "replace `actions/checkout@v6` in `.github/workflows/secondchair.yml` with a full commit SHA before enabling in production".to_owned()
+    } else {
+        format!(
+            "replace `{action_repo}@{action_ref}` and `actions/checkout@v6` in `.github/workflows/secondchair.yml` with full commit SHAs before enabling in production"
+        )
+    }
+}
 
 /// Arguments for `secondchair init`.
 #[derive(Debug, Args)]
@@ -68,6 +85,78 @@ pub struct InitArgs {
     /// Write `.secondchair.toml` only; skip `.github/workflows/secondchair.yml`.
     #[arg(long)]
     pub no_workflow: bool,
+
+    /// GitHub repository (`owner/repo`) referenced by `uses:` in the generated workflow.
+    #[arg(long, value_name = "OWNER/REPO")]
+    pub action_repo: Option<String>,
+
+    /// Git tag (`vX.Y.Z` with optional prerelease) or full commit SHA (40/64 hex chars)
+    /// referenced by `uses:` in the generated workflow (defaults to `v<cli-version>`).
+    #[arg(long, value_name = "REF")]
+    pub action_ref: Option<String>,
+}
+
+fn is_commit_sha(raw: &str) -> bool {
+    matches!(raw.len(), 40 | 64)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Matches `action.yml`'s `sha_re` and `tag_re` contracts so `init` never emits
+/// a ref that `action.yml` refuses at runtime.
+fn is_valid_action_ref(raw: &str) -> bool {
+    if is_commit_sha(raw) {
+        return true;
+    }
+    let Some(rest) = raw.strip_prefix('v') else {
+        return false;
+    };
+    let (core, pre) = match rest.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (rest, None),
+    };
+    let mut parts = core.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some()
+        || [major, minor, patch]
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    match pre {
+        None => true,
+        Some(prerelease) => prerelease.split('.').all(|ident| {
+            !ident.is_empty()
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }),
+    }
+}
+
+fn resolve_action_target(args: &InitArgs) -> Result<(String, String), ValidationError> {
+    let repo = match args.action_repo.as_deref() {
+        Some(raw) => RepoSlug::try_from(raw)
+            .map_err(|_| ValidationError::InvalidActionRepo)?
+            .to_string(),
+        None => DEFAULT_ACTION_REPO.to_owned(),
+    };
+    let ref_name = match args.action_ref.as_deref() {
+        Some(raw) if is_valid_action_ref(raw) => raw.to_owned(),
+        Some(_) => return Err(ValidationError::InvalidActionRef),
+        None => DEFAULT_ACTION_REF.to_owned(),
+    };
+    Ok((repo, ref_name))
 }
 
 /// Starter v0.1 `.secondchair.toml` template matching `docs/design/02-config-and-compiler.md` §3.
@@ -149,6 +238,17 @@ cooldown_minutes_fallback = 60
 /// `run:` blocks).
 #[must_use]
 pub fn render_workflow(config: &RepoConfig) -> String {
+    render_workflow_with_action(config, DEFAULT_ACTION_REPO, DEFAULT_ACTION_REF)
+}
+
+/// Renders `.github/workflows/secondchair.yml` targeting an explicit
+/// `action_repo@action_ref` (validated by callers before writing).
+#[must_use]
+pub fn render_workflow_with_action(
+    config: &RepoConfig,
+    action_repo: &str,
+    action_ref: &str,
+) -> String {
     let var_name = &config.state.variable_name;
 
     let mut bot_logins = BTreeSet::new();
@@ -264,7 +364,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - uses: <owner>/secondchair@v0.1.0 # pin to full commit SHA in production
+      - uses: {action_repo}@{action_ref} # pin to full commit SHA in production
         with:
           github-read-token: ${{{{ github.token }}}}
           github-write-token: ${{{{ secrets.SECONDCHAIR_GITHUB_TOKEN }}}}
@@ -404,6 +504,7 @@ fn run_init_inner(
     if explicit_config.is_some() && args.no_workflow {
         return Err(ValidationError::InitConfigWithNoWorkflow.into());
     }
+    let (action_repo, action_ref) = resolve_action_target(args)?;
 
     let canonical_root = fs::canonicalize(repo_root).map_err(|source| CliError::InitIo {
         path: repo_root.to_path_buf(),
@@ -513,7 +614,8 @@ fn run_init_inner(
         hook();
     }
 
-    let workflow_yaml = (!args.no_workflow).then(|| render_workflow(&config));
+    let workflow_yaml = (!args.no_workflow)
+        .then(|| render_workflow_with_action(&config, &action_repo, &action_ref));
     let mut files_written = Vec::with_capacity(2);
     // Declared BEFORE staged temp files so Rust drops all staged files inside
     // `.github/workflows` before `CreatedDirsGuard::drop` removes empty dirs.
@@ -695,7 +797,7 @@ fn run_init_inner(
         push_unique(msg);
     }
     if !args.no_workflow {
-        push_unique(WORKFLOW_PIN_WARNING.to_owned());
+        push_unique(workflow_pin_warning(&action_repo, &action_ref));
         if let Some(explicit) = explicit_config
             && fs::canonicalize(explicit).ok().as_ref()
                 != Some(&canonical_root.join(REPO_CONFIG_FILENAME))
@@ -1214,6 +1316,8 @@ mod tests {
         assert!(yaml.contains("queue: max"));
         assert!(yaml.contains("cancel-in-progress: false"));
         assert!(yaml.contains("actions/checkout@v6"));
+        assert!(yaml.contains(&format!("uses: {DEFAULT_ACTION_REPO}@{DEFAULT_ACTION_REF}")));
+        assert!(!yaml.contains("<owner>"));
         assert!(yaml.contains("sparse-checkout-cone-mode: false"));
         assert!(yaml.contains("persist-credentials: false"));
         assert!(yaml.contains("options: [reconcile-all, dispatch, status, reset]"));
@@ -1299,6 +1403,8 @@ app_slug = "disabled-cubic"
             &InitArgs {
                 force: false,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap();
@@ -1402,6 +1508,8 @@ enabled = true
             &InitArgs {
                 force: false,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap();
@@ -1449,6 +1557,8 @@ enabled = true
             &InitArgs {
                 force: false,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap_err();
@@ -1462,6 +1572,8 @@ enabled = true
             &InitArgs {
                 force: false,
                 no_workflow: true,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap();
@@ -1484,6 +1596,8 @@ enabled = true
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap();
@@ -1523,6 +1637,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: true,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap_err();
@@ -1534,6 +1650,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap();
@@ -1562,6 +1680,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap_err();
@@ -1579,6 +1699,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap_err();
@@ -1597,6 +1719,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap_err();
@@ -1613,6 +1737,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap_err();
@@ -1637,6 +1763,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: false,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
             &SystemClock,
             Some(&swap_hook),
@@ -1660,6 +1788,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap_err();
@@ -1678,6 +1808,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap_err();
@@ -1713,6 +1845,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
             &SystemClock,
             None,
@@ -1746,6 +1880,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
             &SystemClock,
             None,
@@ -1789,6 +1925,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: false,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
             &SystemClock,
             None,
@@ -1832,6 +1970,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap_err();
@@ -1860,6 +2000,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: false,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
             &SystemClock,
             None,
@@ -1892,6 +2034,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
             &SystemClock,
             None,
@@ -1925,6 +2069,8 @@ app_slug = "my-cr"
             &InitArgs {
                 force: false,
                 no_workflow: false,
+                action_repo: None,
+                action_ref: None,
             },
         )
         .unwrap_err();
@@ -1954,5 +2100,75 @@ app_slug = "my-cr"
         );
         assert!(matches!(partial, CliError::InitPartialFailure { .. }));
         assert!(partial.to_string().contains(".coderabbit.yaml"));
+    }
+
+    #[test]
+    fn init_action_repo_and_ref_overrides_and_validation() {
+        let dir = tempdir().unwrap();
+        let sha = "72b1f23136e9f946ca754eea7234e1887af67161";
+
+        let (report, warnings) = run_init(
+            dir.path(),
+            &InitArgs {
+                force: false,
+                no_workflow: false,
+                action_repo: Some("fork-owner/secondchair".to_owned()),
+                action_ref: Some(sha.to_owned()),
+            },
+        )
+        .unwrap();
+        assert!(report.workflow_path.is_some());
+        let written = fs::read_to_string(dir.path().join(WORKFLOW_RELATIVE_PATH)).unwrap();
+        assert!(written.contains(&format!("uses: fork-owner/secondchair@{sha}")));
+        assert!(!written.contains(DEFAULT_ACTION_REPO));
+        assert!(warnings.iter().any(|w| w.contains("actions/checkout@v6")));
+        assert!(!warnings.iter().any(|w| w.contains(sha)));
+
+        let bad_dir = tempdir().unwrap();
+        for bad_repo in ["onlyowner", "../evil/repo", "bad repo/name", "a/b/c"] {
+            let err = run_init(
+                bad_dir.path(),
+                &InitArgs {
+                    force: false,
+                    no_workflow: false,
+                    action_repo: Some(bad_repo.to_owned()),
+                    action_ref: None,
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                CliError::Validation(ValidationError::InvalidActionRepo)
+            ));
+            assert!(!err.to_string().contains(bad_repo));
+        }
+        for bad_ref in [
+            "main",
+            "v0.1",
+            "v0.1.0\nrun: id",
+            "v0.1.0..v0.2.0",
+            "72B1F23136E9F946CA754EEA7234E1887AF67161",
+            "v0.1.0-",
+        ] {
+            let err = run_init(
+                bad_dir.path(),
+                &InitArgs {
+                    force: false,
+                    no_workflow: false,
+                    action_repo: None,
+                    action_ref: Some(bad_ref.to_owned()),
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                CliError::Validation(ValidationError::InvalidActionRef)
+            ));
+            assert!(!err.to_string().contains(bad_ref));
+        }
+        assert!(!bad_dir.path().join(REPO_CONFIG_FILENAME).exists());
+        assert!(!bad_dir.path().join(".github").exists());
+        assert!(is_valid_action_ref("v0.1.0-alpha.3"));
+        assert!(is_valid_action_ref(sha));
     }
 }

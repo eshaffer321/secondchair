@@ -2809,6 +2809,8 @@ mod tests {
         let init_cmd = Commands::Init(InitArgs {
             force: false,
             no_workflow: false,
+            action_repo: None,
+            action_ref: None,
         });
         let reset_cmd = Commands::Reset(ResetArgs {
             bucket: None,

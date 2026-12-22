@@ -2710,11 +2710,11 @@ enabled = true
     assert!(!String::from_utf8_lossy(&tone_out.stdout).contains(tone_sentinel));
     assert!(!String::from_utf8_lossy(&tone_out.stderr).contains(tone_sentinel));
 
-    // `coderabbit_schema_version = 3` exits 2.
+    // Unsupported `coderabbit_schema_version = 4` exits 2.
     let ver_dir = tempdir().unwrap();
     fs::write(
         ver_dir.path().join(".secondchair.toml"),
-        "schema_version = 1\n[sync]\ncoderabbit_schema_version = 3\n",
+        "schema_version = 1\n[sync]\ncoderabbit_schema_version = 4\n",
     )
     .unwrap();
     let ver_out = bin()
@@ -2726,6 +2726,24 @@ enabled = true
         exit_status_code(&ver_out),
         i32::from(exit_code::USAGE_OR_VALIDATION)
     );
+
+    // `coderabbit_schema_version = 3` succeeds and emits schema v3 YAML.
+    let v3_dir = tempdir().unwrap();
+    fs::write(
+        v3_dir.path().join(".secondchair.toml"),
+        "schema_version = 1\n[sync]\ncoderabbit_schema_version = 3\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    )
+    .unwrap();
+    let v3_out = bin()
+        .current_dir(v3_dir.path())
+        .args(["--json", "sync"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&v3_out), i32::from(exit_code::SUCCESS));
+    let v3_yaml = fs::read_to_string(v3_dir.path().join(".coderabbit.yaml")).unwrap();
+    assert!(v3_yaml.contains("schema.v3.json"));
+    assert!(v3_yaml.contains("version: 3\n"));
+    assert!(v3_yaml.contains("incremental_review: false\n"));
 
     // Symlinked `.secondchair.toml` exits 2; symlinked target exits 3 (even with `--force`/`--dry-run`).
     #[cfg(unix)]

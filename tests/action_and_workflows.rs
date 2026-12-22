@@ -838,10 +838,15 @@ fn action_yml_structure_and_init_input_contract() {
     .collect();
     assert_eq!(declared_inputs, expected_inputs);
 
-    // Verify the exact `with:` mapping emitted by `init` for `<owner>/secondchair@...`
+    // Verify the exact `with:` mapping emitted by `init` for `eshaffer321/secondchair@v<version>`
     // (both keys and exact token/event expressions) and confirm every key is declared.
     let starter = RepoConfig::from_toml_str(render_starter_repo_config()).unwrap();
     let starter_wf = render_workflow(&starter);
+    assert!(starter_wf.contains(&format!(
+        "uses: eshaffer321/secondchair@v{}",
+        env!("CARGO_PKG_VERSION")
+    )));
+    assert!(!starter_wf.contains("<owner>"));
     let mut in_action_with = false;
     let mut with_indent = 0usize;
     let mut seen_with = BTreeMap::new();

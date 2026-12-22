@@ -71,6 +71,12 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 /// Default CodeRabbit `.coderabbit.yaml` schema version emitted by `sync` (`02 §3`).
 pub const DEFAULT_CODERABBIT_SCHEMA_VERSION: u32 = 2;
 
+/// Supported CodeRabbit `.coderabbit.yaml` schema versions emitted by `sync`.
+pub const SUPPORTED_CODERABBIT_SCHEMA_VERSIONS: &[u32] = &[2, 3];
+
+/// Human-readable label for [`SUPPORTED_CODERABBIT_SCHEMA_VERSIONS`].
+pub const SUPPORTED_CODERABBIT_SCHEMA_VERSIONS_LABEL: &str = "2 or 3";
+
 /// Default filename for repository-scoped configuration.
 pub const REPO_CONFIG_FILENAME: &str = ".secondchair.toml";
 

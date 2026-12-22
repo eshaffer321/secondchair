@@ -15,7 +15,7 @@ Cargo.toml                  # edition = "2024", rust-version = "1.89", [lints]; 
 clippy.toml                 # disallows std::collections::{HashMap,HashSet}
 deny.toml                   # (1B.6) Minimal cargo-deny policy (advisories, SPDX license allowlist, private.ignore = true, wildcards/sources)
 action.yml                  # (1B.6) Composite GitHub Action (`shell: bash`, zero `${{` in `run:`, musl download + `gh attestation verify`, archive safety, `github.action_path` source fallback, event routing)
-CHANGELOG.md                # (1B.6) Release changelog (`[Unreleased]` draft `v0.1.0` pending canary; `v0.1.0-alpha.2`, `v0.1.0-alpha.1`)
+CHANGELOG.md                # (1B.6) Release changelog (`[Unreleased]` draft `v0.1.0` pending canary; `v0.1.0-alpha.3`, `v0.1.0-alpha.2`, `v0.1.0-alpha.1`)
 .github/workflows/
   ci.yml                    # (1B.6) CI gates (push main, all PRs, workflow_dispatch): fmt, clippy, test, MSRV 1.89 check, cargo deny --locked check
   release.yml               # (1B.6) `v*` tag workflow: static Linux x86_64/aarch64 musl (`ldd` check) + native macOS aarch64/x86_64 (`otool -L` + `--version` smoke-run), SHA256SUMS, `actions/attest-build-provenance@v4`, draft-then-publish immutable GitHub Release, optional `HOMEBREW_TAP_GITHUB_TOKEN`-gated `update-homebrew-tap` job
@@ -23,19 +23,19 @@ src/
   lib.rs                    # #![forbid(unsafe_code)]; internal-only library target
   main.rs                   # Thin entrypoint: clap parse, stderr tracing init, SIGINT/SIGTERM teardown, exit codes
   types.rs                  # Validated newtypes & enums (incl. M1B `TriggerMode`, `BreakerScope`, `AttemptStatus`)
-  error.rs                  # exit_code constants, ValidationError (incl. `RemoteWriteRequiresCi`, `ToneInstructionsTooLong`, `UnsupportedCodeRabbitSchemaVersion`, `ConfigConflictsWithSyncTarget`), ConfigError, GitHubError (sanitized, auth->5), StateError (incl. `Conflict`, `GitHub`), SyncError (3.1–3.2; 2/3/4/1, sanitized), EngineError (01 §6, sanitized)
+  error.rs                  # exit_code constants, ValidationError (incl. `RemoteWriteRequiresCi`, `InvalidActionRepo`, `InvalidActionRef`, `ToneInstructionsTooLong`, `UnsupportedCodeRabbitSchemaVersion`, `ConfigConflictsWithSyncTarget`), ConfigError, GitHubError (sanitized, auth->5), StateError (incl. `Conflict`, `GitHub`), SyncError (3.1–3.2; 2/3/4/1, sanitized), EngineError (01 §6, sanitized)
   clock.rs                  # Clock trait & SystemClock
   env.rs                    # EnvLookup trait (get + vars_with_prefix) & OsEnv
   duration.rs               # (1B.2, moved shared) Linear ASCII human-duration parser (no chrono/regex, cue preference, 24h clamp)
   quota.rs                  # Shared UTC rolling 1h/7d, retry-after clamping, & monthly reset_day quota math (checked arithmetic)
   compiler/
     mod.rs                  # (3.1–3.2) VendorConfigKind, vendor_config_kind, Claude local-profile detection, collect_vendor_config_kinds, PlannedTarget/SyncPlan/SyncApplyOptions/SyncReport/SyncDryRunReport/SyncCheckReport, plan_sync/diff_sync/apply_sync/check_sync
-    emitters.rs             # (3.2) Deterministic per-vendor renderers (`.coderabbit.yaml`, `.greptile/config.json`, `cubic.yaml`, `.sourcery.yaml`, `REVIEW.md`), post-merge `tone_instructions <= 250` check, and `similar` `unified_diff`
+    emitters.rs             # (3.2) Deterministic per-vendor renderers (`.coderabbit.yaml` v2/v3, `.greptile/config.json`, `cubic.yaml`, `.sourcery.yaml`, `REVIEW.md`), post-merge `tone_instructions <= 250` check, and `similar` `unified_diff`
     merge.rs                # (3.1) Recursive deep-merge (BTreeMap-backed serde_json objects; scalars/arrays replace), rule ID validation, kebab-case slugifier & two-pass `-2`/`-3` suffixing (<= 63 chars)
     lockfile.rs             # (3.1–3.2) `.secondchair/sync.lock` (schema v1, SHA-256, strict path validation, symlink & containment guard, shared `pub(crate)` read-only `canonicalize_repo_root`/`inspect_rel_path_readonly`/`TargetFileState` helpers reused by `run --instructions`, pre-flight hash check & `preflight_apply_targets`, `diff_targets`, create_new backups, staged 0644 atomic writes, manifest-last, prune, read-only check_targets)
   config/
     mod.rs                  # UserConfig, LocalProfileConfig, RepoConfig ([local], [state], [routing], [triggers.{dispatch,vendor_native}], [[providers]], [review], [[review.rules]], [sync], [overrides]), resolve_local_profiles, Engine/GitHub builders
-    validate.rs             # Cross-field validation, NonZeroU32 cap upper bounds, FORBIDDEN_SHELLS, `sync.coderabbit_schema_version == 2`, RepoConfig validation delegating to shared builders
+    validate.rs             # Cross-field validation, NonZeroU32 cap upper bounds, FORBIDDEN_SHELLS, `sync.coderabbit_schema_version` in `{2, 3}`, RepoConfig validation delegating to shared builders
     detect.rs               # (1B.5) Read-only v0.1 native auto-review detector (line/key scan for `.coderabbit.yaml`, `serde_json` for `.greptile/config.json` & legacy `greptile.json`, symlink refusal, 1 MiB cap)
   github/
     mod.rs                  # Normalized GitHub REST DTOs (incl. `GhPullRequest`, `GhAuthenticatedUser`), `GitHubReadClient`/`GitHubWriteClient` traits, strict `secondchair:v1` markers & trusted selection
@@ -63,7 +63,7 @@ src/
   cli/
     mod.rs                  # clap CLI (`run`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`, `sync`), backend/CI matrix guards, default `--base` resolution, `#[cfg(any(test, feature = "test-support"))]` loopback override entrypoint
     output.rs               # Uniform `--json` envelope (schema_version = 1) & human formatters for local/remote/init/sync reports
-    init.rs                 # (1B.5/3.2) `secondchair init` starter `.secondchair.toml` (or preserved `--config`), rendered `.github/workflows/secondchair.yml`, and `sync` hook when `sync.enabled` (staged 0644, pre-flight + backup/rollback, symlink/overwrite refusal exit `3`)
+    init.rs                 # (1B.5/3.2) `secondchair init` starter `.secondchair.toml` (or preserved `--config`), rendered `.github/workflows/secondchair.yml` (defaults to `eshaffer321/secondchair@v<pkg-version>`, overridable via `--action-repo`/`--action-ref`), and `sync` hook when `sync.enabled` (staged 0644, pre-flight + backup/rollback, symlink/overwrite refusal exit `3`)
 tests/
   local_state.rs            # Multi-process locking, unlocked sleep, and dead-PID orphan sweep tests
   local_adapters.rs         # Subprocess allowlist, placeholders, git_diff, NDJSON, 10 MiB cap, timeout/cancel killpg, run_local, consolidated 1B.2 manifest contract test

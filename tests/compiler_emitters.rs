@@ -10,8 +10,9 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use secondchair::clock::Clock;
 use secondchair::compiler::emitters::{
-    CLAUDE_HEADER, CODERABBIT_CONCISE_TONE_INSTRUCTIONS, CODERABBIT_HEADER, CUBIC_HEADER,
-    MAX_CODERABBIT_TONE_INSTRUCTIONS_CHARS, SOURCERY_HEADER, emit_vendor, unified_diff,
+    CLAUDE_HEADER, CODERABBIT_CONCISE_TONE_INSTRUCTIONS, CODERABBIT_HEADER, CODERABBIT_V3_HEADER,
+    CUBIC_HEADER, MAX_CODERABBIT_TONE_INSTRUCTIONS_CHARS, SOURCERY_HEADER, emit_vendor,
+    unified_diff,
 };
 use secondchair::compiler::lockfile::SYNC_LOCK_RELATIVE_PATH;
 use secondchair::compiler::{
@@ -419,8 +420,8 @@ kind = "coderabbit"
     .unwrap();
     assert!(plan_sync(dir.path(), &non_str, &[]).is_ok());
 
-    // `sync.coderabbit_schema_version != 2` fails validation (exit 2) on load and in `emit_vendor`.
-    for bad_ver in [0u32, 1, 3, 99] {
+    // `sync.coderabbit_schema_version` outside `{2, 3}` fails validation (exit 2) on load and in `emit_vendor`.
+    for bad_ver in [0u32, 1, 4, 99] {
         let err = RepoConfig::from_toml_str(&format!(
             "schema_version = 1\n[sync]\ncoderabbit_schema_version = {bad_ver}\n"
         ))
@@ -430,7 +431,7 @@ kind = "coderabbit"
             err,
             ConfigError::Validation(ValidationError::UnsupportedCodeRabbitSchemaVersion {
                 found,
-                expected: 2,
+                expected: "2 or 3",
             }) if found == bad_ver
         ));
     }
@@ -444,10 +445,118 @@ kind = "coderabbit"
         Err(SyncError::Validation(
             ValidationError::UnsupportedCodeRabbitSchemaVersion {
                 found: 1,
-                expected: 2
+                expected: "2 or 3"
             }
         ))
     ));
+}
+
+#[test]
+fn coderabbit_v3_emitter_matches_schema_v3_contract() {
+    let dir = tempdir().unwrap();
+
+    let cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+
+[review]
+language = "en-US"
+verbosity = "concise"
+ignore = ["dist/**", "!generated/**"]
+instructions = "Focus on concurrency hazards."
+
+[[review.rules]]
+id = "no-drops"
+name = "No drops"
+paths = ["**/*.sql"]
+instruction = "Flag DROP TABLE."
+severity = "high"
+
+[triggers.vendor_native]
+auto_review = false
+incremental = true
+drafts = true
+
+[sync]
+coderabbit_schema_version = 3
+
+[overrides.coderabbit]
+inheritance = false
+
+[overrides.coderabbit.reviews.behavior.code_guidelines]
+enabled = true
+filePatterns = ["**/AGENTS.md"]
+
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#,
+    )
+    .unwrap();
+
+    let emitted = emit_vendor(
+        VendorConfigKind::CodeRabbit,
+        dir.path(),
+        &cfg,
+        &["no-drops".to_owned()],
+    )
+    .unwrap();
+    let cr = &emitted.contents;
+    assert!(cr.starts_with(CODERABBIT_V3_HEADER));
+    assert!(cr.contains("version: 3\n"));
+    assert!(cr.contains("language: en-US\n"));
+    assert!(cr.contains("inheritance: false\n"));
+    assert!(cr.contains("    incremental_review: true\n"));
+    assert!(cr.contains("    drafts: true\n"));
+    assert!(cr.contains("    enabled: false\n"));
+    assert!(!cr.contains("auto_incremental_review"));
+    assert!(cr.contains("  behavior:\n"));
+    assert!(cr.contains("    profile: chill\n"));
+    assert!(cr.contains("    path_filters:\n"));
+    assert!(cr.contains("      - \"!dist/**\"\n"));
+    assert!(cr.contains("      - \"!generated/**\"\n"));
+    assert!(cr.contains("    code_guidelines:\n"));
+    assert!(cr.contains("      filePatterns:\n"));
+    assert!(cr.contains("        - \"**/AGENTS.md\"\n"));
+    assert!(cr.contains("fun:\n"));
+    assert!(cr.contains(&format!(
+        "  tone_instructions: {CODERABBIT_CONCISE_TONE_INSTRUCTIONS}\n"
+    )));
+    assert!(!cr.contains("path_instructions"));
+    assert!(
+        emitted
+            .warnings
+            .iter()
+            .any(|w| w.contains("review.ignore[1]"))
+    );
+    assert!(
+        emitted
+            .warnings
+            .iter()
+            .any(|w| w.contains("review.instructions"))
+    );
+    assert!(
+        emitted
+            .warnings
+            .iter()
+            .any(|w| w.contains("review rule `no-drops`"))
+    );
+
+    // Post-merge v3 `fun.tone_instructions` length > 250 fails without leaking text.
+    let too_long = "x".repeat(MAX_CODERABBIT_TONE_INSTRUCTIONS_CHARS + 1);
+    let long_cfg = RepoConfig::from_toml_str(&format!(
+        "schema_version = 1\n[sync]\ncoderabbit_schema_version = 3\n[overrides.coderabbit.fun]\ntone_instructions = \"{too_long}\"\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n"
+    ))
+    .unwrap();
+    let err = emit_vendor(VendorConfigKind::CodeRabbit, dir.path(), &long_cfg, &[]).unwrap_err();
+    assert!(matches!(
+        err,
+        SyncError::Validation(ValidationError::ToneInstructionsTooLong {
+            chars: 251,
+            max: MAX_CODERABBIT_TONE_INSTRUCTIONS_CHARS,
+        })
+    ));
+    assert!(!err.to_string().contains(&too_long));
 }
 
 #[test]
