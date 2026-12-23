@@ -1016,14 +1016,18 @@ fn write_reconcile_outcome_line<W: Write>(
                 "  cascade -> unconfirmed on `{}` (attempt {})",
                 receipt.provider, receipt.attempt
             )?,
-            DispatchReport::AllExhausted { notified, .. } => {
+            DispatchReport::AllExhausted {
+                notified, skipped, ..
+            } => {
                 writeln!(out, "  cascade -> all exhausted (notified={notified})")?;
+                write_skipped_providers(out, skipped)?;
             }
             DispatchReport::DryRunSelected { provider, .. } => {
                 writeln!(out, "  cascade -> dry-run selected `{provider}`")?;
             }
-            DispatchReport::DryRunAllExhausted { .. } => {
+            DispatchReport::DryRunAllExhausted { skipped } => {
                 writeln!(out, "  cascade -> dry-run all exhausted")?;
+                write_skipped_providers(out, skipped)?;
             }
             DispatchReport::Skipped { reason, .. } => {
                 writeln!(out, "  cascade -> skipped ({reason})")?;
