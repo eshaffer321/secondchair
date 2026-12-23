@@ -221,7 +221,9 @@ fn match_rate_limit_comment(
             ));
         }
         if let Some(retry_after) = parse_structured_rate_limit_comment(&comment.body) {
-            return Some((comment_signal_timestamp(comment), retry_after));
+            let edited_sec =
+                floor_second(comment.updated_at).max(comment_signal_timestamp(comment));
+            return Some((edited_sec, retry_after));
         }
         return None;
     }
@@ -363,19 +365,41 @@ impl PrAdapter for CodeRabbitAdapter {
         }
 
         if let Some(page) = &evidence.issue_comments {
+            let captured_sec = floor_second(evidence.captured_at);
             for comment in &page.items {
                 if let Some((timestamp, retry_after)) =
                     match_rate_limit_comment(comment, receipt, &self.config.bot_login)
                 {
+                    let verdict = match retry_after {
+                        None => ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                            retry_after: None,
+                            scope: LimitScope::RollingWindow,
+                            reason: "review_rate_limited".to_owned(),
+                        }),
+                        Some(wait) => {
+                            let elapsed = (captured_sec - timestamp)
+                                .to_std()
+                                .unwrap_or(Duration::ZERO);
+                            if wait > elapsed {
+                                ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                                    retry_after: Some(wait - elapsed),
+                                    scope: LimitScope::RollingWindow,
+                                    reason: "review_rate_limited".to_owned(),
+                                })
+                            } else {
+                                // Delayed reconcile crossed the advertised reset:
+                                // cascade without tripping a fallback cooldown.
+                                ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
+                                    reason: "review_rate_limited".to_owned(),
+                                })
+                            }
+                        }
+                    };
                     signals.push(RankedSignal {
                         source: SignalSource::IssueComment,
                         id: comment.id,
                         timestamp: Some(timestamp),
-                        verdict: ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                            retry_after,
-                            scope: LimitScope::RollingWindow,
-                            reason: "review_rate_limited".to_owned(),
-                        }),
+                        verdict,
                     });
                 }
             }
@@ -1161,11 +1185,25 @@ mod tests {
             .unwrap()
             .items
             .push(live_comment.clone());
+        // Exact PR #17 replay: created_at (23:04:32Z) < dispatched_at (23:04:44Z)
+        // < updated_at (23:04:51Z), captured_at (23:15:00Z) => 12m - 10m09s = 111s remaining.
         assert_eq!(
             adapter.probe(&receipt, &ev),
             ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                retry_after: Some(Duration::from_secs(720)),
+                retry_after: Some(Duration::from_secs(111)),
                 scope: LimitScope::RollingWindow,
+                reason: "review_rate_limited".to_owned(),
+            })
+        );
+
+        // Delayed reconcile past the advertised reset (23:16:51Z) cascades as
+        // Ineligible instead of installing a fresh fallback cooldown.
+        let late_capture = Utc.with_ymd_and_hms(2026, 12, 22, 23, 20, 0).unwrap();
+        let mut ev_late = ev.clone();
+        ev_late.captured_at = late_capture;
+        assert_eq!(
+            adapter.probe(&receipt, &ev_late),
+            ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
                 reason: "review_rate_limited".to_owned(),
             })
         );
@@ -1224,10 +1262,12 @@ mod tests {
         assert_eq!(adapter.probe(&receipt, &ev_echo), ProbeVerdict::Waiting);
 
         // Newly posted structured comment (created_at >= dispatched_at) matches
-        // even without a Run configuration commit block.
+        // even without a Run configuration commit block, and uses updated_at when
+        // edited after creation (23:05:10Z -> 23:15:00Z = 590s elapsed; 8m expired -> Ineligible).
+        // With capture at 23:06:00Z (50s elapsed), 480s - 50s = 430s remain.
         let mut compact_new = live_comment.clone();
         compact_new.created_at = Utc.with_ymd_and_hms(2026, 12, 22, 23, 5, 0).unwrap();
-        compact_new.updated_at = compact_new.created_at;
+        compact_new.updated_at = Utc.with_ymd_and_hms(2026, 12, 22, 23, 5, 10).unwrap();
         compact_new.body = concat!(
             "<!-- coderabbit-ai-generated:v1 -->\n",
             "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n\n",
@@ -1237,17 +1277,61 @@ mod tests {
             "> **Next included review available in 8 minutes.**\n",
         )
         .to_owned();
-        let mut ev_new = empty_evidence(sha_pr17, captured_at);
+        let mut ev_new = empty_evidence(
+            sha_pr17.clone(),
+            Utc.with_ymd_and_hms(2026, 12, 22, 23, 6, 0).unwrap(),
+        );
         ev_new
+            .issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(compact_new.clone());
+        assert_eq!(
+            adapter.probe(&receipt, &ev_new),
+            ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                retry_after: Some(Duration::from_secs(430)),
+                scope: LimitScope::RollingWindow,
+                reason: "review_rate_limited".to_owned(),
+            })
+        );
+
+        // Post-dispatch placeholder edited after a skipped check run beats the
+        // earlier NoOp check because the alert is timestamped at updated_at.
+        let mut ev_edited_after_check = empty_evidence(
+            sha_pr17.clone(),
+            Utc.with_ymd_and_hms(2026, 12, 22, 23, 6, 0).unwrap(),
+        );
+        ev_edited_after_check
+            .check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(GhCheckRun {
+                id: 101,
+                name: "CodeRabbit".to_owned(),
+                head_sha: sha_pr17,
+                status: "completed".to_owned(),
+                conclusion: Some("skipped".to_owned()),
+                started_at: Some(Utc.with_ymd_and_hms(2026, 12, 22, 23, 5, 0).unwrap()),
+                completed_at: Some(Utc.with_ymd_and_hms(2026, 12, 22, 23, 5, 5).unwrap()),
+                output_title: Some("Review skipped: automatic reviews are disabled".to_owned()),
+                output_summary: None,
+                app: Some(GhApp {
+                    id: 347_564,
+                    slug: "coderabbitai".to_owned(),
+                }),
+            });
+        ev_edited_after_check
             .issue_comments
             .as_mut()
             .unwrap()
             .items
             .push(compact_new);
         assert_eq!(
-            adapter.probe(&receipt, &ev_new),
+            adapter.probe(&receipt, &ev_edited_after_check),
             ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                retry_after: Some(Duration::from_secs(480)),
+                retry_after: Some(Duration::from_secs(430)),
                 scope: LimitScope::RollingWindow,
                 reason: "review_rate_limited".to_owned(),
             })

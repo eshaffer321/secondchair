@@ -86,6 +86,7 @@ const ALLOWLISTED_INELIGIBLE_REASONS: &[&str] = &[
     "AUTHOR_NOT_COVERED",
     "OPEN_SOURCE_LINE_LIMIT_EXCEEDED",
     "OPEN_SOURCE_LIMIT_REACHED",
+    "review_rate_limited",
 ];
 
 const ALLOWLISTED_TRANSIENT_REASONS: &[&str] = &[
