@@ -102,6 +102,20 @@ Because local subprocesses run in their own Unix process group (`process_group(0
 9. **Internal library API:** `src/lib.rs` exists for internal modularity and integration tests; do not treat it as a stable public Rust API until `1.0`.
 10. **Lockfile:** Keep `Cargo.lock` committed. Keep `publish = false` and do not add a license or enable publishing without explicit direction.
 
+## Release Process
+
+Releases are tag-driven via `.github/workflows/release.yml` (never published to crates.io; `Cargo.toml` keeps `publish = false`):
+
+1. **Prepare version bump on `main`:** Update `[package].version` in `Cargo.toml`, refresh `Cargo.lock`, and document the release in `CHANGELOG.md`. Merge to `main`.
+2. **Tag and push:** Push a matching SemVer tag `v<version>` (e.g., `v0.1.0-alpha.6`) pointing to the release commit on `main`. `release.yml` fails if the tag does not exactly match `v${Cargo.toml version}`.
+3. **Automated build & publish (`release.yml`):**
+   - `build` compiles and verifies 4 tarballs: static Linux `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` (`ldd` static check) and native macOS `aarch64-apple-darwin` / `x86_64-apple-darwin` (`otool -L` system-only check + `--version` smoke-run).
+   - `publish` generates `SHA256SUMS`, runs `actions/attest-build-provenance@v4`, creates a draft GitHub Release (`--prerelease` when the tag contains `-`), uploads all 4 tarballs + `SHA256SUMS`, and publishes it (`--draft=false`).
+4. **Homebrew tap (`eshaffer321/homebrew-tap`):**
+   - The `update-homebrew-tap` job automatically regenerates `Formula/secondchair.rb` (with all 4 URLs/SHA-256s and a SemVer no-downgrade guard) **only when** the repository secret `HOMEBREW_TAP_GITHUB_TOKEN` (a fine-grained PAT with `Contents: Read and write` on `eshaffer321/homebrew-tap`) is configured.
+   - If `HOMEBREW_TAP_GITHUB_TOKEN` is unset, the job logs a notice and skips cleanly—do not assume the tap was updated without checking the `update-homebrew-tap` job logs (or `gh secret list`).
+5. **Post-release dogfood action pin:** After the release publishes, bump the pinned 40-char release commit SHA in `.github/workflows/secondchair.yml` (`uses: eshaffer321/secondchair@<release-commit-sha>`) in a small follow-up PR if this repo's own workflow should run the new release.
+
 ## Verification Commands
 
 Run these after every change:
