@@ -3440,6 +3440,96 @@ fn run_cascade_never_forwards_fresh_or_instructions_to_command_and_warns() {
 
 #[cfg(unix)]
 #[test]
+fn run_multi_hop_fallback_warning_names_all_attempted_non_coderabbit_profiles() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    let state_file = dir.path().join("state").join("local-state.json");
+    let cmd1_argv_log = dir.path().join("cmd1-argv.log");
+    let cmd2_argv_log = dir.path().join("cmd2-argv.log");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo, &home, "main");
+
+    let cr_stub = write_script(
+        dir.path(),
+        "cr-rl",
+        "echo 'Error: Review rate limited' >&2\nexit 1",
+    );
+    let cmd1_stub = write_script(
+        dir.path(),
+        "cmd1-fail",
+        &format!(
+            ": > {}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {}; done\necho 'cli too old' >&2\nexit 2",
+            sh_quote(&cmd1_argv_log),
+            sh_quote(&cmd1_argv_log),
+        ),
+    );
+    let cmd2_stub = write_script(
+        dir.path(),
+        "cmd2-ok",
+        &format!(
+            ": > {}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {}; done\necho cmd2-review-ok",
+            sh_quote(&cmd2_argv_log),
+            sh_quote(&cmd2_argv_log),
+        ),
+    );
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"cr\", \"greptile-cli\", \"codex\"]\n\n[profiles.cr]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\nargv = [{}, \"review\", \"--agent\", \"--base\", \"{{base}}\"]\n\n[profiles.greptile-cli]\nkind = \"command\"\nbucket = \"greptile-cli\"\nargv = [{}, \"--base\", \"{{base}}\"]\n\n[profiles.codex]\nkind = \"command\"\nbucket = \"codex-cli\"\nargv = [{}, \"--base\", \"{{base}}\"]\n",
+            toml_path(&cr_stub),
+            toml_path(&cmd1_stub),
+            toml_path(&cmd2_stub),
+        ),
+    )
+    .unwrap();
+
+    let out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--fresh",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&out), 0);
+    let env = parse_envelope(&out);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["data"]["action"], "completed");
+    assert_eq!(env["data"]["profile"], "codex");
+    assert_eq!(
+        env["warnings"],
+        serde_json::json!([
+            "fell back to non-`coderabbit-cli` profiles `greptile-cli`, `codex`; ignored `--fresh`"
+        ])
+    );
+
+    let cmd1_args: Vec<String> = fs::read_to_string(&cmd1_argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let cmd2_args: Vec<String> = fs::read_to_string(&cmd2_argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(cmd1_args, vec!["--base", "main"]);
+    assert_eq!(cmd2_args, vec!["--base", "main"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn run_instructions_validation_and_symlinks_fail_before_spawn_or_state_mutation() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");

@@ -1254,18 +1254,15 @@ async fn execute_run(
         stderr.clear();
     }
 
-    if has_runtime_flags
-        && let Some(fallback_profile) = fallback_profile_for_report(&report, &profile_kinds)
-    {
-        let flags = match (args.fresh, !args.instructions.is_empty()) {
-            (true, true) => "`--fresh` and `--instructions`",
-            (true, false) => "`--fresh`",
-            (false, true) => "`--instructions`",
-            (false, false) => unreachable!(),
-        };
-        warnings.push(format!(
-            "fell back to non-`coderabbit-cli` profile `{fallback_profile}`; ignored {flags}"
-        ));
+    if has_runtime_flags {
+        let fallback_profiles = fallback_profiles_for_report(&report, &profile_kinds);
+        if let Some(warning) = format_fallback_runtime_flags_warning(
+            &fallback_profiles,
+            args.fresh,
+            !args.instructions.is_empty(),
+        ) {
+            warnings.push(warning);
+        }
     }
 
     Ok(CommandExecution {
@@ -1363,30 +1360,73 @@ fn canonical_relative_posix(canonical_root: &Path, canonical_path: &Path) -> Opt
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-fn fallback_profile_for_report<'a>(
+fn fallback_profiles_for_report<'a>(
     report: &'a LocalRunReport,
     profile_kinds: &BTreeMap<ProviderName, ProviderKind>,
-) -> Option<&'a ProviderName> {
+) -> Vec<&'a ProviderName> {
     let is_fallback =
         |profile: &ProviderName| profile_kinds.get(profile) != Some(&ProviderKind::CodeRabbitCli);
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push_if_fallback = |profile: &'a ProviderName| {
+        if is_fallback(profile) && seen.insert(profile) {
+            out.push(profile);
+        }
+    };
+
     match report {
         LocalRunReport::Completed {
             profile, attempts, ..
         }
         | LocalRunReport::GateFailed {
             profile, attempts, ..
-        } => attempts
-            .iter()
-            .map(|a| &a.profile)
-            .find(|p| is_fallback(p))
-            .or_else(|| is_fallback(profile).then_some(profile)),
-        LocalRunReport::DryRunSelected { profile, .. } => is_fallback(profile).then_some(profile),
+        } => {
+            for attempt in attempts {
+                push_if_fallback(&attempt.profile);
+            }
+            push_if_fallback(profile);
+        }
+        LocalRunReport::DryRunSelected { profile, .. } => {
+            push_if_fallback(profile);
+        }
         LocalRunReport::AllExhausted { attempts, .. }
         | LocalRunReport::AllFailed { attempts, .. } => {
-            attempts.iter().map(|a| &a.profile).find(|p| is_fallback(p))
+            for attempt in attempts {
+                push_if_fallback(&attempt.profile);
+            }
         }
-        LocalRunReport::DryRunAllExhausted { .. } => None,
+        LocalRunReport::DryRunAllExhausted { .. } => {}
     }
+    out
+}
+
+fn format_fallback_runtime_flags_warning(
+    profiles: &[&ProviderName],
+    fresh: bool,
+    has_instructions: bool,
+) -> Option<String> {
+    if profiles.is_empty() || (!fresh && !has_instructions) {
+        return None;
+    }
+    let flags = match (fresh, has_instructions) {
+        (true, true) => "`--fresh` and `--instructions`",
+        (true, false) => "`--fresh`",
+        (false, true) => "`--instructions`",
+        (false, false) => unreachable!(),
+    };
+    let joined = profiles
+        .iter()
+        .map(|profile| format!("`{profile}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if profiles.len() == 1 {
+        "profile"
+    } else {
+        "profiles"
+    };
+    Some(format!(
+        "fell back to non-`coderabbit-cli` {noun} {joined}; ignored {flags}"
+    ))
 }
 
 async fn execute_status(
@@ -2716,26 +2756,41 @@ mod tests {
     }
 
     #[test]
-    fn fallback_profile_for_report_checks_earlier_attempts_on_completed_and_gate_failed() {
+    fn fallback_profiles_for_report_collects_all_non_coderabbit_attempts_in_order() {
         use crate::local::{LocalAttemptOutcome, LocalAttemptRecord};
 
         let cr = ProviderName::try_from("cr").unwrap();
         let cr_backup = ProviderName::try_from("cr-backup").unwrap();
         let cmd = ProviderName::try_from("cmd").unwrap();
+        let cmd_backup = ProviderName::try_from("cmd-backup").unwrap();
         let b_cr = BucketId::try_from("cr").unwrap();
         let b_cr_backup = BucketId::try_from("cr-backup").unwrap();
         let b_cmd = BucketId::try_from("cmd").unwrap();
+        let b_cmd_backup = BucketId::try_from("cmd-backup").unwrap();
 
         let kinds = BTreeMap::from([
             (cr.clone(), ProviderKind::CodeRabbitCli),
             (cr_backup.clone(), ProviderKind::CodeRabbitCli),
             (cmd.clone(), ProviderKind::Command),
+            (cmd_backup.clone(), ProviderKind::Command),
         ]);
         let failed_cmd_attempt = LocalAttemptRecord {
             profile: cmd.clone(),
             bucket: b_cmd.clone(),
             outcome: LocalAttemptOutcome::FailedTransient {
                 reason: "boom".to_owned(),
+                has_partial_stdout: false,
+                partial_stdout: None,
+                partial_stdout_truncated: false,
+                stderr: None,
+                stderr_truncated: false,
+            },
+        };
+        let failed_cmd_backup_attempt = LocalAttemptRecord {
+            profile: cmd_backup.clone(),
+            bucket: b_cmd_backup.clone(),
+            outcome: LocalAttemptOutcome::FailedTransient {
+                reason: "boom2".to_owned(),
                 has_partial_stdout: false,
                 partial_stdout: None,
                 partial_stdout_truncated: false,
@@ -2753,7 +2808,18 @@ mod tests {
                 review_skipped: false,
             },
         };
+        let ok_cmd_backup_attempt = LocalAttemptRecord {
+            profile: cmd_backup.clone(),
+            bucket: b_cmd_backup.clone(),
+            outcome: LocalAttemptOutcome::Completed {
+                exit_code: 0,
+                duration_ms: 10,
+                reused: false,
+                review_skipped: false,
+            },
+        };
 
+        // Earlier non-CR attempt before a CR backup succeeds still surfaces.
         let completed_after_cmd = LocalRunReport::Completed {
             profile: cr_backup.clone(),
             bucket: b_cr_backup.clone(),
@@ -2767,8 +2833,26 @@ mod tests {
             attempts: vec![failed_cmd_attempt.clone(), ok_backup_attempt],
         };
         assert_eq!(
-            fallback_profile_for_report(&completed_after_cmd, &kinds),
-            Some(&cmd)
+            fallback_profiles_for_report(&completed_after_cmd, &kinds),
+            vec![&cmd]
+        );
+
+        // Multi-hop fallback across two non-CR profiles preserves both in order without duplicates.
+        let completed_after_two_fallbacks = LocalRunReport::Completed {
+            profile: cmd_backup.clone(),
+            bucket: b_cmd_backup.clone(),
+            exit_code: 0,
+            duration_ms: 10,
+            reused: false,
+            review_skipped: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            skipped: vec![],
+            attempts: vec![failed_cmd_attempt.clone(), ok_cmd_backup_attempt],
+        };
+        assert_eq!(
+            fallback_profiles_for_report(&completed_after_two_fallbacks, &kinds),
+            vec![&cmd, &cmd_backup]
         );
 
         let gate_failed_after_cmd = LocalRunReport::GateFailed {
@@ -2779,12 +2863,54 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             skipped: vec![],
-            attempts: vec![failed_cmd_attempt],
+            attempts: vec![failed_cmd_attempt.clone()],
         };
         assert_eq!(
-            fallback_profile_for_report(&gate_failed_after_cmd, &kinds),
-            Some(&cmd)
+            fallback_profiles_for_report(&gate_failed_after_cmd, &kinds),
+            vec![&cmd]
         );
+
+        // Synthetic report where winning non-CR profile isn't listed in `attempts` still appends it.
+        let gate_failed_missing_attempt = LocalRunReport::GateFailed {
+            profile: cmd_backup.clone(),
+            bucket: b_cmd_backup,
+            exit_code: 2,
+            duration_ms: 5,
+            stdout: String::new(),
+            stderr: String::new(),
+            skipped: vec![],
+            attempts: vec![failed_cmd_attempt.clone()],
+        };
+        assert_eq!(
+            fallback_profiles_for_report(&gate_failed_missing_attempt, &kinds),
+            vec![&cmd, &cmd_backup]
+        );
+
+        let all_failed = LocalRunReport::AllFailed {
+            skipped: vec![],
+            attempts: vec![failed_cmd_attempt, failed_cmd_backup_attempt],
+        };
+        assert_eq!(
+            fallback_profiles_for_report(&all_failed, &kinds),
+            vec![&cmd, &cmd_backup]
+        );
+
+        let dry_run_cmd = LocalRunReport::DryRunSelected {
+            profile: cmd.clone(),
+            bucket: b_cmd,
+            skipped: vec![],
+        };
+        assert_eq!(
+            fallback_profiles_for_report(&dry_run_cmd, &kinds),
+            vec![&cmd]
+        );
+
+        let dry_run_cr = LocalRunReport::DryRunSelected {
+            profile: cr.clone(),
+            bucket: b_cr.clone(),
+            skipped: vec![],
+        };
+        assert!(fallback_profiles_for_report(&dry_run_cr, &kinds).is_empty());
 
         let cr_only = LocalRunReport::Completed {
             profile: cr.clone(),
@@ -2807,7 +2933,33 @@ mod tests {
                 },
             }],
         };
-        assert_eq!(fallback_profile_for_report(&cr_only, &kinds), None);
+        assert!(fallback_profiles_for_report(&cr_only, &kinds).is_empty());
+
+        // Warning formatter: singular vs plural and flag combinations.
+        assert_eq!(
+            format_fallback_runtime_flags_warning(&[], true, false),
+            None
+        );
+        assert_eq!(
+            format_fallback_runtime_flags_warning(&[&cmd], false, false),
+            None
+        );
+        assert_eq!(
+            format_fallback_runtime_flags_warning(&[&cmd], true, false).as_deref(),
+            Some("fell back to non-`coderabbit-cli` profile `cmd`; ignored `--fresh`")
+        );
+        assert_eq!(
+            format_fallback_runtime_flags_warning(&[&cmd, &cmd_backup], true, false).as_deref(),
+            Some(
+                "fell back to non-`coderabbit-cli` profiles `cmd`, `cmd-backup`; ignored `--fresh`"
+            )
+        );
+        assert_eq!(
+            format_fallback_runtime_flags_warning(&[&cmd, &cmd_backup], true, true).as_deref(),
+            Some(
+                "fell back to non-`coderabbit-cli` profiles `cmd`, `cmd-backup`; ignored `--fresh` and `--instructions`"
+            )
+        );
     }
 
     #[test]
