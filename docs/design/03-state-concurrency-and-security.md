@@ -196,7 +196,7 @@ pub struct AttemptLedgerEntry {
 * Uses `github_write` (`SECONDCHAIR_GITHUB_TOKEN`).
 * `load()`: `GET /repos/{owner}/{repo}/actions/variables/{name}`. `404` → empty state (`revision = 0`).
 * `save()`: tracks existence via internal `AtomicBool`. Missing → `POST /actions/variables` (`201`; `409`/`422` → `StateError::Conflict`, never falls through to `PATCH`). Existing → `PATCH /actions/variables/{name}` (`204`; `404` → retry once with `POST`).
-* `vars.<VARIABLE_NAME>` is **never** read by `GithubActionsVarStore`; it is used strictly as a billing skip-gate in the starter workflow's `schedule` `if:` expression.
+* `vars.<VARIABLE_NAME>` is **never** read by `GithubActionsVarStore`; it is used strictly as a billing skip-gate in the starter workflow's `schedule` and `issue_comment` `edited` `if:` expressions.
 
 ## 4. `48 KB` Size Budget & 4-Step Compaction (`src/pr/compact.rs`)
 

@@ -912,6 +912,32 @@ fn action_yml_structure_and_init_input_contract() {
         );
     }
 
+    // Verify both `init` and the dogfood workflow listen to `issue_comment` `edited`
+    // with bot-self-edit and active-pending-dispatch guards.
+    let dogfood_wf =
+        fs::read_to_string(repo_root().join(".github/workflows/secondchair.yml")).unwrap();
+    for (label, wf) in [
+        ("init(starter)", &starter_wf),
+        ("secondchair.yml", &dogfood_wf),
+    ] {
+        assert!(
+            wf.contains("  issue_comment:\n    types: [created, edited]\n"),
+            "{label}: missing `issue_comment: types: [created, edited]`"
+        );
+        assert!(
+            wf.contains("github.event.action == 'edited'")
+                && wf.contains("github.event.sender.type == 'Bot'")
+                && wf.contains("github.event.sender.login == github.event.comment.user.login"),
+            "{label}: missing bot-self-edit sender guard on `issue_comment` `edited`"
+        );
+        assert_eq!(
+            wf.matches("!contains(vars.SECONDCHAIR_STATE, '\"pending_dispatches\":{}')")
+                .count(),
+            2,
+            "{label}: expected pending_dispatches skip-gate on both `issue_comment` `edited` and `schedule`"
+        );
+    }
+
     let steps = parse_action_steps(&action_yaml);
     assert_eq!(steps.len(), 3);
     for step in &steps {
@@ -2542,7 +2568,20 @@ done
                 expect_read_token: true,
             },
             RouteCase {
-                overrides: &[("SC_EVENT_NAME", "issue_comment"), ("SC_PR_NUMBER", "12")],
+                overrides: &[
+                    ("SC_EVENT_NAME", "issue_comment"),
+                    ("SC_EVENT_ACTION", "created"),
+                    ("SC_PR_NUMBER", "12"),
+                ],
+                expected: &["reconcile", "--repo", "acme/widgets", "--pr", "12"],
+                expect_read_token: true,
+            },
+            RouteCase {
+                overrides: &[
+                    ("SC_EVENT_NAME", "issue_comment"),
+                    ("SC_EVENT_ACTION", "edited"),
+                    ("SC_PR_NUMBER", "12"),
+                ],
                 expected: &["reconcile", "--repo", "acme/widgets", "--pr", "12"],
                 expect_read_token: true,
             },

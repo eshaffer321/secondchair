@@ -293,7 +293,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
-    types: [created]
+    types: [created, edited]
   pull_request_review:
     types: [submitted]
   check_run:
@@ -329,8 +329,9 @@ jobs:
   route:
     runs-on: ubuntu-latest
     # `vars.{var_name}` (rendered from `state.variable_name`) is used strictly as a
-    # billing skip-gate on idle `schedule` ticks. Note: GitHub omits variables from `vars`
-    # if combined org+repo variables exceed 256 KB; run `workflow_dispatch` if needed.
+    # billing skip-gate on idle `schedule` ticks and `issue_comment` edits. Note: GitHub
+    # omits variables from `vars` if combined org+repo variables exceed 256 KB; run
+    # `workflow_dispatch` if needed.
     if: >-
       (github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
@@ -339,7 +340,13 @@ jobs:
       (github.event_name == 'issue_comment' &&
         github.event.issue.pull_request != null &&
         github.event.comment.user.type == 'Bot' &&
-        contains(fromJSON({bot_logins_json}), github.event.comment.user.login)) ||
+        contains(fromJSON({bot_logins_json}), github.event.comment.user.login) &&
+        (github.event.action == 'created' ||
+          (github.event.action == 'edited' &&
+            github.event.sender.type == 'Bot' &&
+            github.event.sender.login == github.event.comment.user.login &&
+            vars.{var_name} != '' &&
+            !contains(vars.{var_name}, '"pending_dispatches":{{}}')))) ||
       (github.event_name == 'pull_request_review' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.review.user.type == 'Bot' &&
@@ -1300,8 +1307,17 @@ mod tests {
         assert_eq!(cfg.providers.len(), 2);
 
         let yaml = render_workflow(&cfg);
-        assert!(yaml.contains("vars.SECONDCHAIR_STATE != ''"));
-        assert!(yaml.contains("!contains(vars.SECONDCHAIR_STATE, '\"pending_dispatches\":{}')"));
+        assert!(yaml.contains("  issue_comment:\n    types: [created, edited]\n"));
+        assert_eq!(yaml.matches("vars.SECONDCHAIR_STATE != ''").count(), 2);
+        assert_eq!(
+            yaml.matches("!contains(vars.SECONDCHAIR_STATE, '\"pending_dispatches\":{}')")
+                .count(),
+            2
+        );
+        assert!(yaml.contains("github.event.action == 'created'"));
+        assert!(yaml.contains("github.event.action == 'edited'"));
+        assert!(yaml.contains("github.event.sender.type == 'Bot'"));
+        assert!(yaml.contains("github.event.sender.login == github.event.comment.user.login"));
         assert!(yaml.contains(
             "contains(fromJSON('[\"coderabbitai[bot]\",\"greptile-apps[bot]\"]'), github.event.comment.user.login)"
         ));
@@ -1348,7 +1364,12 @@ api_key_env = "UNUSED_GREPTILE_KEY"
 "#;
         let cfg = RepoConfig::from_toml_str(toml).unwrap();
         let yaml = render_workflow(&cfg);
-        assert!(yaml.contains("vars.CUSTOM_SC_STATE != ''"));
+        assert_eq!(yaml.matches("vars.CUSTOM_SC_STATE != ''").count(), 2);
+        assert_eq!(
+            yaml.matches("!contains(vars.CUSTOM_SC_STATE, '\"pending_dispatches\":{}')")
+                .count(),
+            2
+        );
         assert!(yaml.contains("fromJSON('[\"custom-bot''s[bot]\"]')"));
         assert!(yaml.contains("fromJSON('[\"custom-app\"]')"));
         assert!(!yaml.contains("UNUSED_GREPTILE_KEY"));
