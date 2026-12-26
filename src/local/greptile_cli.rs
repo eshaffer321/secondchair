@@ -233,11 +233,11 @@ pub(crate) fn load_greptile_instructions(
     Ok(Some(GreptileInstructionsPlan::Forward(combined.to_owned())))
 }
 
-/// Strips UTF-8 BOM (`\u{FEFF}`) and Unicode whitespace from both ends to
-/// match Node/JS `String.prototype.trim()` (Rust's `str::trim()` does not treat
-/// `\u{FEFF}` as whitespace).
+/// Strips UTF-8 BOM (`\u{FEFF}`) and JS whitespace from both ends to match
+/// Node/JS `String.prototype.trim()` (Rust's `str::trim()` treats `\u{0085}`
+/// as whitespace while JS does not, and does not treat `\u{FEFF}` as whitespace).
 fn trim_js_like(input: &str) -> &str {
-    input.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+    input.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{FEFF}')
 }
 
 /// Matches `greptile` CLI v4.1.0's control-character check:
@@ -543,10 +543,6 @@ fn parse_greptile_retry_after(
     cleaned_stderr: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<Duration> {
-    if let Some(duration) = parse_human_duration(cleaned_stderr) {
-        return Some(duration);
-    }
-
     let lower = cleaned_stderr.to_ascii_lowercase();
     let needle = "retry after ";
     let mut offset = 0usize;
@@ -571,7 +567,7 @@ fn parse_greptile_retry_after(
         offset = start;
     }
 
-    None
+    parse_human_duration(cleaned_stderr)
 }
 
 #[cfg(test)]
@@ -650,7 +646,7 @@ mod tests {
             GreptileInstructionsPlan::Omitted(GreptileInstructionsOmitReason::Empty)
         );
 
-        // Disallowed control chars (\x07, \x00) -> ControlChars (atomic across multiple files).
+        // Disallowed control chars (\x07, \x00, leading/trailing NEL \u{0085}) -> ControlChars.
         fs::write(repo.join("good.md"), "good rule").unwrap();
         fs::write(repo.join("ctrl.md"), format!("{sentinel}\x07bad")).unwrap();
         assert_eq!(
@@ -658,6 +654,33 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             GreptileInstructionsPlan::Omitted(GreptileInstructionsOmitReason::ControlChars)
+        );
+        fs::write(repo.join("nel.md"), "\u{0085}hello").unwrap();
+        assert_eq!(
+            load_greptile_instructions(repo, &["nel.md".to_owned()])
+                .unwrap()
+                .unwrap(),
+            GreptileInstructionsPlan::Omitted(GreptileInstructionsOmitReason::ControlChars)
+        );
+
+        // `Retry after <HTTP-date>.` takes precedence over incidental durations in prose.
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            parse_greptile_retry_after(
+                "error: 24h limit reached. Retry after Fri, 25 Dec 2026 12:02:00 GMT.",
+                now
+            ),
+            Some(Duration::from_secs(120))
+        );
+        // Past HTTP-date returns None instead of falling back to an incidental duration.
+        assert_eq!(
+            parse_greptile_retry_after(
+                "error: 24h limit reached. Retry after Fri, 25 Dec 2026 11:59:00 GMT.",
+                now
+            ),
+            None
         );
 
         // Invalid UTF-8 -> InvalidUtf8 (atomic across multiple files).
