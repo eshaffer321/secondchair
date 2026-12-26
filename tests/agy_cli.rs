@@ -817,6 +817,7 @@ min_remaining_fraction = 0.25
 
     let run_out = Command::new(env!("CARGO_BIN_EXE_secondchair"))
         .current_dir(&repo)
+        .env_remove("GITHUB_ACTIONS")
         .args([
             "--user-config",
             user_cfg.to_str().unwrap(),
@@ -832,7 +833,8 @@ min_remaining_fraction = 0.25
     assert_eq!(
         run_out.status.code(),
         Some(0),
-        "stderr={}",
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
         String::from_utf8_lossy(&run_out.stderr)
     );
     let run_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
@@ -843,6 +845,7 @@ min_remaining_fraction = 0.25
 
     let status_out = Command::new(env!("CARGO_BIN_EXE_secondchair"))
         .current_dir(&repo)
+        .env_remove("GITHUB_ACTIONS")
         .args([
             "--user-config",
             user_cfg.to_str().unwrap(),
