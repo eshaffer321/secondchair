@@ -4,10 +4,23 @@ All notable changes to `secondchair` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `secondchair` is pre-`1.0`; `src/lib.rs` remains an internal-only crate interface until `1.0.0`.
 
-## [Unreleased] — `v0.1.1` (M2 Live Fixtures)
+## [Unreleased]
 
-### Pending Before Tagging `v0.1.1`
-- Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures (before tagging `v0.1.1`), calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, add `cubic.yaml` native auto-review detection (`reviews.enabled: false`) and the Sourcery dashboard auto-review reminder in `src/config/detect.rs`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
+### Pending
+- Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, add `cubic.yaml` native auto-review detection (`reviews.enabled: false`) and the Sourcery dashboard auto-review reminder in `src/config/detect.rs`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
+
+## [0.2.0] - 2026-12-26
+
+### Added
+- **Dedicated `greptile-cli` local reviewer adapter (PR #32):** Adds first-class `kind = "greptile-cli"` local profiles in trusted `UserConfig` (default `argv = ["greptile", "review", "--agent", "--target-branch", "{base}"]`, default timeout `600s`, redacted `Debug`, `#[serde(deny_unknown_fields)]`), maps `ProviderKind::GreptileCli` to `VendorConfigKind::Greptile` in `secondchair sync`, and wires `greptile-cli` into `secondchair run --instructions <PATH>`:
+  - Forwards validated user-supplied instruction files (excluding `.coderabbit.yaml`) as a single inline `--instructions=<TEXT>` argument spliced before `"--"` (preserving literal `{base}`/`{repo}` placeholders and leading `-` bullets), enforcing an aggregate `128 KiB` read cap, UTF-8 BOM and JS-matching whitespace trimming (preserving `\u{0085}` NEL as a disallowed control char), and `<= 2,000` UTF-16 code units.
+  - Atomically warns and omits `--instructions` (still running Greptile with repo `.greptile/` config) on size/content/read issues while failing closed (exit `3`) on symlink races.
+  - Classifies `greptile` CLI `v4.1.0` exit codes and ANSI-stripped `stderr` (`0` completed, `1`/`4` empty-diff `review_skipped: true`, `429` `Retry after <HTTP-date>.` / `Retry in` → `RollingWindow`, credits/flex/trial exhaustion → `BillingCycle`, auth/billing-gate/repo-setup errors & `2`/`6` → `FailedConfig`, else `FailedTransient`).
+  - Splits `ValidationError::NoCodeRabbitCliProfile` (`--fresh` only) vs. `NoInstructionsCapableProfile` / `GreptileProfileInstructionsConflict`, updates capability-split fallback warnings, moves pure-`chrono` `parse_http_date` into `src/quota.rs`, and generalizes `config::detect::read_bounded_regular_file` with strict path-traversal rejection and descriptor-identity checks ahead of size checks.
+
+### Fixed
+- **Case-sensitive `.coderabbit.yaml` deduplication (PR #32):** `coderabbit-cli` now deduplicates prepended `.coderabbit.yaml` by exact path equality so distinct case-variant instruction files are preserved on case-sensitive filesystems.
+- **Test stability (PR #32):** `tests/greptile_cli.rs` uses the shared race-safe `common::write_executable` helper to prevent Linux `ETXTBSY` flakes.
 
 ## [0.1.0] - 2026-12-25
 
