@@ -32,6 +32,7 @@ use crate::types::{CommitSha, PrNumber, RepoSlug};
 pub const MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
+const MAX_OBSERVED_LINE_BYTES: usize = 2 * 1024 * 1024;
 const GIT_STDERR_CAP_BYTES: usize = 64 * 1024;
 const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
@@ -346,7 +347,7 @@ pub async fn run_subprocess(
     rt: &LocalRuntime,
     timeout: Duration,
 ) -> SubprocessOutcome {
-    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, None).await
+    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, None, None).await
 }
 
 pub(crate) async fn run_subprocess_with_stdin(
@@ -355,7 +356,31 @@ pub(crate) async fn run_subprocess_with_stdin(
     timeout: Duration,
     stdin_bytes: Option<&[u8]>,
 ) -> SubprocessOutcome {
-    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, stdin_bytes).await
+    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, stdin_bytes, None).await
+}
+
+/// Callback invoked for each bounded line observed on subprocess stdout.
+pub(crate) type LineObserver<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
+
+/// Runs a subprocess with optional pre-built `stdin` bytes while streaming
+/// every bounded stdout line (up to `2 MiB` per line) to `on_stdout_line`,
+/// even after the retained `10 MiB` `stdout` diagnostic buffer fills.
+pub(crate) async fn run_subprocess_with_stdin_and_line_observer(
+    spec: &SubprocessSpec<'_>,
+    rt: &LocalRuntime,
+    timeout: Duration,
+    stdin_bytes: Option<&[u8]>,
+    on_stdout_line: LineObserver<'_>,
+) -> SubprocessOutcome {
+    run_subprocess_with_cap_and_stdin(
+        spec,
+        rt,
+        timeout,
+        MAX_OUTPUT_BYTES,
+        stdin_bytes,
+        Some(on_stdout_line),
+    )
+    .await
 }
 
 async fn run_subprocess_with_cap_and_stdin(
@@ -364,6 +389,7 @@ async fn run_subprocess_with_cap_and_stdin(
     timeout: Duration,
     output_cap: usize,
     stdin_override: Option<&[u8]>,
+    on_stdout_line: Option<LineObserver<'_>>,
 ) -> SubprocessOutcome {
     let started = Instant::now();
 
@@ -464,11 +490,12 @@ async fn run_subprocess_with_cap_and_stdin(
     let run_result = drive_child_to_completion(
         &mut guard,
         write_stdin(child_stdin, stdin_data),
-        read_capped(
+        read_capped_with_line_observer(
             child_stdout,
             output_cap,
             &mut stdout_buf,
             &mut stdout_truncated,
+            on_stdout_line,
         ),
         read_capped(
             child_stderr,
@@ -905,24 +932,81 @@ fn is_closed_pipe(err: &io::Error) -> bool {
 }
 
 async fn read_capped<R: AsyncRead + Unpin>(
-    mut reader: R,
+    reader: R,
     limit: usize,
     out: &mut Vec<u8>,
     truncated: &mut bool,
 ) -> io::Result<()> {
+    read_capped_with_line_observer(reader, limit, out, truncated, None).await
+}
+
+async fn read_capped_with_line_observer<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    out: &mut Vec<u8>,
+    truncated: &mut bool,
+    mut on_line: Option<LineObserver<'_>>,
+) -> io::Result<()> {
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut line_oversized = false;
+
     loop {
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
+            if let Some(observer) = on_line.as_deref_mut()
+                && !line_oversized
+                && !line_buf.is_empty()
+            {
+                observer(&line_buf);
+            }
             return Ok(());
         }
+        let slice = &chunk[..n];
         let remaining = limit.saturating_sub(out.len());
         if remaining > 0 {
             let take = n.min(remaining);
-            out.extend_from_slice(&chunk[..take]);
+            out.extend_from_slice(&slice[..take]);
         }
         if n > remaining {
             *truncated = true;
+        }
+        if let Some(observer) = on_line.as_deref_mut() {
+            feed_line_observer(slice, &mut line_buf, &mut line_oversized, observer);
+        }
+    }
+}
+
+fn feed_line_observer(
+    mut slice: &[u8],
+    line_buf: &mut Vec<u8>,
+    line_oversized: &mut bool,
+    observer: LineObserver<'_>,
+) {
+    while !slice.is_empty() {
+        if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+            let segment = &slice[..nl_pos];
+            if !*line_oversized
+                && line_buf.len().saturating_add(segment.len()) <= MAX_OBSERVED_LINE_BYTES
+            {
+                line_buf.extend_from_slice(segment);
+                if !line_buf.is_empty() {
+                    observer(line_buf);
+                }
+            }
+            line_buf.clear();
+            *line_oversized = false;
+            slice = &slice[nl_pos + 1..];
+        } else {
+            if !*line_oversized {
+                if line_buf.len().saturating_add(slice.len()) <= MAX_OBSERVED_LINE_BYTES {
+                    line_buf.extend_from_slice(slice);
+                } else {
+                    line_buf.clear();
+                    *line_oversized = true;
+                }
+            }
+            break;
         }
     }
 }
@@ -1358,5 +1442,36 @@ mod tests {
         let err = splice_extra_args(&raw_argv, &mut args, &["bad\0secret".to_owned()]).unwrap_err();
         assert!(err.contains("NUL"));
         assert!(!err.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn line_observer_captures_trailing_lines_after_output_cap_and_eof_without_newline() {
+        let input = b"line-one-filling-cap-xxxxxxxxxxxx\nline-two-after-cap\nfinal-no-newline";
+        let mut out = Vec::new();
+        let mut truncated = false;
+        let mut seen: Vec<String> = Vec::new();
+        let mut observer = |line: &[u8]| {
+            seen.push(String::from_utf8_lossy(line).into_owned());
+        };
+        read_capped_with_line_observer(
+            std::io::Cursor::new(&input[..]),
+            24,
+            &mut out,
+            &mut truncated,
+            Some(&mut observer),
+        )
+        .await
+        .unwrap();
+
+        assert!(truncated);
+        assert_eq!(out.len(), 24);
+        assert_eq!(
+            seen,
+            vec![
+                "line-one-filling-cap-xxxxxxxxxxxx",
+                "line-two-after-cap",
+                "final-no-newline",
+            ]
+        );
     }
 }

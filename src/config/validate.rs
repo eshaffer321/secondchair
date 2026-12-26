@@ -398,6 +398,34 @@ fn validate_local_profile(
     Ok(())
 }
 
+pub(crate) fn validate_agy_model(id: &ProviderName, model: &str) -> Result<(), ValidationError> {
+    if model.is_empty() {
+        return Err(ValidationError::InvalidAgyModel {
+            profile: id.clone(),
+            reason: "must not be empty",
+        });
+    }
+    if model.trim() != model || model.chars().any(char::is_whitespace) {
+        return Err(ValidationError::InvalidAgyModel {
+            profile: id.clone(),
+            reason: "must not contain whitespace",
+        });
+    }
+    if model.chars().any(char::is_control) {
+        return Err(ValidationError::InvalidAgyModel {
+            profile: id.clone(),
+            reason: "must not contain control or NUL characters",
+        });
+    }
+    if model.starts_with('-') {
+        return Err(ValidationError::InvalidAgyModel {
+            profile: id.clone(),
+            reason: "must not start with `-`",
+        });
+    }
+    Ok(())
+}
+
 fn validate_agy_cli_profile(id: &ProviderName, agy: &AgyCliProfile) -> Result<(), ValidationError> {
     if agy.binary.contains('\0') {
         return Err(ValidationError::InvalidAgyBinary {
@@ -425,30 +453,7 @@ fn validate_agy_cli_profile(id: &ProviderName, agy: &AgyCliProfile) -> Result<()
         });
     }
 
-    if agy.model.is_empty() {
-        return Err(ValidationError::InvalidAgyModel {
-            profile: id.clone(),
-            reason: "must not be empty",
-        });
-    }
-    if agy.model.trim() != agy.model || agy.model.chars().any(char::is_whitespace) {
-        return Err(ValidationError::InvalidAgyModel {
-            profile: id.clone(),
-            reason: "must not contain whitespace",
-        });
-    }
-    if agy.model.chars().any(char::is_control) {
-        return Err(ValidationError::InvalidAgyModel {
-            profile: id.clone(),
-            reason: "must not contain control or NUL characters",
-        });
-    }
-    if agy.model.starts_with('-') {
-        return Err(ValidationError::InvalidAgyModel {
-            profile: id.clone(),
-            reason: "must not start with `-`",
-        });
-    }
+    validate_agy_model(id, &agy.model)?;
 
     if agy.min_remaining_bps > MAX_MIN_REMAINING_BPS {
         return Err(ValidationError::InvalidMinRemainingFraction {
@@ -1001,17 +1006,36 @@ model = "claude-sonnet-5-5-high"
             ConfigError::Validation(ValidationError::ShellCommandForbidden { .. })
         ));
 
-        for bad_model in ["", "--flag", "claude opus", "claude\nopus"] {
-            let toml = format!(
-                "schema_version = 1\n[profiles.a]\nkind = \"agy-cli\"\nbucket = \"b\"\nquota_group = \"third_party\"\nmodel = {bad_model:?}\n"
+        for bad_model in [
+            "",
+            "--flag",
+            " claude-sonnet-5-5-high",
+            "claude opus",
+            "claude\nopus",
+        ] {
+            // Invalid models must fail with InvalidAgyModel even when quota_group is omitted.
+            let toml_inferred = format!(
+                "schema_version = 1\n[profiles.a]\nkind = \"agy-cli\"\nbucket = \"b\"\nmodel = {bad_model:?}\n"
             );
-            let err = UserConfig::from_toml_str(&toml).unwrap_err();
+            let err = UserConfig::from_toml_str(&toml_inferred).unwrap_err();
             assert!(
                 matches!(
                     err,
                     ConfigError::Validation(ValidationError::InvalidAgyModel { .. })
                 ),
-                "expected InvalidAgyModel for {bad_model:?}, got {err:?}"
+                "expected InvalidAgyModel (without quota_group) for {bad_model:?}, got {err:?}"
+            );
+
+            let toml_explicit = format!(
+                "schema_version = 1\n[profiles.a]\nkind = \"agy-cli\"\nbucket = \"b\"\nquota_group = \"third_party\"\nmodel = {bad_model:?}\n"
+            );
+            let err = UserConfig::from_toml_str(&toml_explicit).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation(ValidationError::InvalidAgyModel { .. })
+                ),
+                "expected InvalidAgyModel (with quota_group) for {bad_model:?}, got {err:?}"
             );
         }
 

@@ -27,7 +27,7 @@ use crate::clock::Clock;
 use crate::config::{AgyCliProfile, AgyQuotaGroup, AgyUsageCheckMode, StdinMode};
 use crate::local::subprocess::{
     SubprocessOutcome, SubprocessSpec, collect_git_diff, format_signal_reason, non_empty,
-    run_subprocess_with_stdin,
+    run_subprocess_with_stdin, run_subprocess_with_stdin_and_line_observer,
 };
 use crate::local::{LocalAdapter, LocalOutcome, LocalRuntime};
 use crate::quota::truncate_seconds;
@@ -257,9 +257,25 @@ impl LocalAdapter for AgyCliAdapter {
             env_passthrough: &self.profile.env_passthrough,
             api_key_env: self.profile.api_key_env.as_deref(),
         };
-        let review_outcome =
-            run_subprocess_with_stdin(&review_spec, rt, remaining, Some(&payload)).await;
-        classify_review_outcome(review_outcome, elapsed_ms(started))
+        let mut streamed_results = ResultStreamAccumulator::default();
+        let mut observe_line = |line: &[u8]| {
+            if let Ok(text) = std::str::from_utf8(line) {
+                streamed_results.observe_line(text);
+            }
+        };
+        let review_outcome = run_subprocess_with_stdin_and_line_observer(
+            &review_spec,
+            rt,
+            remaining,
+            Some(&payload),
+            &mut observe_line,
+        )
+        .await;
+        classify_review_outcome(
+            review_outcome,
+            streamed_results.finish(),
+            elapsed_ms(started),
+        )
     }
 }
 
@@ -565,7 +581,11 @@ fn is_weekly_bucket(bucket: &AgyUsageBucket) -> bool {
         || bucket.id.ends_with("-weekly")
 }
 
-fn classify_review_outcome(outcome: SubprocessOutcome, total_duration_ms: u64) -> LocalOutcome {
+fn classify_review_outcome(
+    outcome: SubprocessOutcome,
+    observed_result: Option<AgyResultPayload>,
+    total_duration_ms: u64,
+) -> LocalOutcome {
     match outcome {
         SubprocessOutcome::ConfigError { reason } => LocalOutcome::FailedConfig { reason },
         SubprocessOutcome::IoError { reason } => LocalOutcome::FailedTransient {
@@ -611,7 +631,10 @@ fn classify_review_outcome(outcome: SubprocessOutcome, total_duration_ms: u64) -
             stderr_truncated,
             ..
         } => {
-            let result = parse_result_payload(&stdout);
+            // Prefer the streaming line observer's terminal result so verbose
+            // `step_update` streams exceeding the 10 MiB stdout cap never drop
+            // the final `result` event; fall back to scanning retained stdout.
+            let result = observed_result.or_else(|| parse_result_payload(&stdout));
 
             if code == 0 {
                 if let Some(ref payload) = result {
@@ -706,27 +729,30 @@ fn classify_failure_text(error_field: &str, stderr: &str) -> Option<LocalOutcome
     None
 }
 
-fn parse_result_payload(stdout: &str) -> Option<AgyResultPayload> {
-    let mut last_stream_result: Option<AgyResultPayload> = None;
-    let mut last_bare_result: Option<AgyResultPayload> = None;
+#[derive(Default)]
+struct ResultStreamAccumulator {
+    last_stream_result: Option<AgyResultPayload>,
+    last_bare_result: Option<AgyResultPayload>,
+}
 
-    for line in stdout.lines() {
+impl ResultStreamAccumulator {
+    fn observe_line(&mut self, line: &str) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            continue;
+            return;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
+            return;
         };
         let Some(obj) = value.as_object() else {
-            continue;
+            return;
         };
         if let Some(event) = obj.get("event").and_then(serde_json::Value::as_str) {
             if event == "result"
                 && let Some(inner) = obj.get("result")
                 && let Ok(payload) = serde_json::from_value::<AgyResultPayload>(inner.clone())
             {
-                last_stream_result = Some(payload);
+                self.last_stream_result = Some(payload);
             }
         } else if obj
             .get("status")
@@ -734,11 +760,21 @@ fn parse_result_payload(stdout: &str) -> Option<AgyResultPayload> {
             .is_some()
             && let Ok(payload) = serde_json::from_value::<AgyResultPayload>(value)
         {
-            last_bare_result = Some(payload);
+            self.last_bare_result = Some(payload);
         }
     }
 
-    last_stream_result.or(last_bare_result)
+    fn finish(self) -> Option<AgyResultPayload> {
+        self.last_stream_result.or(self.last_bare_result)
+    }
+}
+
+fn parse_result_payload(stdout: &str) -> Option<AgyResultPayload> {
+    let mut acc = ResultStreamAccumulator::default();
+    for line in stdout.lines() {
+        acc.observe_line(line);
+    }
+    acc.finish()
 }
 
 fn matches_any_template(text: &str, templates: &[&str]) -> bool {
@@ -979,7 +1015,7 @@ mod tests {
 
     #[test]
     fn live_stream_success_fixture_unwraps_response_with_trailing_newline() {
-        let out = classify_review_outcome(exited(0, STREAM_SUCCESS_FIXTURE, ""), 123);
+        let out = classify_review_outcome(exited(0, STREAM_SUCCESS_FIXTURE, ""), None, 123);
         assert_eq!(
             out,
             LocalOutcome::Completed {
@@ -994,7 +1030,7 @@ mod tests {
 
         // Response without trailing newline gets one appended.
         let no_nl = r#"{"event":"result","result":{"status":"SUCCESS","response":"Looks good"}}"#;
-        let out = classify_review_outcome(exited(0, no_nl, ""), 50);
+        let out = classify_review_outcome(exited(0, no_nl, ""), None, 50);
         assert!(matches!(
             out,
             LocalOutcome::Completed { ref stdout, .. } if stdout == "Looks good\n"
@@ -1002,9 +1038,33 @@ mod tests {
     }
 
     #[test]
+    fn streamed_result_survives_truncated_stdout_buffer() {
+        // Simulate stdout truncated before the terminal result event arrived:
+        // retained stdout only holds an early init line, while the streaming
+        // line observer captured the trailing result event.
+        let observed = parse_result_payload(
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Survived 10 MiB stream"}}"#,
+        );
+        let outcome = SubprocessOutcome::Exited {
+            exit_code: Some(0),
+            signal: None,
+            stdout: r#"{"event":"init","conversation_id":"c1"}"#.to_owned(),
+            stderr: String::new(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+            duration_ms: 99,
+        };
+        let out = classify_review_outcome(outcome, observed, 99);
+        assert!(matches!(
+            out,
+            LocalOutcome::Completed { ref stdout, .. } if stdout == "Survived 10 MiB stream\n"
+        ));
+    }
+
+    #[test]
     fn success_response_quoting_429_or_resource_exhausted_is_never_rate_limited() {
         let stream = r#"{"event":"result","result":{"status":"SUCCESS","response":"Bug: retry handler swallows HTTP 429 RESOURCE_EXHAUSTED responses."}}"#;
-        let out = classify_review_outcome(exited(0, stream, ""), 80);
+        let out = classify_review_outcome(exited(0, stream, ""), None, 80);
         assert!(matches!(out, LocalOutcome::Completed { .. }));
     }
 
@@ -1012,14 +1072,14 @@ mod tests {
     fn exit_zero_with_blank_response_or_error_status_is_not_completed() {
         let blank = r#"{"event":"result","result":{"status":"SUCCESS","response":"   \n"}}"#;
         assert!(matches!(
-            classify_review_outcome(exited(0, blank, ""), 10),
+            classify_review_outcome(exited(0, blank, ""), None, 10),
             LocalOutcome::FailedTransient { .. }
         ));
 
         let err_status =
             r#"{"event":"result","result":{"status":"ERROR","response":"","error":"internal"}}"#;
         assert!(matches!(
-            classify_review_outcome(exited(0, err_status, ""), 10),
+            classify_review_outcome(exited(0, err_status, ""), None, 10),
             LocalOutcome::FailedTransient { .. }
         ));
     }
@@ -1032,6 +1092,7 @@ mod tests {
                 INVALID_MODEL_FIXTURE,
                 "error: invalid model selection secret-token",
             ),
+            None,
             10,
         );
         assert!(matches!(
@@ -1043,7 +1104,7 @@ mod tests {
     #[test]
     fn nonzero_resource_exhausted_maps_to_rate_limited() {
         let stream = r#"{"event":"result","result":{"status":"ERROR","response":"","error":"API returned 429 RESOURCE_EXHAUSTED"}}"#;
-        let out = classify_review_outcome(exited(1, stream, ""), 10);
+        let out = classify_review_outcome(exited(1, stream, ""), None, 10);
         assert_eq!(
             out,
             LocalOutcome::RateLimited {

@@ -2346,6 +2346,10 @@ impl LocalProfileConfig {
                 }))
             }
             RawLocalProfileConfig::AgyCli(p) => {
+                // Validate model syntax before inferring quota_group so invalid
+                // models like `""` or `"--flag"` report `InvalidAgyModel`
+                // rather than misleading `UninferredAgyQuotaGroup`.
+                validate::validate_agy_model(id, &p.model)?;
                 let quota_group = match p.quota_group {
                     Some(group) => group,
                     None => AgyQuotaGroup::infer_from_model(&p.model).ok_or_else(|| {
