@@ -12,6 +12,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 - Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures (before tagging `v0.1.1`), calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, add `cubic.yaml` native auto-review detection (`reviews.enabled: false`) and the Sourcery dashboard auto-review reminder in `src/config/detect.rs`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
 - Optional follow-up: wire automated `eshaffer321/homebrew-tap` formula updates in `.github/workflows/release.yml` using a user-created fine-grained PAT (`HOMEBREW_TAP_GITHUB_TOKEN` with `Contents: read and write` on that tap).
 
+## [0.1.0-alpha.6] - 2026-12-25
+
+### Fixed
+- **Reconcile on bot `issue_comment` edits (PR #22):** The workflow rendered by `secondchair init` (and this repo's `.github/workflows/secondchair.yml`) now subscribes to `issue_comment` `types: [created, edited]`, so in-place CodeRabbit rate-limit edits (verified live in PR #17 / `M0.2`) trigger `reconcile` instead of waiting for the next `schedule` tick. Edited events only route when the editor is the same allowlisted bot that authored the comment (`sender.type == 'Bot'` and `sender.login == comment.user.login`) and the `vars` state skip-gate shows non-empty `pending_dispatches`, avoiding billable runs on idle repos. Re-run `secondchair init --force` (or hand-apply the diff) to pick up the new trigger in existing repos.
+- **Complete fallback warning for `run --fresh` / `--instructions` (PR #20):** When `coderabbit-cli`-only runtime flags are passed and the run falls back, the warning now lists every non-`coderabbit-cli` profile that was attempted or selected (deduplicated, in attempt order, with singular/plural wording) instead of only the first one.
+
+### Changed
+- **Docs:** `AGENTS.md` documents the tag-driven release process and conditional Homebrew tap update behavior (PR #21).
+
 ## [0.1.0-alpha.5] - 2026-12-23
 
 ### Fixed

@@ -151,7 +151,7 @@ secondchair sync --check     # CI drift check (exits 4 on drift, 3 on hand-edit)
 
 ## Status
 
-Early release (`v0.1.0-alpha.2`). Local CLI routing (`run`, `status`, `reset`) and the unified config compiler (`sync`, `init`) work today. Remote GitHub Actions PR adapters are tested against synthetic mocks and are awaiting live sandbox canary verification (especially `cubic` and `sourcery` response templates).
+Early release (`v0.1.0-alpha.6`). Local CLI routing (`run`, `status`, `reset`) and the unified config compiler (`sync`, `init`) work today. Remote GitHub Actions PR adapters are tested against synthetic mocks and are awaiting live sandbox canary verification (especially `cubic` and `sourcery` response templates).
 
 <details>
 <summary><strong>Exit Codes & Security Boundaries</strong></summary>
