@@ -2879,12 +2879,12 @@ done
 /// (supply-chain hardening required before `v0.1.0`; tags like `@v6` can be moved).
 #[test]
 fn repo_workflows_pin_all_actions_to_full_commit_shas() {
-    for name in ["ci.yml", "release.yml", "secondchair.yml"] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".github/workflows")
-            .join(name);
+    let workflows = workflow_files();
+    assert!(!workflows.is_empty(), "expected at least one workflow file");
+    let mut seen = 0;
+    for path in workflows {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let text = fs::read_to_string(&path).unwrap();
-        let mut seen = 0;
         for line in text.lines() {
             let trimmed = line.trim_start().trim_start_matches("- ");
             let Some(rest) = trimmed.strip_prefix("uses: ") else {
@@ -2903,6 +2903,6 @@ fn repo_workflows_pin_all_actions_to_full_commit_shas() {
                 "{name}: `uses: {target}` must pin a full 40-char lowercase commit SHA"
             );
         }
-        assert!(seen > 0, "{name}: expected at least one `uses:`");
     }
+    assert!(seen > 0, "expected at least one `uses:` across workflows");
 }
