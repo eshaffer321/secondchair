@@ -1057,7 +1057,7 @@ fn ci_release_and_deny_contracts() {
     assert!(ci.contains("cargo clippy --locked --lib --bins -- -D warnings"));
     assert!(ci.contains("cargo clippy --locked --all-targets -- -D warnings"));
     assert!(ci.contains("cargo test --locked"));
-    assert!(ci.contains("dtolnay/rust-toolchain@1.89"));
+    assert!(ci.contains("toolchain: \"1.89\""));
     assert!(ci.contains("cargo check --locked"));
     assert!(ci.contains("cargo deny --locked check"));
     assert!(ci.contains("persist-credentials: false"));
@@ -1142,7 +1142,7 @@ fn ci_release_and_deny_contracts() {
     assert!(mac_verify_body.contains("\"$bin\" --version"));
     assert!(mac_verify_body.contains("(^|/)\\.\\.(/|$)"));
     assert!(release.contains("SHA256SUMS"));
-    assert!(release.contains("actions/attest-build-provenance@v4"));
+    assert!(release.contains("actions/attest-build-provenance@"));
     assert!(release.contains("id-token: write"));
     assert!(release.contains("attestations: write"));
     assert!(release.contains("contents: write"));
@@ -1160,7 +1160,7 @@ fn ci_release_and_deny_contracts() {
         .find("--draft")
         .expect("missing --draft flag on gh release create");
     let attest_pos = release
-        .find("actions/attest-build-provenance@v4")
+        .find("actions/attest-build-provenance@")
         .expect("missing attestation step");
     let publish_pos = release
         .find("--draft=false")
@@ -2872,5 +2872,37 @@ done
                 "raw untrusted input must not be echoed to logs: {stderr}"
             );
         }
+    }
+}
+
+/// Every `uses:` in this repo's own workflows must pin a full 40-char commit SHA
+/// (supply-chain hardening required before `v0.1.0`; tags like `@v6` can be moved).
+#[test]
+fn repo_workflows_pin_all_actions_to_full_commit_shas() {
+    for name in ["ci.yml", "release.yml", "secondchair.yml"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".github/workflows")
+            .join(name);
+        let text = fs::read_to_string(&path).unwrap();
+        let mut seen = 0;
+        for line in text.lines() {
+            let trimmed = line.trim_start().trim_start_matches("- ");
+            let Some(rest) = trimmed.strip_prefix("uses: ") else {
+                continue;
+            };
+            seen += 1;
+            let target = rest.split_whitespace().next().unwrap();
+            let (_, git_ref) = target
+                .rsplit_once('@')
+                .unwrap_or_else(|| panic!("{name}: `uses: {target}` has no `@ref`"));
+            assert!(
+                git_ref.len() == 40
+                    && git_ref
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{name}: `uses: {target}` must pin a full 40-char lowercase commit SHA"
+            );
+        }
+        assert!(seen > 0, "{name}: expected at least one `uses:`");
     }
 }
