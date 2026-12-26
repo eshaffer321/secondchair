@@ -219,14 +219,17 @@ impl LocalAdapter for AgyCliAdapter {
             };
         }
 
-        // 1b. Load validated `--instructions` files (cumulative byte cap,
-        //     TOCTOU-safe regular-file reads) before spending a usage preflight.
-        let max_instr_bytes = MAX_INSTRUCTIONS_BYTES.min(self.profile.max_stdin_bytes);
-        let instruction_files =
-            match load_instruction_files(&rt.worktree_root, &rt.instructions, max_instr_bytes) {
-                Ok(files) => files,
-                Err(outcome) => return outcome,
-            };
+        // 1b. Load validated `--instructions` files (cumulative 256 KiB cap,
+        //     matching CLI validation so `--dry-run` and live runs agree)
+        //     before spending a usage preflight.
+        let instruction_files = match load_instruction_files(
+            &rt.worktree_root,
+            &rt.instructions,
+            MAX_INSTRUCTIONS_BYTES,
+        ) {
+            Ok(files) => files,
+            Err(outcome) => return outcome,
+        };
 
         // 2. Live quota preflight (`agy --no-server usage --json`), unless
         //    explicitly disabled via `usage_check = "off"`.

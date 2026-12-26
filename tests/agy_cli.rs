@@ -1316,3 +1316,63 @@ usage_check = "off"
     assert!(content.contains("USER_GUIDE_SENTINEL"));
     assert!(!content.contains("CR_ONLY_SENTINEL"));
 }
+
+#[tokio::test]
+async fn instructions_budget_uses_256k_independent_of_max_stdin_bytes() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo, true);
+    // 100 KiB instruction file exceeds profile's 64 KiB `max_stdin_bytes` diff cap
+    // but fits inside `MAX_INSTRUCTIONS_BYTES` (256 KiB), matching CLI validation.
+    let instr_body = "G".repeat(100 * 1024);
+    fs::write(repo.join("LARGE_GUIDE.md"), &instr_body).unwrap();
+
+    let stdin_capture = dir.path().join("agy-stdin.ndjson");
+    let fake_agy = write_script(
+        dir.path(),
+        "fake-agy",
+        &format!(
+            r#"
+cat > "{cap}"
+printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"AGY OK"}}}}'
+"#,
+            cap = stdin_capture.display()
+        ),
+    );
+    let toml = format!(
+        r#"
+schema_version = 1
+default_order = ["agy-claude"]
+
+[profiles.agy-claude]
+kind = "agy-cli"
+bucket = "agy-3p"
+binary = "{fake_agy}"
+model = "claude-sonnet-5-5-high"
+usage_check = "off"
+max_stdin_bytes = 65536
+"#
+    );
+    let user_cfg = UserConfig::from_toml_str(&toml).unwrap();
+    let profiles = resolve_local_profiles(&user_cfg, None).unwrap();
+    let store = FileLocalStore::with_clock(
+        dir.path().join("local-state.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 26, 4, 0, 0))),
+    );
+    let mut rt = runtime_for(&repo);
+    rt.instructions = vec!["LARGE_GUIDE.md".to_owned()];
+
+    let report = run_local(&profiles, &store, &rt, LocalRunOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(report, LocalRunReport::Completed { .. }));
+    let stdin_line = fs::read_to_string(&stdin_capture).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(stdin_line.trim()).unwrap();
+    assert!(
+        parsed["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains(&instr_body)
+    );
+}

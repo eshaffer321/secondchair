@@ -1048,7 +1048,12 @@ pub(crate) fn inspect_rel_path_readonly(
 
 /// Validates `rel` as a symlink-free regular file within `canonical_root` and
 /// reads its contents with TOCTOU verification (`symlink_metadata`, post-open
-/// `fstat`, Unix `(dev, ino)` equality) and a strict `max_bytes` cap.
+/// `fstat`, Unix `(dev, ino)` equality, and post-read parent/containment
+/// re-verification) and a strict `max_bytes` cap.
+///
+/// *(Note: matching the rest of this module, pure-`std` checks narrow but
+/// cannot fully eliminate a kernel pathname race without `rustix/fs`
+/// `openat(O_NOFOLLOW)`.)*
 ///
 /// Returns `Ok(None)` when the path does not exist.
 pub(crate) fn read_rel_file_readonly_bounded(
@@ -1060,6 +1065,11 @@ pub(crate) fn read_rel_file_readonly_bounded(
     match inspect_rel_path_readonly(repo_root, canonical_root, rel)? {
         TargetFileState::Missing(_) => Ok(None),
         TargetFileState::ExistingFile(canonical_path) => {
+            if !canonical_path.starts_with(canonical_root) {
+                return Err(SyncError::SymlinkRefused {
+                    path: canonical_path,
+                });
+            }
             let verified = read_verified_bounded(&canonical_path, max_bytes, |p| SyncError::Io {
                 path: p,
                 source: std::io::Error::new(
@@ -1067,7 +1077,17 @@ pub(crate) fn read_rel_file_readonly_bounded(
                     "file exceeds maximum allowed size",
                 ),
             })?;
-            Ok(Some(verified.bytes))
+            // Re-verify parent directories and canonical containment after reading
+            // so a concurrent directory swap to a symlink discards the bytes before
+            // they can reach any review prompt.
+            match inspect_rel_path_readonly(repo_root, canonical_root, rel)? {
+                TargetFileState::ExistingFile(post_path) if post_path == canonical_path => {
+                    Ok(Some(verified.bytes))
+                }
+                _ => Err(SyncError::SymlinkRefused {
+                    path: canonical_path,
+                }),
+            }
         }
     }
 }
