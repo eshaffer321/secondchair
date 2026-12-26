@@ -152,7 +152,7 @@ secondchair sync --check     # CI drift check (exits 4 on drift, 3 on hand-edit)
 
 ## Status
 
-`v0.2.0`. Local CLI routing (`run`, `status`, `reset`), the unified config compiler (`sync`, `init`), local `coderabbit-cli`, `greptile-cli`, `agy-cli`, and `command` adapters, and remote GitHub Actions PR failover for `coderabbit` and `greptile` are available. The `cubic` and `sourcery` PR adapters still await live response-template verification; see `CHANGELOG.md` for known gaps.
+`v0.2.1`. Local CLI routing (`run`, `status`, `reset`), the unified config compiler (`sync`, `init`), local `coderabbit-cli`, `greptile-cli`, `agy-cli`, and `command` adapters, and remote GitHub Actions PR failover for `coderabbit` and `greptile` are available. The `cubic` and `sourcery` PR adapters still await live response-template verification; see `CHANGELOG.md` for known gaps.
 
 <details>
 <summary><strong>Exit Codes & Security Boundaries</strong></summary>

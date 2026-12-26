@@ -9,6 +9,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 ### Pending
 - Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, add `cubic.yaml` native auto-review detection (`reviews.enabled: false`) and the Sourcery dashboard auto-review reminder in `src/config/detect.rs`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
 
+## [0.2.1] - 2026-12-26
+
+### Fixed
+- **`agy-cli` silent exit `0` on headless tool permission denials (PR #35):** Deserializes `denied_actions` (null-safe, mapping only allowlisted static action categories) and tracks step-index-gated `terminal_tool_error` across both the streaming line observer and retained-`stdout` fallback. Exit `0` + `SUCCESS` with non-empty `denied_actions` or a terminal tool error now fails closed as `LocalOutcome::FailedTransient` so quota reservations release and failover cascades instead of returning a 1-line preamble. Also checks `stderr` for rate limits on exit `0` without a terminal `result` event and sanitizes `\r`/`\n` in `base_ref` before prompt interpolation.
+
+### Added
+- **Session-only `agy-cli` tool permissions & `--instructions`/`--fresh` support (PR #35):**
+  - Replaces `--mode plan` with `--disable-slash-commands` and dynamic session-only `--settings` JSON (passed alongside `--model` via `extra_args` so `{base}`/`{repo}` placeholders are never substituted), always enforcing `useG1Credits: false` and `agentMode: ""`.
+  - Adds `tool_permissions` (`sandbox` default with `enableTerminalSandbox: true`, `toolPermission: "proceed-in-sandbox"`, `deny: ["write_file(*)"]`, zero built-in `command(...)` rules, and automatic `read_file(<git-common-dir>)` for linked git worktrees; opt-in `permissive` and `read_only`) and redacted `allow_permissions` (`ValidationError::InvalidAgyAllowPermission`) strictly in trusted `UserConfig`.
+  - Wires `--instructions` (validated cumulative `256 KiB` UTF-8 budget, excluding `.coderabbit.yaml` case-insensitively while preserving `-c .coderabbit.yaml` for `coderabbit-cli`, reusing `lockfile::read_rel_file_readonly_bounded` with post-read canonical containment re-verification) and native `--fresh` support into `agy-cli` with no ignored-flags fallback warning.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added
