@@ -12,6 +12,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 - Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures (before tagging `v0.1.1`), calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, add `cubic.yaml` native auto-review detection (`reviews.enabled: false`) and the Sourcery dashboard auto-review reminder in `src/config/detect.rs`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
 - Optional follow-up: wire automated `eshaffer321/homebrew-tap` formula updates in `.github/workflows/release.yml` using a user-created fine-grained PAT (`HOMEBREW_TAP_GITHUB_TOKEN` with `Contents: read and write` on that tap).
 
+## [0.1.0-alpha.7] - 2026-12-25
+
+### Added
+- **Google Antigravity CLI (`agy-cli`) local reviewer adapter (PR #26):** Adds first-class `kind = "agy-cli"` local profiles in trusted `UserConfig` with independent quota-pool routing (`quota_group = "third_party"` / `"gemini"`, inferred from `claude-*`/`gpt-*`/`gemini-*` model prefixes), configurable headroom floors (`min_remaining_fraction`), live `agy --no-server usage --json` preflight (`usage_check = "required" | "off"`), `CooldownReason::QuotaFloorReached`, hardcoded `--settings '{"useG1Credits":false}'` overage protection, and `--mode plan --input-format stream-json --output-format stream-json` NDJSON review execution with a bounded streaming stdout line observer (`2 MiB`/line).
+
+### Fixed
+- **Test stability (PR #27):** Eliminated Linux parallel `ETXTBSY` flakes when executing freshly written stub scripts in integration tests.
+
+### Changed
+- **Docs (PR #25):** Recorded live verification of `M0.6` state capacity and `M0.7` musl/crates.io checks in `docs/design/`.
+
 ## [0.1.0-alpha.6] - 2026-12-25
 
 ### Fixed

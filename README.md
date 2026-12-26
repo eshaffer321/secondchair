@@ -43,6 +43,7 @@ Running AI reviewers today usually forces an ugly trade-off:
 | Mode | Provider | How it runs |
 | :--- | :--- | :--- |
 | **Local CLI** | `coderabbit-cli` | First-class adapter parsing `coderabbit review --agent` NDJSON (skipped/reused runs don't debit quota) |
+| **Local CLI** | `agy-cli` | First-class Google Antigravity CLI adapter with live `agy usage --json` preflight, per-pool headroom floors (`third_party` vs `gemini`), and `stream-json` review |
 | **Local CLI** | `command` | Any user-approved CLI (`sourcery`, `codex`, `claude -p`, etc.) via `argv` or `git diff` on `stdin` |
 | **GitHub PR** | CodeRabbit | Posts `@coderabbitai review` comment; detects passing `"Review rate limited"` checks |
 | **GitHub PR** | Greptile | REST API v1 (`POST`/`GET`); settles on `billableCredits` and structured `403` responses |
@@ -151,7 +152,7 @@ secondchair sync --check     # CI drift check (exits 4 on drift, 3 on hand-edit)
 
 ## Status
 
-Early release (`v0.1.0-alpha.6`). Local CLI routing (`run`, `status`, `reset`) and the unified config compiler (`sync`, `init`) work today. Remote GitHub Actions PR adapters are tested against synthetic mocks and are awaiting live sandbox canary verification (especially `cubic` and `sourcery` response templates).
+Early release (`v0.1.0-alpha.7`). Local CLI routing (`run`, `status`, `reset`) and the unified config compiler (`sync`, `init`) work today. Remote GitHub Actions PR adapters are tested against synthetic mocks and are awaiting live sandbox canary verification (especially `cubic` and `sourcery` response templates).
 
 <details>
 <summary><strong>Exit Codes & Security Boundaries</strong></summary>
