@@ -392,7 +392,7 @@ fn build_extra_args(
             extra.extend(
                 rt.instructions
                     .iter()
-                    .filter(|p| !p.eq_ignore_ascii_case(CODERABBIT_CONFIG_PATH))
+                    .filter(|p| p.as_str() != CODERABBIT_CONFIG_PATH)
                     .cloned(),
             );
         } else {

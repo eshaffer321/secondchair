@@ -261,12 +261,12 @@ fn read_bounded_regular_file_with_hook(
     if !opened_meta.file_type().is_file() {
         return BoundedFileRead::NotRegularFile;
     }
-    if opened_meta.len() > max_bytes {
-        return BoundedFileRead::TooLarge;
-    }
     #[cfg(unix)]
     if file_id(&opened_meta) != expected_file_id {
         return BoundedFileRead::Symlink;
+    }
+    if opened_meta.len() > max_bytes {
+        return BoundedFileRead::TooLarge;
     }
     for (dir_path, expected_id) in &parent_ids {
         let Ok(after_meta) = fs::symlink_metadata(dir_path) else {
