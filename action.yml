@@ -1,5 +1,5 @@
-name: secondchair PR Review Router
-description: Stateful, quota-aware failover router for GitHub AI PR code reviewers
+name: secondchair PR Review Failover
+description: Route GitHub PR reviews across AI bots on rate limits or timeouts using Actions variable state and dual-token auth. No DB.
 branding:
   icon: git-pull-request
   color: blue
