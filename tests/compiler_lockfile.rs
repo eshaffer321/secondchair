@@ -517,16 +517,24 @@ severity = "low"
         vendor_config_kind(ProviderKind::CodeRabbitCli, &repo),
         Some(VendorConfigKind::CodeRabbit)
     );
+    assert_eq!(
+        vendor_config_kind(ProviderKind::GreptileCli, &repo),
+        Some(VendorConfigKind::Greptile)
+    );
     assert_eq!(vendor_config_kind(ProviderKind::Command, &repo), None);
 
     let user = UserConfig::from_toml_str(
         r#"
 schema_version = 1
-default_order = ["cr", "ai"]
+default_order = ["cr", "gp", "ai"]
 
 [profiles.cr]
 kind = "coderabbit-cli"
 bucket = "cr"
+
+[profiles.gp]
+kind = "greptile-cli"
+bucket = "gp"
 
 [profiles.ai]
 kind = "command"
@@ -543,6 +551,10 @@ name = "coderabbit"
 kind = "coderabbit"
 enabled = true
 [[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+[[providers]]
 name = "sourcery"
 kind = "sourcery"
 enabled = true
@@ -554,9 +566,29 @@ enabled = true
         collect_vendor_config_kinds(&repo_pr, &resolved),
         BTreeSet::from([
             VendorConfigKind::CodeRabbit,
+            VendorConfigKind::Greptile,
             VendorConfigKind::Sourcery,
             VendorConfigKind::Claude,
         ])
+    );
+
+    // greptile-cli alone (with no PR greptile provider) still emits Greptile config.
+    let repo_no_pr = RepoConfig::from_toml_str("schema_version = 1\n").unwrap();
+    let gp_only_user = UserConfig::from_toml_str(
+        r#"
+schema_version = 1
+default_order = ["gp"]
+
+[profiles.gp]
+kind = "greptile-cli"
+bucket = "gp"
+"#,
+    )
+    .unwrap();
+    let gp_resolved = resolve_local_profiles(&gp_only_user, Some(&repo_no_pr)).unwrap();
+    assert_eq!(
+        collect_vendor_config_kinds(&repo_no_pr, &gp_resolved),
+        BTreeSet::from([VendorConfigKind::Greptile])
     );
 }
 

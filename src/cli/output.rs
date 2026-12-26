@@ -1072,6 +1072,7 @@ const fn provider_kind_str(kind: ProviderKind) -> &'static str {
         ProviderKind::CodeRabbit => "coderabbit",
         ProviderKind::CodeRabbitCli => "coderabbit-cli",
         ProviderKind::AgyCli => "agy-cli",
+        ProviderKind::GreptileCli => "greptile-cli",
         ProviderKind::Greptile => "greptile",
         ProviderKind::Cubic => "cubic",
         ProviderKind::Sourcery => "sourcery",

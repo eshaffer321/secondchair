@@ -506,6 +506,8 @@ async fn env_allowlist_strips_secrets_and_passes_only_allowed_vars_to_subprocess
         env: Arc::new(env),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
 
     let mut profile = command_profile("bucket-a", vec![script]);
@@ -556,6 +558,8 @@ async fn placeholder_substitution_in_subprocess_does_not_split_words_or_mangle_j
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
 
     let profile = command_profile(
@@ -616,6 +620,8 @@ async fn missing_api_key_env_returns_failed_config_refunds_and_cascades() {
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
 
     let report = run_local(
@@ -698,6 +704,8 @@ async fn git_diff_stdin_mode_pipes_diff_enforces_limit_and_handles_early_exit() 
         ])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
 
     // Normal diff piped on stdin.
@@ -744,6 +752,8 @@ async fn git_diff_stdin_mode_pipes_diff_enforces_limit_and_handles_early_exit() 
         env: Arc::clone(&rt.env),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
     assert!(matches!(
         exact_adapter.run(&bad_rt, Duration::from_secs(10)).await,
@@ -797,6 +807,8 @@ async fn command_adapter_exit_zero_stays_completed_and_nonzero_rate_limit_sets_c
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
 
     // Exit 0 mentioning "rate limit" stays Completed.
@@ -878,6 +890,8 @@ async fn coderabbit_cli_ndjson_and_agentless_fallback_invariants() {
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
 
     let fallback_marker = dir.path().join("fallback-ran");
@@ -1209,6 +1223,8 @@ async fn coderabbit_cli_rate_limit_fixture_sets_waittime_cooldown_cascades_and_r
         ])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
 
     let report = run_local(
@@ -1298,6 +1314,8 @@ async fn timeout_kills_surviving_descendant_holding_pipes_open_and_preserves_par
         ])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
     let argv = vec![script];
     let passthrough = vec!["PID_FILE".to_owned()];
@@ -1369,6 +1387,8 @@ async fn finished_child_with_lingering_descendant_returns_exited_promptly_and_ki
         ])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
     let argv = vec![script];
     let passthrough = vec!["PID_FILE".to_owned()];
@@ -1476,6 +1496,8 @@ fn env_allowlist_worker() {
         env: Arc::new(OsEnv),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
     let adapter = CommandAdapter::new(ProviderName::try_from("real-env").unwrap(), profile);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1550,6 +1572,8 @@ async fn cancelling_subprocess_future_kills_surviving_descendant() {
         ])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
     let argv = vec![script];
     let passthrough = vec!["PID_FILE".to_owned()];
@@ -1604,6 +1628,8 @@ async fn output_exceeding_10_mib_per_stream_is_capped_without_deadlocking() {
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
     let argv = vec![script];
     let spec = SubprocessSpec {
@@ -1671,6 +1697,8 @@ async fn run_local_dry_run_writes_nothing_and_cascade_persists_per_profile_expir
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
 
     // Dry run creates neither state directory, state file, lock file, nor subprocess.
@@ -1786,6 +1814,8 @@ async fn run_local_cascade_skips_exhausted_cooling_down_and_failed_profiles_and_
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
 
     // Seed `b-ex` to hourly cap 1, and put `b-cd` into cooldown.
@@ -1871,6 +1901,8 @@ async fn coderabbit_cli_splices_extra_args_before_double_dash_and_command_ignore
         env: Arc::new(MapEnv::from_pairs([("PATH", system_path())])),
         fresh: true,
         instructions: vec![".coderabbit.yaml".to_owned(), "doc-{base}.md".to_owned()],
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
 
     // 1. Splices before `--` and leaves literal `{base}` untouched.
@@ -1942,6 +1974,8 @@ async fn coderabbit_cli_splices_extra_args_before_double_dash_and_command_ignore
         env: Arc::clone(&rt.env),
         fresh: false,
         instructions: vec!["bad\0secret.md".to_owned()],
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     };
     assert!(matches!(
         adapter.run(&nul_rt, Duration::from_secs(10)).await,

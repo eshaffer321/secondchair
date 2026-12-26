@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -135,6 +135,186 @@ fn file_id(meta: &fs::Metadata) -> FileId {
     }
 }
 
+/// Result of reading a regular repository-relative file without following
+/// symlinks, enforcing path containment and a strict byte limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BoundedFileRead {
+    Ok(Vec<u8>),
+    Missing,
+    Symlink,
+    NotRegularFile,
+    TooLarge,
+    InvalidPath,
+    Unreadable,
+}
+
+fn is_safe_relative_path(rel_path: &str) -> bool {
+    if rel_path.is_empty()
+        || rel_path.contains('\0')
+        || rel_path.contains('\\')
+        || rel_path.contains(':')
+    {
+        return false;
+    }
+    let mut has_component = false;
+    for comp in Path::new(rel_path).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return false;
+        }
+        has_component = true;
+    }
+    has_component
+}
+
+/// Reads `rel_path` under `repo_root` up to `max_bytes`, rejecting absolute or
+/// traversal paths, symlinks (in parent directories or leaf), non-regular
+/// files, and concurrent TOCTOU directory/file swaps.
+pub(crate) fn read_bounded_regular_file(
+    repo_root: &Path,
+    rel_path: &str,
+    max_bytes: u64,
+) -> BoundedFileRead {
+    read_bounded_regular_file_with_hook(
+        repo_root,
+        rel_path,
+        max_bytes,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn read_bounded_regular_file_with_hook(
+    repo_root: &Path,
+    rel_path: &str,
+    max_bytes: u64,
+    #[cfg(test)] before_open_hook: Option<&dyn Fn()>,
+) -> BoundedFileRead {
+    if !is_safe_relative_path(rel_path) {
+        return BoundedFileRead::InvalidPath;
+    }
+    let Ok(canonical_root) = fs::canonicalize(repo_root) else {
+        return BoundedFileRead::Unreadable;
+    };
+
+    // Walk every relative parent directory without following symlinks and record
+    // its identity so a post-check parent swap cannot silently redirect reads.
+    let rel = Path::new(rel_path);
+    let mut current = repo_root.to_path_buf();
+    let mut parent_ids: Vec<(std::path::PathBuf, Option<FileId>)> = Vec::new();
+    let mut components = rel.components().peekable();
+    while let Some(comp) = components.next() {
+        current.push(comp);
+        if components.peek().is_some() {
+            let meta = match fs::symlink_metadata(&current) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => return BoundedFileRead::Missing,
+                Err(_) => return BoundedFileRead::Unreadable,
+            };
+            if meta.file_type().is_symlink() {
+                return BoundedFileRead::Symlink;
+            }
+            if !meta.file_type().is_dir() {
+                return BoundedFileRead::NotRegularFile;
+            }
+            #[cfg(unix)]
+            let id = Some(file_id(&meta));
+            #[cfg(not(unix))]
+            let id = None;
+            parent_ids.push((current.clone(), id));
+        }
+    }
+
+    let path = current;
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return BoundedFileRead::Missing,
+        Err(_) => return BoundedFileRead::Unreadable,
+    };
+    if meta.file_type().is_symlink() {
+        return BoundedFileRead::Symlink;
+    }
+    if !meta.file_type().is_file() {
+        return BoundedFileRead::NotRegularFile;
+    }
+    if meta.len() > max_bytes {
+        return BoundedFileRead::TooLarge;
+    }
+    #[cfg(unix)]
+    let expected_file_id = file_id(&meta);
+
+    #[cfg(test)]
+    if let Some(hook) = before_open_hook {
+        hook();
+    }
+
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return BoundedFileRead::Missing,
+        Err(_) => return BoundedFileRead::Unreadable,
+    };
+
+    // Re-verify opened FD identity, every parent directory identity, and
+    // canonical containment before reading a single byte.
+    let Ok(opened_meta) = file.metadata() else {
+        return BoundedFileRead::Unreadable;
+    };
+    if !opened_meta.file_type().is_file() {
+        return BoundedFileRead::NotRegularFile;
+    }
+    if opened_meta.len() > max_bytes {
+        return BoundedFileRead::TooLarge;
+    }
+    #[cfg(unix)]
+    if file_id(&opened_meta) != expected_file_id {
+        return BoundedFileRead::Symlink;
+    }
+    for (dir_path, expected_id) in &parent_ids {
+        let Ok(after_meta) = fs::symlink_metadata(dir_path) else {
+            return BoundedFileRead::Symlink;
+        };
+        if after_meta.file_type().is_symlink() || !after_meta.file_type().is_dir() {
+            return BoundedFileRead::Symlink;
+        }
+        #[cfg(unix)]
+        if expected_id.is_some_and(|id| file_id(&after_meta) != id) {
+            return BoundedFileRead::Symlink;
+        }
+        #[cfg(not(unix))]
+        let _ = expected_id;
+    }
+    let Ok(after_file_meta) = fs::symlink_metadata(&path) else {
+        return BoundedFileRead::Symlink;
+    };
+    if after_file_meta.file_type().is_symlink() || !after_file_meta.file_type().is_file() {
+        return BoundedFileRead::Symlink;
+    }
+    #[cfg(unix)]
+    if file_id(&after_file_meta) != expected_file_id {
+        return BoundedFileRead::Symlink;
+    }
+    let Ok(canonical_target) = fs::canonicalize(&path) else {
+        return BoundedFileRead::Symlink;
+    };
+    if canonical_target.strip_prefix(&canonical_root).is_err()
+        || canonical_target != canonical_root.join(rel)
+    {
+        return BoundedFileRead::Symlink;
+    }
+
+    let mut buf = Vec::new();
+    if file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return BoundedFileRead::Unreadable;
+    }
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return BoundedFileRead::TooLarge;
+    }
+    BoundedFileRead::Ok(buf)
+}
+
 fn read_bounded_no_symlink(repo_root: &Path, rel_path: &str) -> BoundedRead {
     read_bounded_no_symlink_with_hook(
         repo_root,
@@ -149,127 +329,22 @@ fn read_bounded_no_symlink_with_hook(
     rel_path: &str,
     #[cfg(test)] before_open_hook: Option<&dyn Fn()>,
 ) -> BoundedRead {
-    let Ok(canonical_root) = fs::canonicalize(repo_root) else {
-        return BoundedRead::Unreadable;
-    };
-
-    // Walk every relative parent directory without following symlinks and record
-    // its identity so a post-check parent swap cannot silently redirect reads.
-    let rel = Path::new(rel_path);
-    let mut current = repo_root.to_path_buf();
-    let mut parent_ids: Vec<(std::path::PathBuf, Option<FileId>)> = Vec::new();
-    let mut components = rel.components().peekable();
-    while let Some(comp) = components.next() {
-        current.push(comp);
-        if components.peek().is_some() {
-            let meta = match fs::symlink_metadata(&current) {
-                Ok(m) => m,
-                Err(err) if err.kind() == ErrorKind::NotFound => return BoundedRead::Missing,
-                Err(_) => return BoundedRead::Unreadable,
-            };
-            if meta.file_type().is_symlink() {
-                return BoundedRead::Symlink;
-            }
-            if !meta.file_type().is_dir() {
-                return BoundedRead::NotRegularFile;
-            }
-            #[cfg(unix)]
-            let id = Some(file_id(&meta));
-            #[cfg(not(unix))]
-            let id = None;
-            parent_ids.push((current.clone(), id));
-        }
-    }
-
-    let path = current;
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return BoundedRead::Missing,
-        Err(_) => return BoundedRead::Unreadable,
-    };
-    if meta.file_type().is_symlink() {
-        return BoundedRead::Symlink;
-    }
-    if !meta.file_type().is_file() {
-        return BoundedRead::NotRegularFile;
-    }
-    if meta.len() > MAX_VENDOR_CONFIG_BYTES {
-        return BoundedRead::TooLarge;
-    }
-    #[cfg(unix)]
-    let expected_file_id = file_id(&meta);
-
-    #[cfg(test)]
-    if let Some(hook) = before_open_hook {
-        hook();
-    }
-
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return BoundedRead::Missing,
-        Err(_) => return BoundedRead::Unreadable,
-    };
-
-    // Re-verify opened FD identity, every parent directory identity, and
-    // canonical containment before reading a single byte.
-    let Ok(opened_meta) = file.metadata() else {
-        return BoundedRead::Unreadable;
-    };
-    if !opened_meta.file_type().is_file() {
-        return BoundedRead::NotRegularFile;
-    }
-    if opened_meta.len() > MAX_VENDOR_CONFIG_BYTES {
-        return BoundedRead::TooLarge;
-    }
-    #[cfg(unix)]
-    if file_id(&opened_meta) != expected_file_id {
-        return BoundedRead::Symlink;
-    }
-    for (dir_path, expected_id) in &parent_ids {
-        let Ok(after_meta) = fs::symlink_metadata(dir_path) else {
-            return BoundedRead::Symlink;
-        };
-        if after_meta.file_type().is_symlink() || !after_meta.file_type().is_dir() {
-            return BoundedRead::Symlink;
-        }
-        #[cfg(unix)]
-        if expected_id.is_some_and(|id| file_id(&after_meta) != id) {
-            return BoundedRead::Symlink;
-        }
-        #[cfg(not(unix))]
-        let _ = expected_id;
-    }
-    let Ok(after_file_meta) = fs::symlink_metadata(&path) else {
-        return BoundedRead::Symlink;
-    };
-    if after_file_meta.file_type().is_symlink() || !after_file_meta.file_type().is_file() {
-        return BoundedRead::Symlink;
-    }
-    #[cfg(unix)]
-    if file_id(&after_file_meta) != expected_file_id {
-        return BoundedRead::Symlink;
-    }
-    let Ok(canonical_target) = fs::canonicalize(&path) else {
-        return BoundedRead::Symlink;
-    };
-    if canonical_target != canonical_root.join(rel) {
-        return BoundedRead::Symlink;
-    }
-
-    let mut buf = Vec::new();
-    if file
-        .take(MAX_VENDOR_CONFIG_BYTES.saturating_add(1))
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return BoundedRead::Unreadable;
-    }
-    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_VENDOR_CONFIG_BYTES {
-        return BoundedRead::TooLarge;
-    }
-    match String::from_utf8(buf) {
-        Ok(text) => BoundedRead::Content(text),
-        Err(_) => BoundedRead::InvalidUtf8,
+    match read_bounded_regular_file_with_hook(
+        repo_root,
+        rel_path,
+        MAX_VENDOR_CONFIG_BYTES,
+        #[cfg(test)]
+        before_open_hook,
+    ) {
+        BoundedFileRead::Ok(buf) => match String::from_utf8(buf) {
+            Ok(text) => BoundedRead::Content(text),
+            Err(_) => BoundedRead::InvalidUtf8,
+        },
+        BoundedFileRead::Missing => BoundedRead::Missing,
+        BoundedFileRead::Symlink => BoundedRead::Symlink,
+        BoundedFileRead::NotRegularFile => BoundedRead::NotRegularFile,
+        BoundedFileRead::TooLarge => BoundedRead::TooLarge,
+        BoundedFileRead::InvalidPath | BoundedFileRead::Unreadable => BoundedRead::Unreadable,
     }
 }
 
@@ -1131,6 +1206,46 @@ mod tests {
         ];
         for (yaml, expected) in cases {
             assert_eq!(scan_coderabbit_auto_review(yaml), expected, "yaml={yaml}");
+        }
+    }
+
+    #[test]
+    fn read_bounded_regular_file_blocks_traversal_and_symlinks() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(repo.join("ok.md"), b"hello").unwrap();
+        fs::write(outside.join("secret.md"), b"secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.md"), repo.join("link.md")).unwrap();
+
+        assert_eq!(
+            read_bounded_regular_file(&repo, "ok.md", 16),
+            BoundedFileRead::Ok(b"hello".to_vec())
+        );
+        assert_eq!(
+            read_bounded_regular_file(&repo, "ok.md", 4),
+            BoundedFileRead::TooLarge
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            read_bounded_regular_file(&repo, "link.md", 16),
+            BoundedFileRead::Symlink
+        );
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../outside/secret.md",
+            "a\\b.md",
+            "c:foo",
+        ] {
+            assert_eq!(
+                read_bounded_regular_file(&repo, bad, 64),
+                BoundedFileRead::InvalidPath,
+                "path={bad:?}"
+            );
         }
     }
 }

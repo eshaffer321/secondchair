@@ -56,6 +56,10 @@ use crate::github::client::{
     build_default_http_client,
 };
 use crate::local::coderabbit_cli::has_config_flag;
+use crate::local::greptile_cli::{
+    GreptileInstructionsLoadError, GreptileInstructionsPlan, has_instructions_flag,
+    load_greptile_instructions,
+};
 use crate::local::state::{
     FileLocalStore, LOCAL_STATE_SCHEMA_VERSION, LocalState, ResetOptions, default_local_state_path,
 };
@@ -230,10 +234,13 @@ pub struct RunArgs {
     #[arg(long)]
     pub fresh: bool,
 
-    /// Repo-relative instruction file forwarded via `-c` to `coderabbit-cli` (repeatable).
+    /// Repo-relative instruction file forwarded to `coderabbit-cli` (via `-c`) and
+    /// `greptile-cli` (as inline `--instructions=<TEXT>`, repeatable).
     ///
-    /// Prepends `.coderabbit.yaml` first when present as a regular file. Never accepts
-    /// `-c`/`--config` aliases (which collide with global `--config <PATH>`).
+    /// For `coderabbit-cli`, prepends `.coderabbit.yaml` first when present as a regular file.
+    /// For `greptile-cli`, `.coderabbit.yaml` is excluded and combined contents exceeding
+    /// 2,000 UTF-16 code units (or failing content checks) are omitted with a warning.
+    /// Never accepts `-c`/`--config` aliases (which collide with global `--config <PATH>`).
     #[arg(
         long = "instructions",
         value_name = "PATH",
@@ -1168,15 +1175,25 @@ async fn execute_run(
     let profiles = resolve_local_profiles(&user_cfg, repo_cfg.as_ref())?;
     let has_runtime_flags = args.fresh || !args.instructions.is_empty();
     let profile_kinds: BTreeMap<ProviderName, ProviderKind> = if has_runtime_flags {
-        let kinds: BTreeMap<ProviderName, ProviderKind> = profiles
+        profiles
             .iter()
             .map(|(id, profile)| ((*id).clone(), profile.kind()))
-            .collect();
-        if !kinds
-            .values()
-            .any(|&kind| kind == ProviderKind::CodeRabbitCli)
-        {
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let has_coderabbit_cli = profile_kinds
+        .values()
+        .any(|&kind| kind == ProviderKind::CodeRabbitCli);
+    let has_greptile_cli = profile_kinds
+        .values()
+        .any(|&kind| kind == ProviderKind::GreptileCli);
+    if has_runtime_flags {
+        if args.fresh && !has_coderabbit_cli {
             return Err(ValidationError::NoCodeRabbitCliProfile.into());
+        }
+        if !args.instructions.is_empty() && !has_coderabbit_cli && !has_greptile_cli {
+            return Err(ValidationError::NoInstructionsCapableProfile.into());
         }
         if !args.instructions.is_empty() {
             for (profile_id, profile) in &profiles {
@@ -1188,13 +1205,29 @@ async fn execute_run(
                     }
                     .into());
                 }
+                if profile.kind() == ProviderKind::GreptileCli
+                    && profile.argv().is_some_and(has_instructions_flag)
+                {
+                    return Err(ValidationError::GreptileProfileInstructionsConflict {
+                        profile: (*profile_id).clone(),
+                    }
+                    .into());
+                }
             }
         }
-        kinds
+    }
+    let validated_instructions =
+        validate_instruction_paths(&worktree_root, &args.instructions, has_coderabbit_cli)?;
+    let greptile_instructions = if !validated_instructions.user_paths.is_empty() && has_greptile_cli
+    {
+        load_greptile_instructions(&worktree_root, &validated_instructions.user_paths).map_err(
+            |GreptileInstructionsLoadError::SymlinkRefused { path }| CliError::SymlinkRefused {
+                path: path.into(),
+            },
+        )?
     } else {
-        BTreeMap::new()
+        None
     };
-    let instructions = validate_instruction_paths(&worktree_root, &args.instructions)?;
     let state_path = resolve_state_file_path(
         paths.state_file.as_deref(),
         user_cfg.state_file.as_deref(),
@@ -1212,7 +1245,7 @@ async fn execute_run(
         profile_count = profiles.len(),
         dry_run = args.dry_run,
         fresh = args.fresh,
-        instructions_count = instructions.len(),
+        instructions_count = validated_instructions.user_paths.len(),
         "starting local run"
     );
 
@@ -1232,7 +1265,9 @@ async fn execute_run(
         repo: None,
         env,
         fresh: args.fresh,
-        instructions,
+        instructions: validated_instructions.user_paths,
+        prepend_coderabbit_yaml: validated_instructions.prepend_coderabbit_yaml,
+        greptile_instructions: greptile_instructions.clone(),
     };
     let mut report = run_local(
         &profiles,
@@ -1256,14 +1291,13 @@ async fn execute_run(
     }
 
     if has_runtime_flags {
-        let fallback_profiles = fallback_profiles_for_report(&report, &profile_kinds);
-        if let Some(warning) = format_fallback_runtime_flags_warning(
-            &fallback_profiles,
+        warnings.extend(collect_runtime_flag_warnings(
+            &report,
+            &profile_kinds,
             args.fresh,
             !args.instructions.is_empty(),
-        ) {
-            warnings.push(warning);
-        }
+            greptile_instructions.as_ref(),
+        ));
     }
 
     Ok(CommandExecution {
@@ -1273,12 +1307,21 @@ async fn execute_run(
     })
 }
 
+struct ValidatedInstructions {
+    user_paths: Vec<String>,
+    prepend_coderabbit_yaml: bool,
+}
+
 fn validate_instruction_paths(
     worktree_root: &Path,
     raw_instructions: &[String],
-) -> Result<Vec<String>, CliError> {
+    inspect_coderabbit_yaml: bool,
+) -> Result<ValidatedInstructions, CliError> {
     if raw_instructions.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ValidatedInstructions {
+            user_paths: Vec::new(),
+            prepend_coderabbit_yaml: false,
+        });
     }
     for raw in raw_instructions {
         if raw.starts_with('-') {
@@ -1294,24 +1337,26 @@ fn validate_instruction_paths(
 
     let canonical_root = canonicalize_repo_root(worktree_root).map_err(CliError::Sync)?;
     let mut seen = BTreeSet::new();
-    let mut resolved = Vec::new();
+    let mut user_paths = Vec::new();
+    let mut prepend_coderabbit_yaml = false;
 
-    match inspect_rel_path_readonly(worktree_root, &canonical_root, CODERABBIT_CONFIG_PATH) {
-        Ok(TargetFileState::ExistingFile(_)) => {
-            seen.insert(CODERABBIT_CONFIG_PATH.to_owned());
-            resolved.push(CODERABBIT_CONFIG_PATH.to_owned());
-        }
-        Ok(TargetFileState::Missing(_)) => {}
-        Err(SyncError::SymlinkRefused { path }) => {
-            return Err(CliError::SymlinkRefused { path });
-        }
-        Err(SyncError::OverwriteRefused { .. }) => {
-            return Err(ValidationError::InvalidInstructionsPath {
-                reason: "`.coderabbit.yaml` must be a regular file",
+    if inspect_coderabbit_yaml {
+        match inspect_rel_path_readonly(worktree_root, &canonical_root, CODERABBIT_CONFIG_PATH) {
+            Ok(TargetFileState::ExistingFile(_)) => {
+                prepend_coderabbit_yaml = true;
             }
-            .into());
+            Ok(TargetFileState::Missing(_)) => {}
+            Err(SyncError::SymlinkRefused { path }) => {
+                return Err(CliError::SymlinkRefused { path });
+            }
+            Err(SyncError::OverwriteRefused { .. }) => {
+                return Err(ValidationError::InvalidInstructionsPath {
+                    reason: "`.coderabbit.yaml` must be a regular file",
+                }
+                .into());
+            }
+            Err(err) => return Err(CliError::Sync(err)),
         }
-        Err(err) => return Err(CliError::Sync(err)),
     }
 
     for raw in raw_instructions {
@@ -1324,7 +1369,7 @@ fn validate_instruction_paths(
                     .unwrap_or_else(|| raw.clone());
                 if seen.insert(rel.clone()) {
                     seen.insert(raw.clone());
-                    resolved.push(rel);
+                    user_paths.push(rel);
                 }
             }
             Ok(TargetFileState::Missing(_)) => {
@@ -1346,7 +1391,10 @@ fn validate_instruction_paths(
         }
     }
 
-    Ok(resolved)
+    Ok(ValidatedInstructions {
+        user_paths,
+        prepend_coderabbit_yaml,
+    })
 }
 
 fn canonical_relative_posix(canonical_root: &Path, canonical_path: &Path) -> Option<String> {
@@ -1361,16 +1409,15 @@ fn canonical_relative_posix(canonical_root: &Path, canonical_path: &Path) -> Opt
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-fn fallback_profiles_for_report<'a>(
+fn profiles_used_in_report<'a>(
     report: &'a LocalRunReport,
     profile_kinds: &BTreeMap<ProviderName, ProviderKind>,
+    predicate: impl Fn(Option<ProviderKind>) -> bool,
 ) -> Vec<&'a ProviderName> {
-    let is_fallback =
-        |profile: &ProviderName| profile_kinds.get(profile) != Some(&ProviderKind::CodeRabbitCli);
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    let mut push_if_fallback = |profile: &'a ProviderName| {
-        if is_fallback(profile) && seen.insert(profile) {
+    let mut push_if_match = |profile: &'a ProviderName| {
+        if predicate(profile_kinds.get(profile).copied()) && seen.insert(profile) {
             out.push(profile);
         }
     };
@@ -1383,22 +1430,46 @@ fn fallback_profiles_for_report<'a>(
             profile, attempts, ..
         } => {
             for attempt in attempts {
-                push_if_fallback(&attempt.profile);
+                push_if_match(&attempt.profile);
             }
-            push_if_fallback(profile);
+            push_if_match(profile);
         }
         LocalRunReport::DryRunSelected { profile, .. } => {
-            push_if_fallback(profile);
+            push_if_match(profile);
         }
         LocalRunReport::AllExhausted { attempts, .. }
         | LocalRunReport::AllFailed { attempts, .. } => {
             for attempt in attempts {
-                push_if_fallback(&attempt.profile);
+                push_if_match(&attempt.profile);
             }
         }
         LocalRunReport::DryRunAllExhausted { .. } => {}
     }
     out
+}
+
+#[cfg(test)]
+fn fallback_profiles_for_report<'a>(
+    report: &'a LocalRunReport,
+    profile_kinds: &BTreeMap<ProviderName, ProviderKind>,
+) -> Vec<&'a ProviderName> {
+    profiles_used_in_report(report, profile_kinds, |kind| {
+        kind != Some(ProviderKind::CodeRabbitCli)
+    })
+}
+
+fn format_profile_list(profiles: &[&ProviderName]) -> (&'static str, String) {
+    let joined = profiles
+        .iter()
+        .map(|profile| format!("`{profile}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if profiles.len() == 1 {
+        "profile"
+    } else {
+        "profiles"
+    };
+    (noun, joined)
 }
 
 fn format_fallback_runtime_flags_warning(
@@ -1415,19 +1486,68 @@ fn format_fallback_runtime_flags_warning(
         (false, true) => "`--instructions`",
         (false, false) => unreachable!(),
     };
-    let joined = profiles
-        .iter()
-        .map(|profile| format!("`{profile}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let noun = if profiles.len() == 1 {
-        "profile"
-    } else {
-        "profiles"
-    };
+    let (noun, joined) = format_profile_list(profiles);
     Some(format!(
         "fell back to non-`coderabbit-cli` {noun} {joined}; ignored {flags}"
     ))
+}
+
+fn collect_runtime_flag_warnings(
+    report: &LocalRunReport,
+    profile_kinds: &BTreeMap<ProviderName, ProviderKind>,
+    fresh: bool,
+    has_instructions: bool,
+    greptile_instructions: Option<&GreptileInstructionsPlan>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let fresh_ignored = if fresh {
+        profiles_used_in_report(report, profile_kinds, |kind| {
+            kind != Some(ProviderKind::CodeRabbitCli)
+        })
+    } else {
+        Vec::new()
+    };
+    let instructions_ignored = if has_instructions {
+        profiles_used_in_report(report, profile_kinds, |kind| {
+            !matches!(
+                kind,
+                Some(ProviderKind::CodeRabbitCli | ProviderKind::GreptileCli)
+            )
+        })
+    } else {
+        Vec::new()
+    };
+
+    if !fresh_ignored.is_empty() && fresh_ignored == instructions_ignored {
+        if let Some(warning) = format_fallback_runtime_flags_warning(&fresh_ignored, true, true) {
+            warnings.push(warning);
+        }
+    } else {
+        if let Some(warning) = format_fallback_runtime_flags_warning(&fresh_ignored, true, false) {
+            warnings.push(warning);
+        }
+        if !instructions_ignored.is_empty() {
+            let (noun, joined) = format_profile_list(&instructions_ignored);
+            warnings.push(format!(
+                "fell back to {noun} {joined} without `--instructions` support; ignored `--instructions`"
+            ));
+        }
+    }
+
+    if let Some(GreptileInstructionsPlan::Omitted(reason)) = greptile_instructions {
+        let greptile_used = profiles_used_in_report(report, profile_kinds, |kind| {
+            kind == Some(ProviderKind::GreptileCli)
+        });
+        if !greptile_used.is_empty() {
+            let (noun, joined) = format_profile_list(&greptile_used);
+            warnings.push(format!(
+                "omitted `--instructions` for `greptile-cli` {noun} {joined}: {}; Greptile will still apply repo `.greptile/` config",
+                reason.describe()
+            ));
+        }
+    }
+
+    warnings
 }
 
 async fn execute_status(

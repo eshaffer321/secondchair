@@ -31,6 +31,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use tracing::warn;
 
+use crate::config::detect::CODERABBIT_CONFIG_PATH;
 use crate::config::{CodeRabbitCliProfile, StdinMode};
 use crate::duration::parse_human_duration;
 use crate::local::subprocess::{
@@ -386,7 +387,17 @@ fn build_extra_args(
             ));
         }
         extra.push("-c".to_owned());
-        extra.extend(rt.instructions.iter().cloned());
+        if rt.prepend_coderabbit_yaml {
+            extra.push(CODERABBIT_CONFIG_PATH.to_owned());
+            extra.extend(
+                rt.instructions
+                    .iter()
+                    .filter(|p| !p.eq_ignore_ascii_case(CODERABBIT_CONFIG_PATH))
+                    .cloned(),
+            );
+        } else {
+            extra.extend(rt.instructions.iter().cloned());
+        }
     }
     Ok(extra)
 }
@@ -970,6 +981,8 @@ mod tests {
             env: std::sync::Arc::new(crate::env::test_support::MapEnv::default()),
             fresh: true,
             instructions: vec![".coderabbit.yaml".to_owned(), "doc-{base}.md".to_owned()],
+            prepend_coderabbit_yaml: false,
+            greptile_instructions: None,
         };
         let already_fresh: Vec<String> = ["coderabbit", "review", "--fresh", "--agent"]
             .into_iter()

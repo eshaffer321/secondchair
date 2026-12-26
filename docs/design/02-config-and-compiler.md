@@ -198,7 +198,7 @@ During `init` and `status` in v0.1 (before `sync` ships in `v0.2.0`), `secondcha
 ### 6.1 `sync.enabled`, Deduplication & Deep-Merge
 
 * If `sync.enabled == false`, `sync` and `sync --check` exit `0` with a `"sync disabled"` message, and `init` skips running `sync`.
-* `compiler::vendor_config_kind(provider, repo_cfg) -> Option<VendorConfigKind>` deduplicates **enabled** providers into a `BTreeSet<VendorConfigKind>` (`coderabbit` + `coderabbit-cli` profile → one `CodeRabbit`; `claude` profile → `Claude` when `claude_review_md == "auto"` or `"always"`).
+* `compiler::vendor_config_kind(provider, repo_cfg) -> Option<VendorConfigKind>` deduplicates **enabled** providers into a `BTreeSet<VendorConfigKind>` (`coderabbit` + `coderabbit-cli` profile → one `CodeRabbit`; `greptile` + `greptile-cli` profile → one `Greptile`; `claude` profile → `Claude` when `claude_review_md == "auto"` or `"always"`).
 * Deep-merge of `[overrides.<vendor>]` onto the emitter's base `serde_json::Value::Object` (`BTreeMap`-backed): objects merge recursively; scalars and arrays **replace** outright. *(TOML has no native `null`, so there is no `null` replacement convention.)*
 
 ### 6.2 Per-Vendor Mapping Tables

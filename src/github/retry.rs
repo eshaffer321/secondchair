@@ -5,9 +5,10 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike as _, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 
+pub use crate::quota::parse_http_date;
 use crate::quota::{MAX_BILLING_RETRY_AFTER_SECONDS, truncate_seconds};
 
 /// Maximum number of automatic retries for retryable GitHub requests (`01 §5`).
@@ -153,122 +154,6 @@ pub fn extract_rate_limit_info(
     })
 }
 
-/// Parses an RFC 9110 §5.6.7 `HTTP-date` in GMT/UTC.
-#[must_use]
-pub fn parse_http_date(value: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let trimmed = value.trim();
-    parse_imf_fixdate(trimmed)
-        .or_else(|| parse_rfc850_date(trimmed, now))
-        .or_else(|| parse_asctime_date(trimmed))
-}
-
-fn parse_imf_fixdate(s: &str) -> Option<DateTime<Utc>> {
-    // Example: "Sun, 06 Nov 1994 08:49:37 GMT"
-    let mut parts = s.split(' ');
-    let day_name = parts.next()?.strip_suffix(',')?;
-    if !is_short_weekday(day_name) {
-        return None;
-    }
-    let day = parse_exact_u32(parts.next()?, 2)?;
-    let month = parse_month(parts.next()?)?;
-    let year = i32::try_from(parse_exact_u32(parts.next()?, 4)?).ok()?;
-    let (hour, min, sec) = parse_hms(parts.next()?)?;
-    if parts.next()? != "GMT" || parts.next().is_some() {
-        return None;
-    }
-    build_utc(year, month, day, hour, min, sec)
-}
-
-fn parse_rfc850_date(s: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    // Example: "Sunday, 06-Nov-94 08:49:37 GMT"
-    let mut parts = s.split(' ');
-    let day_name = parts.next()?.strip_suffix(',')?;
-    if !is_long_weekday(day_name) {
-        return None;
-    }
-    let date_part = parts.next()?;
-    let mut dmy = date_part.split('-');
-    let day = parse_exact_u32(dmy.next()?, 2)?;
-    let month = parse_month(dmy.next()?)?;
-    let yy = i32::try_from(parse_exact_u32(dmy.next()?, 2)?).ok()?;
-    if dmy.next().is_some() {
-        return None;
-    }
-    let (hour, min, sec) = parse_hms(parts.next()?)?;
-    if parts.next()? != "GMT" || parts.next().is_some() {
-        return None;
-    }
-    let year = expand_two_digit_year(yy, now.year())?;
-    build_utc(year, month, day, hour, min, sec)
-}
-
-fn parse_asctime_date(s: &str) -> Option<DateTime<Utc>> {
-    // Example: "Sun Nov  6 08:49:37 1994"
-    let mut parts = s.split_ascii_whitespace();
-    let day_name = parts.next()?;
-    if !is_short_weekday(day_name) {
-        return None;
-    }
-    let month = parse_month(parts.next()?)?;
-    let day_str = parts.next()?;
-    if !(1..=2).contains(&day_str.len()) || !day_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let day = day_str.parse::<u32>().ok()?;
-    let (hour, min, sec) = parse_hms(parts.next()?)?;
-    let year = i32::try_from(parse_exact_u32(parts.next()?, 4)?).ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    build_utc(year, month, day, hour, min, sec)
-}
-
-fn expand_two_digit_year(yy: i32, now_year: i32) -> Option<i32> {
-    let century = now_year.div_euclid(100).checked_mul(100)?;
-    let mut year = century.checked_add(yy)?;
-    if let Some(future_limit) = now_year.checked_add(50)
-        && year > future_limit
-    {
-        year = year.checked_sub(100)?;
-    } else if let Some(past_limit) = now_year.checked_sub(50)
-        && year <= past_limit
-    {
-        year = year.checked_add(100)?;
-    }
-    Some(year)
-}
-
-fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = s.split(':');
-    let hour = parse_exact_u32(parts.next()?, 2)?;
-    let min = parse_exact_u32(parts.next()?, 2)?;
-    let sec = parse_exact_u32(parts.next()?, 2)?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((hour, min, sec))
-}
-
-fn build_utc(
-    year: i32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    min: u32,
-    sec: u32,
-) -> Option<DateTime<Utc>> {
-    NaiveDate::from_ymd_opt(year, month, day)?
-        .and_hms_opt(hour, min, sec)
-        .map(|dt| dt.and_utc())
-}
-
-fn parse_exact_u32(s: &str, len: usize) -> Option<u32> {
-    if s.len() != len || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<u32>().ok()
-}
-
 fn parse_ascii_digits_saturating(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -289,35 +174,6 @@ fn add_clamped_seconds(now_sec: DateTime<Utc>, seconds: u64) -> DateTime<Utc> {
         .and_then(|delta| now_sec.checked_add_signed(delta))
         .map(truncate_seconds)
         .unwrap_or(max_utc)
-}
-
-fn is_short_weekday(s: &str) -> bool {
-    matches!(s, "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun")
-}
-
-fn is_long_weekday(s: &str) -> bool {
-    matches!(
-        s,
-        "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday"
-    )
-}
-
-fn parse_month(s: &str) -> Option<u32> {
-    match s {
-        "Jan" => Some(1),
-        "Feb" => Some(2),
-        "Mar" => Some(3),
-        "Apr" => Some(4),
-        "May" => Some(5),
-        "Jun" => Some(6),
-        "Jul" => Some(7),
-        "Aug" => Some(8),
-        "Sep" => Some(9),
-        "Oct" => Some(10),
-        "Nov" => Some(11),
-        "Dec" => Some(12),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

@@ -124,6 +124,8 @@ fn runtime_for(repo: &Path) -> LocalRuntime {
         env: Arc::new(MapEnv::base_unix()),
         fresh: false,
         instructions: Vec::new(),
+        prepend_coderabbit_yaml: false,
+        greptile_instructions: None,
     }
 }
 

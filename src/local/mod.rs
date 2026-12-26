@@ -9,6 +9,7 @@
 pub mod agy_cli;
 pub mod coderabbit_cli;
 pub mod command;
+pub mod greptile_cli;
 pub mod state;
 pub mod subprocess;
 
@@ -31,6 +32,7 @@ use crate::error::{StateError, exit_code};
 use crate::local::agy_cli::{AgyCliAdapter, QUOTA_FLOOR_REACHED_REASON};
 use crate::local::coderabbit_cli::{CodeRabbitCliAdapter, PAID_CREDITS_CONFIRMATION_REASON};
 use crate::local::command::CommandAdapter;
+use crate::local::greptile_cli::{GreptileCliAdapter, GreptileInstructionsPlan};
 use crate::local::state::{
     BucketCandidate, CooldownReason, CooldownSpec, FileLocalStore, ReservationSettlement,
     SkipReason,
@@ -60,6 +62,8 @@ pub struct LocalRuntime {
     pub env: Arc<dyn EnvLookup>,
     pub fresh: bool,
     pub instructions: Vec<String>,
+    pub prepend_coderabbit_yaml: bool,
+    pub greptile_instructions: Option<GreptileInstructionsPlan>,
 }
 
 impl fmt::Debug for LocalRuntime {
@@ -71,6 +75,8 @@ impl fmt::Debug for LocalRuntime {
             .field("repo", &self.repo)
             .field("fresh", &self.fresh)
             .field("instructions_count", &self.instructions.len())
+            .field("prepend_coderabbit_yaml", &self.prepend_coderabbit_yaml)
+            .field("greptile_instructions", &self.greptile_instructions)
             .field("env", &"[REDACTED]")
             .finish()
     }
@@ -135,6 +141,9 @@ pub fn adapter_for_profile(
         }
         LocalProfileConfig::AgyCli(cfg) => {
             Box::new(AgyCliAdapter::new(profile_id, cfg.clone(), clock))
+        }
+        LocalProfileConfig::GreptileCli(cfg) => {
+            Box::new(GreptileCliAdapter::new(profile_id, cfg.clone(), clock))
         }
         LocalProfileConfig::Command(cfg) => Box::new(CommandAdapter::new(profile_id, cfg.clone())),
     }
@@ -802,7 +811,7 @@ fn redact_and_tail_bounded(input: &str, needles: &[String], max_bytes: usize) ->
     tail.finish()
 }
 
-fn strip_terminal_and_control(input: &str) -> String {
+pub(crate) fn strip_terminal_and_control(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -1006,6 +1015,8 @@ mod tests {
             env: Arc::new(MapEnv::default()),
             fresh: false,
             instructions: Vec::new(),
+            prepend_coderabbit_yaml: false,
+            greptile_instructions: None,
         }
     }
 
@@ -1431,6 +1442,8 @@ mod tests {
             env: Arc::new(MapEnv::from_pairs([("API_KEY", secret)])),
             fresh: false,
             instructions: vec![".coderabbit/instructions/sk-secret.md".to_owned()],
+            prepend_coderabbit_yaml: false,
+            greptile_instructions: None,
         };
         let debug = format!("{rt:?}");
         assert!(!debug.contains(secret));
