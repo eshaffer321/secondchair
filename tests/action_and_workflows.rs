@@ -4,6 +4,9 @@
 //! Uses only Rust `std` (plus workspace `toml` and `tempfile`) and minimal Unix
 //! POSIX `sh`/`bash` subprocesses—no Python, no YAML crate, and no network access.
 
+#[cfg(unix)]
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1368,8 +1371,7 @@ mod unix_exec {
 
     fn write_exec(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::common::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
 

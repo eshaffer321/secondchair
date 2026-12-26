@@ -1,5 +1,8 @@
 //! End-to-end binary integration tests for Slice 1A.4 (`secondchair` local CLI).
 
+#[cfg(unix)]
+mod common;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -85,11 +88,8 @@ fn sh_quote(path: &Path) -> String {
 
 #[cfg(unix)]
 fn write_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&path, &format!("#!/bin/sh\nset -eu\n{body}\n"));
     path
 }
 

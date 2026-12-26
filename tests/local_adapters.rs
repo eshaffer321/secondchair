@@ -1,6 +1,9 @@
 //! Stub-script and integration tests proving Slice 1A.3 invariants from
 //! `docs/design/06-roadmap-and-verification.md` (§3 and §5 scenarios 11–12).
 
+#[cfg(unix)]
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::num::NonZeroU32;
@@ -91,23 +94,15 @@ fn system_path() -> String {
 
 #[cfg(unix)]
 fn write_script(dir: &Path, name: &str, body: &str) -> String {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let path = dir.join(name);
-    let content = format!("#!/bin/sh\nset -eu\n{body}\n");
-    fs::write(&path, content).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&path, &format!("#!/bin/sh\nset -eu\n{body}\n"));
     path.to_str().unwrap().to_owned()
 }
 
 #[cfg(unix)]
 fn write_raw_script(dir: &Path, name: &str, body: &str) -> String {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let path = dir.join(name);
-    let content = format!("#!/bin/sh\n{body}\n");
-    fs::write(&path, content).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
     path.to_str().unwrap().to_owned()
 }
 
