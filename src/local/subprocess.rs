@@ -346,14 +346,24 @@ pub async fn run_subprocess(
     rt: &LocalRuntime,
     timeout: Duration,
 ) -> SubprocessOutcome {
-    run_subprocess_with_cap(spec, rt, timeout, MAX_OUTPUT_BYTES).await
+    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, None).await
 }
 
-pub(crate) async fn run_subprocess_with_cap(
+pub(crate) async fn run_subprocess_with_stdin(
+    spec: &SubprocessSpec<'_>,
+    rt: &LocalRuntime,
+    timeout: Duration,
+    stdin_bytes: Option<&[u8]>,
+) -> SubprocessOutcome {
+    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, stdin_bytes).await
+}
+
+async fn run_subprocess_with_cap_and_stdin(
     spec: &SubprocessSpec<'_>,
     rt: &LocalRuntime,
     timeout: Duration,
     output_cap: usize,
+    stdin_override: Option<&[u8]>,
 ) -> SubprocessOutcome {
     let started = Instant::now();
 
@@ -387,15 +397,16 @@ pub(crate) async fn run_subprocess_with_cap(
         };
     }
 
-    let stdin_data = match spec.stdin_mode {
-        StdinMode::None => None,
-        StdinMode::GitDiff => {
+    let owned_stdin = match (stdin_override, spec.stdin_mode) {
+        (Some(_), _) | (None, StdinMode::None) => None,
+        (None, StdinMode::GitDiff) => {
             match collect_git_diff(rt, spec.max_stdin_bytes, timeout, started).await {
                 Ok(bytes) => Some(bytes),
                 Err(outcome) => return outcome,
             }
         }
     };
+    let stdin_data = stdin_override.or(owned_stdin.as_deref());
 
     let remaining = timeout.saturating_sub(started.elapsed());
     if remaining.is_zero() {
@@ -452,7 +463,7 @@ pub(crate) async fn run_subprocess_with_cap(
 
     let run_result = drive_child_to_completion(
         &mut guard,
-        write_stdin(child_stdin, stdin_data.as_deref()),
+        write_stdin(child_stdin, stdin_data),
         read_capped(
             child_stdout,
             output_cap,
@@ -532,12 +543,17 @@ pub(crate) async fn run_subprocess_with_cap(
     }
 }
 
-async fn collect_git_diff(
+pub(crate) async fn collect_git_diff(
     rt: &LocalRuntime,
     max_stdin_bytes: usize,
     timeout: Duration,
     started: Instant,
 ) -> Result<Vec<u8>, SubprocessOutcome> {
+    if !rt.worktree_root.is_dir() {
+        return Err(SubprocessOutcome::ConfigError {
+            reason: "worktree_root does not exist or is not a directory".to_owned(),
+        });
+    }
     if max_stdin_bytes == 0 {
         return Err(SubprocessOutcome::ConfigError {
             reason: "max_stdin_bytes must be at least 1".to_owned(),

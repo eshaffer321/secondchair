@@ -415,6 +415,8 @@ pub enum ProviderKind {
     CodeRabbit,
     #[serde(rename = "coderabbit-cli")]
     CodeRabbitCli,
+    #[serde(rename = "agy-cli")]
+    AgyCli,
     Greptile,
     Cubic,
     Sourcery,
@@ -425,7 +427,7 @@ impl ProviderKind {
     /// Returns `true` for provider kinds executed locally via subprocess profiles.
     #[must_use]
     pub const fn is_local(self) -> bool {
-        matches!(self, Self::CodeRabbitCli | Self::Command)
+        matches!(self, Self::CodeRabbitCli | Self::AgyCli | Self::Command)
     }
 }
 
@@ -662,6 +664,7 @@ mod tests {
         let cases = [
             (ProviderKind::CodeRabbit, "coderabbit", false),
             (ProviderKind::CodeRabbitCli, "coderabbit-cli", true),
+            (ProviderKind::AgyCli, "agy-cli", true),
             (ProviderKind::Greptile, "greptile", false),
             (ProviderKind::Cubic, "cubic", false),
             (ProviderKind::Sourcery, "sourcery", false),

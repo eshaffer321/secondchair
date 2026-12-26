@@ -190,6 +190,34 @@ pub enum ValidationError {
     )]
     EmptyRateLimitPattern { profile: ProviderName },
 
+    #[error("profile `{profile}` has invalid `binary`: {reason}")]
+    InvalidAgyBinary {
+        profile: ProviderName,
+        reason: &'static str,
+    },
+
+    #[error("profile `{profile}` has invalid `model`: {reason}")]
+    InvalidAgyModel {
+        profile: ProviderName,
+        reason: &'static str,
+    },
+
+    #[error("profile `{profile}` has invalid `prompt`: {reason}")]
+    InvalidAgyPrompt {
+        profile: ProviderName,
+        reason: &'static str,
+    },
+
+    #[error(
+        "profile `{profile}` could not infer `quota_group` from `model` (expected `gemini-*`, `claude-*`, or `gpt-*`); set `quota_group = \"third_party\"` or `\"gemini\"` explicitly"
+    )]
+    UninferredAgyQuotaGroup { profile: ProviderName },
+
+    #[error(
+        "profile `{profile}` has invalid `min_remaining_fraction`: expected a finite number in `[0.0, 1.0)` that rounds below `1.0` at 0.01% precision"
+    )]
+    InvalidMinRemainingFraction { profile: ProviderName },
+
     #[error(
         "invalid `state_file`: path must be non-empty, absolute, and name a file (`~` is not expanded)"
     )]

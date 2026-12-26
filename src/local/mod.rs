@@ -6,6 +6,7 @@
 //! → `settle`), reusing [`state::BucketCandidate::from_profile`] so each
 //! profile persists its own `expires_at` deadline.
 
+pub mod agy_cli;
 pub mod coderabbit_cli;
 pub mod command;
 pub mod state;
@@ -23,9 +24,11 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tracing::debug;
 
+use crate::clock::Clock;
 use crate::config::{DEFAULT_COMMAND_TIMEOUT_SECONDS, LocalProfileConfig};
 use crate::env::EnvLookup;
 use crate::error::{StateError, exit_code};
+use crate::local::agy_cli::{AgyCliAdapter, QUOTA_FLOOR_REACHED_REASON};
 use crate::local::coderabbit_cli::{CodeRabbitCliAdapter, PAID_CREDITS_CONFIRMATION_REASON};
 use crate::local::command::CommandAdapter;
 use crate::local::state::{
@@ -124,10 +127,14 @@ pub trait LocalAdapter: Send + Sync {
 pub fn adapter_for_profile(
     profile_id: ProviderName,
     profile: &LocalProfileConfig,
+    clock: Arc<dyn Clock>,
 ) -> Box<dyn LocalAdapter> {
     match profile {
         LocalProfileConfig::CodeRabbitCli(cfg) => {
             Box::new(CodeRabbitCliAdapter::new(profile_id, cfg.clone()))
+        }
+        LocalProfileConfig::AgyCli(cfg) => {
+            Box::new(AgyCliAdapter::new(profile_id, cfg.clone(), clock))
         }
         LocalProfileConfig::Command(cfg) => Box::new(CommandAdapter::new(profile_id, cfg.clone())),
     }
@@ -281,9 +288,15 @@ pub async fn run_local(
     rt: &LocalRuntime,
     options: LocalRunOptions,
 ) -> Result<LocalRunReport, StateError> {
+    let clock = store.clock();
     let entries: Vec<(&LocalProfileConfig, Box<dyn LocalAdapter>)> = profiles
         .iter()
-        .map(|(id, profile)| (*profile, adapter_for_profile((*id).clone(), profile)))
+        .map(|(id, profile)| {
+            (
+                *profile,
+                adapter_for_profile((*id).clone(), profile, Arc::clone(&clock)),
+            )
+        })
         .collect();
     run_local_with_adapters(&entries, store, rt, options).await
 }
@@ -903,6 +916,8 @@ fn compute_cooldown_spec(
     // can never be persisted to `local-state.json`.
     let cooldown_reason = if reason == PAID_CREDITS_CONFIRMATION_REASON {
         CooldownReason::PaidCreditsConfirmationRequired
+    } else if reason == QUOTA_FLOOR_REACHED_REASON {
+        CooldownReason::QuotaFloorReached
     } else {
         CooldownReason::from(scope)
     };

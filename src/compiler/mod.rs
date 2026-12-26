@@ -108,7 +108,7 @@ pub fn vendor_config_kind(
         ProviderKind::Greptile => Some(VendorConfigKind::Greptile),
         ProviderKind::Cubic => Some(VendorConfigKind::Cubic),
         ProviderKind::Sourcery => Some(VendorConfigKind::Sourcery),
-        ProviderKind::Command => None,
+        ProviderKind::AgyCli | ProviderKind::Command => None,
     }
 }
 
@@ -151,6 +151,7 @@ pub fn local_profile_vendor_config_kind(
 ) -> Option<VendorConfigKind> {
     match profile {
         LocalProfileConfig::CodeRabbitCli(_) => Some(VendorConfigKind::CodeRabbit),
+        LocalProfileConfig::AgyCli(_) => None,
         LocalProfileConfig::Command(cmd) => {
             is_claude_command_profile(id, &cmd.argv).then_some(VendorConfigKind::Claude)
         }

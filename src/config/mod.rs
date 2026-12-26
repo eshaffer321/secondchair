@@ -89,6 +89,15 @@ pub const DEFAULT_CODERABBIT_TIMEOUT_SECONDS: u64 = 900;
 /// Default timeout in seconds for generic `command` profiles (5 minutes).
 pub const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 300;
 
+/// Default executable for `agy-cli` profiles.
+pub const DEFAULT_AGY_BINARY: &str = "agy";
+
+/// Default timeout in seconds for `agy-cli` profiles (10 minutes).
+pub const DEFAULT_AGY_TIMEOUT_SECONDS: u64 = 600;
+
+/// Maximum allowed basis points (`0.01%` units) for `min_remaining_fraction` (`99.99%`).
+pub const MAX_MIN_REMAINING_BPS: u16 = 9_999;
+
 /// Default maximum byte size piped to child `stdin` in `git_diff` mode (2 MiB).
 pub const DEFAULT_MAX_STDIN_BYTES: usize = 2 * 1024 * 1024;
 
@@ -257,14 +266,65 @@ pub enum StdinMode {
     GitDiff,
 }
 
+/// Quota pool in `agy usage --json` targeted by an `agy-cli` profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyQuotaGroup {
+    /// Third-party partner models (Claude, GPT) tracked under `3p-*` buckets.
+    ThirdParty,
+    /// Native Gemini models tracked under `gemini-*` buckets.
+    Gemini,
+}
+
+impl AgyQuotaGroup {
+    /// Returns the stable machine bucket ID prefix emitted by `agy usage --json`.
+    #[must_use]
+    pub const fn bucket_id_prefix(self) -> &'static str {
+        match self {
+            Self::ThirdParty => "3p-",
+            Self::Gemini => "gemini-",
+        }
+    }
+
+    /// Infers the quota group from a recognized `agy` model slug prefix.
+    ///
+    /// Returns `None` for unrecognized prefixes so configuration fails closed
+    /// unless `quota_group` is set explicitly.
+    #[must_use]
+    pub fn infer_from_model(model: &str) -> Option<Self> {
+        let lower = model.to_ascii_lowercase();
+        if lower.starts_with("gemini-") {
+            Some(Self::Gemini)
+        } else if lower.starts_with("claude-") || lower.starts_with("gpt-") {
+            Some(Self::ThirdParty)
+        } else {
+            None
+        }
+    }
+}
+
+/// Preflight quota check behavior for `agy-cli` profiles.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyUsageCheckMode {
+    /// Run `agy --no-server usage --json` before reviewing and fail closed if
+    /// no buckets match `quota_group` (protects Free/Workspace PAYG accounts).
+    #[default]
+    Required,
+    /// Skip `agy usage --json` preflight (for intentional PAYG setups relying
+    /// on local caps and runtime 429 handling).
+    Off,
+}
+
 /// Trusted local executable profile tagged by `kind`.
 ///
-/// Only `coderabbit-cli` and `command` are permitted here; remote PR provider
-/// kinds cannot be configured as local subprocess profiles. `Debug` output
-/// delegates to the redacted implementations on each variant.
+/// Only `coderabbit-cli`, `agy-cli`, and `command` are permitted here; remote
+/// PR provider kinds cannot be configured as local subprocess profiles. `Debug`
+/// output delegates to the redacted implementations on each variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalProfileConfig {
     CodeRabbitCli(CodeRabbitCliProfile),
+    AgyCli(AgyCliProfile),
     Command(CommandProfile),
 }
 
@@ -274,6 +334,7 @@ impl LocalProfileConfig {
     pub const fn kind(&self) -> ProviderKind {
         match self {
             Self::CodeRabbitCli(_) => ProviderKind::CodeRabbitCli,
+            Self::AgyCli(_) => ProviderKind::AgyCli,
             Self::Command(_) => ProviderKind::Command,
         }
     }
@@ -283,16 +344,30 @@ impl LocalProfileConfig {
     pub fn bucket(&self) -> &BucketId {
         match self {
             Self::CodeRabbitCli(p) => &p.bucket,
+            Self::AgyCli(p) => &p.bucket,
             Self::Command(p) => &p.bucket,
         }
     }
 
-    /// Returns the executable and arguments.
+    /// Returns the configured executable name or path (`argv[0]` or `binary`).
     #[must_use]
-    pub fn argv(&self) -> &[String] {
+    pub fn program(&self) -> Option<&str> {
         match self {
-            Self::CodeRabbitCli(p) => &p.argv,
-            Self::Command(p) => &p.argv,
+            Self::CodeRabbitCli(p) => p.argv.first().map(String::as_str),
+            Self::AgyCli(p) => Some(p.binary.as_str()),
+            Self::Command(p) => p.argv.first().map(String::as_str),
+        }
+    }
+
+    /// Returns the full configured `argv` slice for `coderabbit-cli` and
+    /// `command` profiles, or `None` for profiles that construct invocations
+    /// from structured fields (such as `agy-cli`).
+    #[must_use]
+    pub fn argv(&self) -> Option<&[String]> {
+        match self {
+            Self::CodeRabbitCli(p) => Some(&p.argv),
+            Self::AgyCli(_) => None,
+            Self::Command(p) => Some(&p.argv),
         }
     }
 
@@ -301,6 +376,7 @@ impl LocalProfileConfig {
     pub const fn hourly_cap(&self) -> Option<NonZeroU32> {
         match self {
             Self::CodeRabbitCli(p) => p.hourly_cap,
+            Self::AgyCli(p) => p.hourly_cap,
             Self::Command(p) => p.hourly_cap,
         }
     }
@@ -310,6 +386,7 @@ impl LocalProfileConfig {
     pub const fn rolling_7d_cap(&self) -> Option<NonZeroU32> {
         match self {
             Self::CodeRabbitCli(p) => p.rolling_7d_cap,
+            Self::AgyCli(p) => p.rolling_7d_cap,
             Self::Command(p) => p.rolling_7d_cap,
         }
     }
@@ -319,6 +396,7 @@ impl LocalProfileConfig {
     pub const fn monthly_cap(&self) -> Option<NonZeroU32> {
         match self {
             Self::CodeRabbitCli(p) => p.monthly_cap,
+            Self::AgyCli(p) => p.monthly_cap,
             Self::Command(p) => p.monthly_cap,
         }
     }
@@ -328,6 +406,7 @@ impl LocalProfileConfig {
     pub const fn reset_day(&self) -> ResetDay {
         match self {
             Self::CodeRabbitCli(p) => p.reset_day,
+            Self::AgyCli(p) => p.reset_day,
             Self::Command(p) => p.reset_day,
         }
     }
@@ -337,6 +416,7 @@ impl LocalProfileConfig {
     pub const fn credits_per_dispatch(&self) -> NonZeroU32 {
         match self {
             Self::CodeRabbitCli(p) => p.credits_per_dispatch,
+            Self::AgyCli(p) => p.credits_per_dispatch,
             Self::Command(p) => p.credits_per_dispatch,
         }
     }
@@ -346,6 +426,7 @@ impl LocalProfileConfig {
     pub const fn cooldown_minutes_fallback(&self) -> u64 {
         match self {
             Self::CodeRabbitCli(p) => p.cooldown_minutes_fallback,
+            Self::AgyCli(p) => p.cooldown_minutes_fallback,
             Self::Command(p) => p.cooldown_minutes_fallback,
         }
     }
@@ -355,6 +436,7 @@ impl LocalProfileConfig {
     pub const fn timeout_seconds(&self) -> u64 {
         match self {
             Self::CodeRabbitCli(p) => p.timeout_seconds,
+            Self::AgyCli(p) => p.timeout_seconds,
             Self::Command(p) => p.timeout_seconds,
         }
     }
@@ -364,6 +446,7 @@ impl LocalProfileConfig {
     pub fn api_key_env(&self) -> Option<&str> {
         match self {
             Self::CodeRabbitCli(p) => p.api_key_env.as_deref(),
+            Self::AgyCli(p) => p.api_key_env.as_deref(),
             Self::Command(p) => p.api_key_env.as_deref(),
         }
     }
@@ -373,8 +456,61 @@ impl LocalProfileConfig {
     pub fn env_passthrough(&self) -> &[String] {
         match self {
             Self::CodeRabbitCli(p) => &p.env_passthrough,
+            Self::AgyCli(p) => &p.env_passthrough,
             Self::Command(p) => &p.env_passthrough,
         }
+    }
+}
+
+/// Configuration for a local `agy-cli` (Google Antigravity CLI) profile.
+///
+/// [`fmt::Debug`] redacts `binary`, `prompt`, `api_key_env`, and
+/// `env_passthrough` so local paths, custom prompts, or accidentally pasted
+/// secrets are never formatted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgyCliProfile {
+    pub bucket: BucketId,
+    pub binary: String,
+    pub model: String,
+    pub quota_group: AgyQuotaGroup,
+    /// Minimum remaining quota fraction stored in integer basis points
+    /// (`0..=9_999`, i.e., `0.00%..=99.99%`) to preserve `Eq` and avoid `NaN`.
+    pub min_remaining_bps: u16,
+    pub usage_check: AgyUsageCheckMode,
+    pub prompt: Option<String>,
+    pub max_stdin_bytes: usize,
+    pub hourly_cap: Option<NonZeroU32>,
+    pub rolling_7d_cap: Option<NonZeroU32>,
+    pub monthly_cap: Option<NonZeroU32>,
+    pub reset_day: ResetDay,
+    pub credits_per_dispatch: NonZeroU32,
+    pub cooldown_minutes_fallback: u64,
+    pub timeout_seconds: u64,
+    pub api_key_env: Option<String>,
+    pub env_passthrough: Vec<String>,
+}
+
+impl fmt::Debug for AgyCliProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgyCliProfile")
+            .field("bucket", &self.bucket)
+            .field("binary", &Redacted)
+            .field("model", &self.model)
+            .field("quota_group", &self.quota_group)
+            .field("min_remaining_bps", &self.min_remaining_bps)
+            .field("usage_check", &self.usage_check)
+            .field("prompt", &self.prompt.as_ref().map(|_| Redacted))
+            .field("max_stdin_bytes", &self.max_stdin_bytes)
+            .field("hourly_cap", &self.hourly_cap)
+            .field("rolling_7d_cap", &self.rolling_7d_cap)
+            .field("monthly_cap", &self.monthly_cap)
+            .field("reset_day", &self.reset_day)
+            .field("credits_per_dispatch", &self.credits_per_dispatch)
+            .field("cooldown_minutes_fallback", &self.cooldown_minutes_fallback)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("api_key_env", &self.api_key_env.as_ref().map(|_| Redacted))
+            .field("env_passthrough", &RedactedList(self.env_passthrough.len()))
+            .finish()
     }
 }
 
@@ -1599,8 +1735,47 @@ struct RawUserConfig {
 enum RawLocalProfileConfig {
     #[serde(rename = "coderabbit-cli")]
     CodeRabbitCli(RawCodeRabbitCliProfile),
+    #[serde(rename = "agy-cli")]
+    AgyCli(RawAgyCliProfile),
     #[serde(rename = "command")]
     Command(RawCommandProfile),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAgyCliProfile {
+    bucket: BucketId,
+    #[serde(default = "default_agy_binary")]
+    binary: String,
+    model: String,
+    #[serde(default)]
+    quota_group: Option<AgyQuotaGroup>,
+    #[serde(default)]
+    min_remaining_fraction: f64,
+    #[serde(default)]
+    usage_check: AgyUsageCheckMode,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default = "default_max_stdin_bytes")]
+    max_stdin_bytes: usize,
+    #[serde(default)]
+    hourly_cap: Option<u32>,
+    #[serde(default)]
+    rolling_7d_cap: Option<u32>,
+    #[serde(default)]
+    monthly_cap: Option<u32>,
+    #[serde(default)]
+    reset_day: ResetDay,
+    #[serde(default = "default_raw_credits_per_dispatch")]
+    credits_per_dispatch: u32,
+    #[serde(default = "default_cooldown_minutes_fallback")]
+    cooldown_minutes_fallback: u64,
+    #[serde(default = "default_agy_timeout_seconds")]
+    timeout_seconds: u64,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    env_passthrough: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -2170,6 +2345,40 @@ impl LocalProfileConfig {
                     env_passthrough: p.env_passthrough,
                 }))
             }
+            RawLocalProfileConfig::AgyCli(p) => {
+                let quota_group = match p.quota_group {
+                    Some(group) => group,
+                    None => AgyQuotaGroup::infer_from_model(&p.model).ok_or_else(|| {
+                        ValidationError::UninferredAgyQuotaGroup {
+                            profile: id.clone(),
+                        }
+                    })?,
+                };
+                let min_remaining_bps = parse_min_remaining_bps(id, p.min_remaining_fraction)?;
+                Ok(Self::AgyCli(AgyCliProfile {
+                    bucket: p.bucket,
+                    binary: p.binary,
+                    model: p.model,
+                    quota_group,
+                    min_remaining_bps,
+                    usage_check: p.usage_check,
+                    prompt: p.prompt,
+                    max_stdin_bytes: p.max_stdin_bytes,
+                    hourly_cap: opt_non_zero_cap(id, "hourly_cap", p.hourly_cap)?,
+                    rolling_7d_cap: opt_non_zero_cap(id, "rolling_7d_cap", p.rolling_7d_cap)?,
+                    monthly_cap: opt_non_zero_cap(id, "monthly_cap", p.monthly_cap)?,
+                    reset_day: p.reset_day,
+                    credits_per_dispatch: non_zero_cap(
+                        id,
+                        "credits_per_dispatch",
+                        p.credits_per_dispatch,
+                    )?,
+                    cooldown_minutes_fallback: p.cooldown_minutes_fallback,
+                    timeout_seconds: p.timeout_seconds,
+                    api_key_env: p.api_key_env,
+                    env_passthrough: p.env_passthrough,
+                }))
+            }
             RawLocalProfileConfig::Command(p) => Ok(Self::Command(CommandProfile {
                 bucket: p.bucket,
                 argv: p.argv,
@@ -2592,6 +2801,34 @@ const fn default_command_timeout_seconds() -> u64 {
     DEFAULT_COMMAND_TIMEOUT_SECONDS
 }
 
+fn default_agy_binary() -> String {
+    DEFAULT_AGY_BINARY.to_owned()
+}
+
+const fn default_agy_timeout_seconds() -> u64 {
+    DEFAULT_AGY_TIMEOUT_SECONDS
+}
+
+fn parse_min_remaining_bps(id: &ProviderName, value: f64) -> Result<u16, ValidationError> {
+    if !value.is_finite() || !(0.0..1.0).contains(&value) {
+        return Err(ValidationError::InvalidMinRemainingFraction {
+            profile: id.clone(),
+        });
+    }
+    // Round to nearest 0.01% (basis point) so values like 0.29 map to 2900
+    // rather than truncating to 2899, and reject values rounding to 10_000
+    // (100%) which would permanently lock out the profile.
+    let rounded = (value * 10_000.0).round();
+    if !rounded.is_finite() || !(0.0..=f64::from(MAX_MIN_REMAINING_BPS)).contains(&rounded) {
+        return Err(ValidationError::InvalidMinRemainingFraction {
+            profile: id.clone(),
+        });
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let bps = rounded as u16;
+    Ok(bps)
+}
+
 const fn default_max_stdin_bytes() -> usize {
     DEFAULT_MAX_STDIN_BYTES
 }
@@ -2826,7 +3063,9 @@ argv = [
                 assert_eq!(cmd.stdin_mode, StdinMode::GitDiff);
                 assert_eq!(cmd.max_stdin_bytes, DEFAULT_MAX_STDIN_BYTES);
             }
-            LocalProfileConfig::CodeRabbitCli(_) => panic!("expected command profile"),
+            LocalProfileConfig::CodeRabbitCli(_) | LocalProfileConfig::AgyCli(_) => {
+                panic!("expected command profile")
+            }
         }
     }
 
@@ -2846,7 +3085,7 @@ argv = ["my-reviewer"]
 "#;
         let cfg = UserConfig::from_toml_str(toml).unwrap();
         let cr = &cfg.profiles["cr"];
-        assert_eq!(cr.argv(), DEFAULT_CODERABBIT_ARGV);
+        assert_eq!(cr.argv().unwrap(), DEFAULT_CODERABBIT_ARGV);
         assert_eq!(cr.timeout_seconds(), 900);
         assert_eq!(cr.cooldown_minutes_fallback(), 60);
         assert_eq!(cr.api_key_env(), None);
@@ -2859,7 +3098,9 @@ argv = ["my-reviewer"]
                 assert_eq!(c.stdin_mode, StdinMode::None);
                 assert_eq!(c.max_stdin_bytes, DEFAULT_MAX_STDIN_BYTES);
             }
-            LocalProfileConfig::CodeRabbitCli(_) => panic!("expected command profile"),
+            LocalProfileConfig::CodeRabbitCli(_) | LocalProfileConfig::AgyCli(_) => {
+                panic!("expected command profile")
+            }
         }
     }
 

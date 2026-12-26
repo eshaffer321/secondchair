@@ -145,6 +145,7 @@ pub enum CooldownReason {
     FairUseLimited,
     BillingCycleExhausted,
     PaidCreditsConfirmationRequired,
+    QuotaFloorReached,
     Timeout,
 }
 
@@ -822,6 +823,12 @@ impl FileLocalStore {
     #[must_use]
     pub fn now(&self) -> DateTime<Utc> {
         self.clock.now()
+    }
+
+    /// Returns a cloned handle to this store's injected [`Clock`].
+    #[must_use]
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
     }
 
     /// Loads [`LocalState`] without modifying the filesystem (read-only).
@@ -1751,6 +1758,7 @@ mod tests {
                 CooldownReason::PaidCreditsConfirmationRequired,
                 "\"paid_credits_confirmation_required\"",
             ),
+            (CooldownReason::QuotaFloorReached, "\"quota_floor_reached\""),
             (CooldownReason::Timeout, "\"timeout\""),
         ] {
             let encoded = serde_json::to_string(&reason).unwrap();

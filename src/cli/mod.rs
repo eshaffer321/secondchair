@@ -1180,7 +1180,8 @@ async fn execute_run(
         }
         if !args.instructions.is_empty() {
             for (profile_id, profile) in &profiles {
-                if profile.kind() == ProviderKind::CodeRabbitCli && has_config_flag(profile.argv())
+                if profile.kind() == ProviderKind::CodeRabbitCli
+                    && profile.argv().is_some_and(has_config_flag)
                 {
                     return Err(ValidationError::CodeRabbitProfileConfigConflict {
                         profile: (*profile_id).clone(),

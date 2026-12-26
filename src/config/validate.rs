@@ -5,9 +5,10 @@ use std::num::NonZeroU32;
 
 use crate::compiler::merge::resolve_rule_ids;
 use crate::config::{
-    CONFIG_SCHEMA_VERSION, LocalProfileConfig, RepoConfig, RepoOverridesConfig, RepoReviewConfig,
-    SUPPORTED_CODERABBIT_SCHEMA_VERSIONS, SUPPORTED_CODERABBIT_SCHEMA_VERSIONS_LABEL, UserConfig,
-    default_clock, is_valid_state_file_name,
+    AgyCliProfile, CONFIG_SCHEMA_VERSION, LocalProfileConfig, MAX_MIN_REMAINING_BPS, RepoConfig,
+    RepoOverridesConfig, RepoReviewConfig, SUPPORTED_CODERABBIT_SCHEMA_VERSIONS,
+    SUPPORTED_CODERABBIT_SCHEMA_VERSIONS_LABEL, UserConfig, default_clock,
+    is_valid_state_file_name,
 };
 use crate::error::ValidationError;
 use crate::github::client::parse_base_url;
@@ -157,6 +158,7 @@ pub fn validate_user_config(cfg: &UserConfig) -> Result<(), ValidationError> {
 
     let mut bucket_quotas: BTreeMap<&BucketId, (&ProviderName, &LocalProfileConfig)> =
         BTreeMap::new();
+    let mut agy_buckets: BTreeMap<&BucketId, (&ProviderName, &AgyCliProfile)> = BTreeMap::new();
     for (id, profile) in &cfg.profiles {
         validate_local_profile(id, profile)?;
         if let Some(&(first_id, first)) = bucket_quotas.get(profile.bucket()) {
@@ -181,6 +183,34 @@ pub fn validate_user_config(cfg: &UserConfig) -> Result<(), ValidationError> {
             }
         } else {
             bucket_quotas.insert(profile.bucket(), (id, profile));
+        }
+
+        // WHY: Track `agy-cli` buckets separately from `bucket_quotas` so a
+        // non-`agy-cli` profile sorting alphabetically first on the same bucket
+        // cannot mask conflicting `quota_group`, `min_remaining_fraction`, or
+        // `usage_check` settings between two `agy-cli` profiles.
+        if let LocalProfileConfig::AgyCli(agy) = profile {
+            if let Some(&(first_id, first)) = agy_buckets.get(&agy.bucket) {
+                let mismatch = if first.quota_group != agy.quota_group {
+                    Some("quota_group")
+                } else if first.min_remaining_bps != agy.min_remaining_bps {
+                    Some("min_remaining_fraction")
+                } else if first.usage_check != agy.usage_check {
+                    Some("usage_check")
+                } else {
+                    None
+                };
+                if let Some(field) = mismatch {
+                    return Err(ValidationError::IncompatibleBucketQuota {
+                        bucket: agy.bucket.clone(),
+                        first_profile: first_id.clone(),
+                        second_profile: id.clone(),
+                        field,
+                    });
+                }
+            } else {
+                agy_buckets.insert(&agy.bucket, (id, agy));
+            }
         }
     }
 
@@ -260,35 +290,38 @@ fn validate_local_profile(
     id: &ProviderName,
     profile: &LocalProfileConfig,
 ) -> Result<(), ValidationError> {
-    let argv = profile.argv();
-    let Some(program) = argv.first() else {
-        return Err(ValidationError::EmptyArgv {
-            profile: id.clone(),
-        });
-    };
-    if argv.iter().any(|arg| arg.contains('\0')) {
-        return Err(ValidationError::InvalidArgv {
-            profile: id.clone(),
-            reason: "arguments must not contain NUL bytes",
-        });
-    }
-    let basename = extract_program_basename(program);
-    if basename.is_empty() {
-        return Err(ValidationError::EmptyArgv {
-            profile: id.clone(),
-        });
-    }
-    if is_forbidden_shell(program) {
-        return Err(ValidationError::ShellCommandForbidden {
-            profile: id.clone(),
-            command: basename.to_owned(),
-        });
-    }
-    if program.trim() != program {
-        return Err(ValidationError::InvalidArgv {
-            profile: id.clone(),
-            reason: "executable path must not have leading or trailing whitespace",
-        });
+    if let Some(argv) = profile.argv() {
+        let Some(program) = argv.first() else {
+            return Err(ValidationError::EmptyArgv {
+                profile: id.clone(),
+            });
+        };
+        if argv.iter().any(|arg| arg.contains('\0')) {
+            return Err(ValidationError::InvalidArgv {
+                profile: id.clone(),
+                reason: "arguments must not contain NUL bytes",
+            });
+        }
+        let basename = extract_program_basename(program);
+        if basename.is_empty() {
+            return Err(ValidationError::EmptyArgv {
+                profile: id.clone(),
+            });
+        }
+        if is_forbidden_shell(program) {
+            return Err(ValidationError::ShellCommandForbidden {
+                profile: id.clone(),
+                command: basename.to_owned(),
+            });
+        }
+        if program.trim() != program {
+            return Err(ValidationError::InvalidArgv {
+                profile: id.clone(),
+                reason: "executable path must not have leading or trailing whitespace",
+            });
+        }
+    } else if let LocalProfileConfig::AgyCli(agy) = profile {
+        validate_agy_cli_profile(id, agy)?;
     }
 
     if let Some(cap) = profile.hourly_cap() {
@@ -360,6 +393,98 @@ fn validate_local_profile(
                 profile: id.clone(),
             });
         }
+    }
+
+    Ok(())
+}
+
+fn validate_agy_cli_profile(id: &ProviderName, agy: &AgyCliProfile) -> Result<(), ValidationError> {
+    if agy.binary.contains('\0') {
+        return Err(ValidationError::InvalidAgyBinary {
+            profile: id.clone(),
+            reason: "must not contain NUL bytes",
+        });
+    }
+    let basename = extract_program_basename(&agy.binary);
+    if basename.is_empty() {
+        return Err(ValidationError::InvalidAgyBinary {
+            profile: id.clone(),
+            reason: "must specify a non-empty executable",
+        });
+    }
+    if is_forbidden_shell(&agy.binary) {
+        return Err(ValidationError::ShellCommandForbidden {
+            profile: id.clone(),
+            command: basename.to_owned(),
+        });
+    }
+    if agy.binary.trim() != agy.binary {
+        return Err(ValidationError::InvalidAgyBinary {
+            profile: id.clone(),
+            reason: "must not have leading or trailing whitespace",
+        });
+    }
+
+    if agy.model.is_empty() {
+        return Err(ValidationError::InvalidAgyModel {
+            profile: id.clone(),
+            reason: "must not be empty",
+        });
+    }
+    if agy.model.trim() != agy.model || agy.model.chars().any(char::is_whitespace) {
+        return Err(ValidationError::InvalidAgyModel {
+            profile: id.clone(),
+            reason: "must not contain whitespace",
+        });
+    }
+    if agy.model.chars().any(char::is_control) {
+        return Err(ValidationError::InvalidAgyModel {
+            profile: id.clone(),
+            reason: "must not contain control or NUL characters",
+        });
+    }
+    if agy.model.starts_with('-') {
+        return Err(ValidationError::InvalidAgyModel {
+            profile: id.clone(),
+            reason: "must not start with `-`",
+        });
+    }
+
+    if agy.min_remaining_bps > MAX_MIN_REMAINING_BPS {
+        return Err(ValidationError::InvalidMinRemainingFraction {
+            profile: id.clone(),
+        });
+    }
+
+    if let Some(ref prompt) = agy.prompt {
+        if prompt.contains('\0') {
+            return Err(ValidationError::InvalidAgyPrompt {
+                profile: id.clone(),
+                reason: "must not contain NUL bytes",
+            });
+        }
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Err(ValidationError::InvalidAgyPrompt {
+                profile: id.clone(),
+                reason: "must not be empty or whitespace-only",
+            });
+        }
+        if trimmed.starts_with('/') {
+            return Err(ValidationError::InvalidAgyPrompt {
+                profile: id.clone(),
+                reason: "must not start with `/` (slash commands are disallowed in stream-json reviews)",
+            });
+        }
+    }
+
+    if !(MIN_MAX_STDIN_BYTES..=MAX_MAX_STDIN_BYTES).contains(&agy.max_stdin_bytes) {
+        return Err(ValidationError::InvalidMaxStdinBytes {
+            profile: id.clone(),
+            value: agy.max_stdin_bytes,
+            min: MIN_MAX_STDIN_BYTES,
+            max: MAX_MAX_STDIN_BYTES,
+        });
     }
 
     Ok(())
@@ -764,6 +889,190 @@ timeout_seconds = 900
                         && field == expected_field
                 ),
                 "unexpected error for {expected_field}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agy_cli_validation_inference_rounding_redaction_and_shared_bucket_checks() {
+        use crate::config::{AgyQuotaGroup, AgyUsageCheckMode};
+
+        // Valid inference, rounding (0.29 -> 2900 bps, not 2899), and Debug redaction.
+        let valid = r#"
+schema_version = 1
+default_order = ["agy-claude", "agy-gemini"]
+
+[profiles.agy-claude]
+kind = "agy-cli"
+bucket = "agy-3p"
+binary = "/opt/secret-bin/agy"
+model = "claude-sonnet-5-5-high"
+min_remaining_fraction = 0.29
+prompt = "secret custom prompt text"
+api_key_env = "AGY_SECRET_VAR"
+env_passthrough = ["MY_PROXY_VAR"]
+
+[profiles.agy-gemini]
+kind = "agy-cli"
+bucket = "agy-gemini"
+model = "gemini-4-neon-high"
+usage_check = "off"
+"#;
+        let cfg = UserConfig::from_toml_str(valid).unwrap();
+        let LocalProfileConfig::AgyCli(ref claude) = cfg.profiles["agy-claude"] else {
+            panic!("expected agy-cli profile");
+        };
+        assert_eq!(claude.quota_group, AgyQuotaGroup::ThirdParty);
+        assert_eq!(claude.min_remaining_bps, 2900);
+        assert_eq!(claude.usage_check, AgyUsageCheckMode::Required);
+        let debug_str = format!("{claude:?}");
+        assert!(!debug_str.contains("/opt/secret-bin/agy"));
+        assert!(!debug_str.contains("secret custom prompt text"));
+        assert!(!debug_str.contains("AGY_SECRET_VAR"));
+        assert!(!debug_str.contains("MY_PROXY_VAR"));
+
+        let LocalProfileConfig::AgyCli(ref gemini) = cfg.profiles["agy-gemini"] else {
+            panic!("expected agy-cli profile");
+        };
+        assert_eq!(gemini.quota_group, AgyQuotaGroup::Gemini);
+        assert_eq!(gemini.min_remaining_bps, 0);
+        assert_eq!(gemini.usage_check, AgyUsageCheckMode::Off);
+
+        // Unrecognized model prefix requires explicit quota_group.
+        let uninferred = UserConfig::from_toml_str(
+            r#"
+schema_version = 1
+[profiles.a]
+kind = "agy-cli"
+bucket = "agy-x"
+model = "custom-model-v1"
+"#,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            uninferred,
+            ConfigError::Validation(ValidationError::UninferredAgyQuotaGroup { .. })
+        ));
+
+        // Explicit quota_group allows unrecognized model prefix.
+        assert!(
+            UserConfig::from_toml_str(
+                r#"
+schema_version = 1
+[profiles.a]
+kind = "agy-cli"
+bucket = "agy-x"
+model = "custom-model-v1"
+quota_group = "third_party"
+"#,
+            )
+            .is_ok()
+        );
+
+        // Invalid min_remaining_fraction bounds (including 0.99999 rounding to 10_000).
+        for bad in ["-0.01", "1.0", "1.5", "0.99999", "nan", "inf"] {
+            let err = UserConfig::from_toml_str(&format!(
+                "schema_version = 1\n[profiles.a]\nkind = \"agy-cli\"\nbucket = \"b\"\nmodel = \"claude-sonnet-5-5-high\"\nmin_remaining_fraction = {bad}\n"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation(ValidationError::InvalidMinRemainingFraction { .. })
+                ),
+                "expected InvalidMinRemainingFraction for {bad}, got {err:?}"
+            );
+        }
+
+        // Forbidden shell in binary, leading `-` in model, leading `/` in prompt.
+        let shell_err = UserConfig::from_toml_str(
+            r#"
+schema_version = 1
+[profiles.a]
+kind = "agy-cli"
+bucket = "b"
+binary = "/bin/sh"
+model = "claude-sonnet-5-5-high"
+"#,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            shell_err,
+            ConfigError::Validation(ValidationError::ShellCommandForbidden { .. })
+        ));
+
+        for bad_model in ["", "--flag", "claude opus", "claude\nopus"] {
+            let toml = format!(
+                "schema_version = 1\n[profiles.a]\nkind = \"agy-cli\"\nbucket = \"b\"\nquota_group = \"third_party\"\nmodel = {bad_model:?}\n"
+            );
+            let err = UserConfig::from_toml_str(&toml).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation(ValidationError::InvalidAgyModel { .. })
+                ),
+                "expected InvalidAgyModel for {bad_model:?}, got {err:?}"
+            );
+        }
+
+        for bad_prompt in ["", "   ", "/model foo", "  /plan review"] {
+            let toml = format!(
+                "schema_version = 1\n[profiles.a]\nkind = \"agy-cli\"\nbucket = \"b\"\nmodel = \"claude-sonnet-5-5-high\"\nprompt = {bad_prompt:?}\n"
+            );
+            let err = UserConfig::from_toml_str(&toml).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation(ValidationError::InvalidAgyPrompt { .. })
+                ),
+                "expected InvalidAgyPrompt for {bad_prompt:?}, got {err:?}"
+            );
+        }
+
+        // Shared-bucket conflict between two agy-cli profiles is caught even when
+        // an alphabetically earlier `command` profile shares the same bucket.
+        for (expected_field, extra_b, extra_c) in [
+            (
+                "quota_group",
+                r#"model = "claude-sonnet-5-5-high""#,
+                r#"model = "gemini-4-neon-high""#,
+            ),
+            (
+                "min_remaining_fraction",
+                r#"model = "claude-opus-5-5-high"
+min_remaining_fraction = 0.30"#,
+                r#"model = "claude-sonnet-5-5-high"
+min_remaining_fraction = 0.05"#,
+            ),
+            (
+                "usage_check",
+                r#"model = "claude-opus-5-5-high"
+usage_check = "required""#,
+                r#"model = "claude-sonnet-5-5-high"
+usage_check = "off""#,
+            ),
+        ] {
+            let toml = format!(
+                "schema_version = 1\n\
+                 [profiles.aaa-cmd]\nkind = \"command\"\nbucket = \"shared\"\nargv = [\"codex\"]\n\
+                 [profiles.bbb-agy]\nkind = \"agy-cli\"\nbucket = \"shared\"\n{extra_b}\n\
+                 [profiles.ccc-agy]\nkind = \"agy-cli\"\nbucket = \"shared\"\n{extra_c}\n"
+            );
+            let err = UserConfig::from_toml_str(&toml).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation(ValidationError::IncompatibleBucketQuota {
+                        ref bucket,
+                        ref first_profile,
+                        ref second_profile,
+                        field,
+                    }) if bucket.as_str() == "shared"
+                        && first_profile.as_str() == "bbb-agy"
+                        && second_profile.as_str() == "ccc-agy"
+                        && field == expected_field
+                ),
+                "expected IncompatibleBucketQuota({expected_field}), got {err:?}"
             );
         }
     }

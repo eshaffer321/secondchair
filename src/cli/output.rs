@@ -1071,6 +1071,7 @@ const fn provider_kind_str(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::CodeRabbit => "coderabbit",
         ProviderKind::CodeRabbitCli => "coderabbit-cli",
+        ProviderKind::AgyCli => "agy-cli",
         ProviderKind::Greptile => "greptile",
         ProviderKind::Cubic => "cubic",
         ProviderKind::Sourcery => "sourcery",
@@ -1413,6 +1414,7 @@ const fn cooldown_reason_str(reason: CooldownReason) -> &'static str {
         CooldownReason::FairUseLimited => "fair_use_limited",
         CooldownReason::BillingCycleExhausted => "billing_cycle_exhausted",
         CooldownReason::PaidCreditsConfirmationRequired => "paid_credits_confirmation_required",
+        CooldownReason::QuotaFloorReached => "quota_floor_reached",
         CooldownReason::Timeout => "timeout",
     }
 }
