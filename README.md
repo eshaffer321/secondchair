@@ -128,7 +128,10 @@ Release: `v0.2.1`. Live verification status separates real vendor captures from 
 ## GitHub Actions PR Failover
 
 ```bash
-secondchair init  # writes .secondchair.toml and .github/workflows/secondchair.yml (+ sync if enabled)
+# Default tag: writes .secondchair.toml and .github/workflows/secondchair.yml (+ sync if enabled)
+secondchair init
+
+# Or pin a specific commit SHA from the start (alternative to the command above):
 secondchair init --action-repo eshaffer321/secondchair --action-ref <full-commit-sha>
 ```
 
@@ -142,7 +145,7 @@ Configure repository secrets ([ADR-003](docs/design/05-adrs-and-open-questions.m
 | `SECONDCHAIR_GITHUB_TOKEN` | `Variables: read/write`, `Issues: read/write`, `Pull requests: read/write` | Persist `SECONDCHAIR_STATE` and post PR trigger comments. Live `secondchair` PR #15 probe: `Issues: write` alone returned `403` despite `X-Accepted-GitHub-Permissions: issues=write; pull_requests=write`. |
 | `GREPTILE_API_KEY` | Greptile API key | Required only when `greptile` is enabled. |
 
-State lives in a repo-scoped `SECONDCHAIR_STATE` Actions variable created on first CI write. If using a GitHub App token for writes, set `routing.trusted_marker_authors = ["<app>[bot]"]`. From a workstation, `status --repo` and `--dry-run` are read-only; mutating remote commands (`dispatch`, `reconcile`, `reset --repo`) require `GITHUB_ACTIONS=true` unless `--dry-run` is passed:
+State lives in a repo-scoped `SECONDCHAIR_STATE` Actions variable created on first CI write. If using a GitHub App token for writes, set `routing.trusted_marker_authors = ["<app>[bot]"]`. From a workstation, `status --repo` is read-only (requires `SECONDCHAIR_GITHUB_TOKEN` exported in your shell), `dispatch` and `reconcile` require `GITHUB_ACTIONS=true` unless `--dry-run` is passed (and require both `GITHUB_TOKEN` and `SECONDCHAIR_GITHUB_TOKEN` in your shell), and `reset --repo` always requires `GITHUB_ACTIONS=true` (it has no `--dry-run` flag):
 
 ```bash
 secondchair status --repo owner/repo
@@ -157,7 +160,8 @@ Compile `[review]`, `[[review.rules]]`, `[triggers.vendor_native]`, `[sync]`, an
 ```bash
 secondchair sync --dry-run          # unified diffs; no writes or mkdir
 secondchair sync                    # write vendor configs + .secondchair/sync.lock
-secondchair sync --check            # CI drift check (exit 4 on drift, 3 on hand-edit/symlink)
+secondchair sync --check                     # CI drift check (exit 4 on drift, 3 on hand-edit/symlink)
+secondchair sync --check --fail-on-obsolete  # also exit 4 if obsolete managed entries remain
 ```
 
 | Target (Enabled Source) | Generated Path | Notes |
@@ -195,7 +199,7 @@ Global: `--config <PATH>` · `--user-config <PATH>` · `--state-file <PATH>` · 
 | `dispatch` | `--repo <OWNER/REPO> --pr <NUMBER> [--event-action <ACTION>] [--dry-run] [--fail-on-exhausted]` |
 | `reconcile` | `--repo <OWNER/REPO> (--pr <NUMBER> \| --sha <SHA> \| --all-pending) [--dry-run]` |
 | `init` | `[--force] [--no-workflow] [--action-repo <OWNER/REPO>] [--action-ref <REF>]` |
-| `sync` | `[--check] [--fail-on-obsolete] [--dry-run] [--force] [--backup] [--prune]` |
+| `sync` | `[--check [--fail-on-obsolete]] [--dry-run] [--force [--backup]] [--prune]` |
 
 ### Exit Codes
 
