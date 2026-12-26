@@ -208,6 +208,12 @@ pub enum ValidationError {
         reason: &'static str,
     },
 
+    #[error("profile `{profile}` has invalid `allow_permissions`: {reason}")]
+    InvalidAgyAllowPermission {
+        profile: ProviderName,
+        reason: &'static str,
+    },
+
     #[error(
         "profile `{profile}` could not infer `quota_group` from `model` (expected `gemini-*`, `claude-*`, or `gpt-*`); set `quota_group = \"third_party\"` or `\"gemini\"` explicitly"
     )]
@@ -324,11 +330,11 @@ pub enum ValidationError {
     #[error("invalid `--instructions` path: {reason}")]
     InvalidInstructionsPath { reason: &'static str },
 
-    #[error("`--fresh` requires at least one resolved `coderabbit-cli` profile")]
+    #[error("`--fresh` requires at least one resolved `coderabbit-cli` or `agy-cli` profile")]
     NoCodeRabbitCliProfile,
 
     #[error(
-        "`--instructions` requires at least one resolved `coderabbit-cli` or `greptile-cli` profile"
+        "`--instructions` requires at least one resolved `coderabbit-cli`, `greptile-cli`, or `agy-cli` profile"
     )]
     NoInstructionsCapableProfile,
 

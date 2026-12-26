@@ -236,10 +236,25 @@ min_remaining_fraction = 0.25
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0], "--no-server usage --json");
     assert!(lines[1].contains("--no-server"));
-    assert!(lines[1].contains("--mode plan"));
+    assert!(lines[1].contains("--disable-slash-commands"));
+    assert!(!lines[1].contains("--mode plan"));
     assert!(lines[1].contains("--input-format stream-json"));
     assert!(lines[1].contains("--output-format stream-json"));
-    assert!(lines[1].contains(r#"--settings {"useG1Credits":false}"#));
+    let settings_raw = lines[1]
+        .split_once("--settings ")
+        .and_then(|(_, rest)| rest.split_once(" --model"))
+        .map(|(s, _)| s)
+        .expect("expected --settings <json> --model in agy argv");
+    let settings: serde_json::Value = serde_json::from_str(settings_raw).unwrap();
+    assert_eq!(settings["useG1Credits"], false);
+    assert_eq!(settings["agentMode"], "");
+    assert_eq!(settings["enableTerminalSandbox"], true);
+    assert_eq!(settings["toolPermission"], "proceed-in-sandbox");
+    assert_eq!(
+        settings["permissions"]["deny"],
+        serde_json::json!(["write_file(*)"])
+    );
+    assert!(settings["permissions"].get("allow").is_none());
     assert!(lines[1].contains("--model claude-sonnet-5-5-high"));
 
     let stdin_line = fs::read_to_string(&stdin_capture).unwrap();
@@ -864,4 +879,440 @@ min_remaining_fraction = 0.25
     let buckets = status_json["data"]["buckets"].as_array().unwrap();
     let claude_entry = buckets.iter().find(|b| b["bucket"] == "agy-3p").unwrap();
     assert_eq!(claude_entry["cooldown_reason"], "quota_floor_reached");
+}
+
+#[tokio::test]
+async fn denied_actions_with_preamble_releases_reservation_and_cascades() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo, true);
+
+    let fixture = include_str!("fixtures/agy/stream_denied_preamble.ndjson");
+    let fixture_file = dir.path().join("denied.ndjson");
+    fs::write(&fixture_file, fixture).unwrap();
+
+    let fake_agy = write_script(
+        dir.path(),
+        "fake-agy",
+        &format!(
+            r#"
+cat >/dev/null
+cat "{fixture}"
+"#,
+            fixture = fixture_file.display()
+        ),
+    );
+    let fake_codex = write_script(dir.path(), "fake-codex", r#"echo "Codex completed review""#);
+
+    let toml = format!(
+        r#"
+schema_version = 1
+default_order = ["agy-claude", "codex"]
+
+[profiles.agy-claude]
+kind = "agy-cli"
+bucket = "agy-3p"
+binary = "{fake_agy}"
+model = "claude-sonnet-5-5-high"
+usage_check = "off"
+
+[profiles.codex]
+kind = "command"
+bucket = "codex-cli"
+argv = ["{fake_codex}"]
+"#
+    );
+    let user_cfg = UserConfig::from_toml_str(&toml).unwrap();
+    let profiles = resolve_local_profiles(&user_cfg, None).unwrap();
+
+    let store = FileLocalStore::with_clock(
+        dir.path().join("local-state.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 26, 4, 0, 0))),
+    );
+    let report = run_local(
+        &profiles,
+        &store,
+        &runtime_for(&repo),
+        LocalRunOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    match report {
+        LocalRunReport::Completed {
+            profile,
+            stdout,
+            attempts,
+            ..
+        } => {
+            assert_eq!(profile.as_str(), "codex");
+            assert_eq!(stdout, "Codex completed review\n");
+            assert_eq!(attempts.len(), 2);
+            assert!(matches!(
+                &attempts[0].outcome,
+                LocalAttemptOutcome::FailedTransient { reason, .. }
+                    if reason.contains("permission denial") && reason.contains("(command)")
+            ));
+        }
+        other => panic!("expected codex Completed, got {other:?}"),
+    }
+
+    let state = store.load().await.unwrap();
+    let agy_bucket = &state.buckets[&BucketId::try_from("agy-3p").unwrap()];
+    assert!(
+        agy_bucket.dispatch_timestamps.is_empty(),
+        "agy-3p reservation must be released"
+    );
+    assert_eq!(agy_bucket.monthly_count, 0);
+    assert!(agy_bucket.cooldown_until.is_none());
+}
+
+#[tokio::test]
+async fn tool_permissions_modes_and_custom_allow_permissions_emit_expected_settings() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo, true);
+
+    let settings_file = dir.path().join("settings.json");
+    let fake_agy = write_script(
+        dir.path(),
+        "fake-agy",
+        &format!(
+            r#"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--settings" ]; then
+    printf '%s' "$arg" > "{out}"
+  fi
+  prev="$arg"
+done
+cat >/dev/null
+printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"OK"}}}}'
+"#,
+            out = settings_file.display()
+        ),
+    );
+
+    let toml = format!(
+        r#"
+schema_version = 1
+default_order = ["agy-perm", "agy-ro"]
+
+[profiles.agy-perm]
+kind = "agy-cli"
+bucket = "agy-perm"
+binary = "{fake_agy}"
+model = "claude-sonnet-5-5-high"
+usage_check = "off"
+tool_permissions = "permissive"
+allow_permissions = ["read_url(docs.rs)"]
+
+[profiles.agy-ro]
+kind = "agy-cli"
+bucket = "agy-ro"
+binary = "{fake_agy}"
+model = "claude-sonnet-5-5-high"
+usage_check = "off"
+tool_permissions = "read_only"
+"#
+    );
+    let user_cfg = UserConfig::from_toml_str(&toml).unwrap();
+    let store = FileLocalStore::with_clock(
+        dir.path().join("local-state.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 26, 4, 0, 0))),
+    );
+
+    // Permissive profile
+    let p_perm = (&user_cfg.profiles["agy-perm"], "agy-perm");
+    let id_perm = secondchair::types::ProviderName::try_from(p_perm.1).unwrap();
+    run_local(
+        &[(&id_perm, p_perm.0)],
+        &store,
+        &runtime_for(&repo),
+        LocalRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    let perm_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_file).unwrap()).unwrap();
+    assert_eq!(perm_json["useG1Credits"], false);
+    assert_eq!(perm_json["agentMode"], "");
+    assert_eq!(perm_json["enableTerminalSandbox"], false);
+    assert_eq!(perm_json["toolPermission"], "always-proceed");
+    assert_eq!(
+        perm_json["permissions"]["allow"],
+        serde_json::json!(["read_url(docs.rs)"])
+    );
+    assert_eq!(
+        perm_json["permissions"]["deny"],
+        serde_json::json!(["write_file(*)"])
+    );
+
+    // ReadOnly profile
+    let p_ro = (&user_cfg.profiles["agy-ro"], "agy-ro");
+    let id_ro = secondchair::types::ProviderName::try_from(p_ro.1).unwrap();
+    run_local(
+        &[(&id_ro, p_ro.0)],
+        &store,
+        &runtime_for(&repo),
+        LocalRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    let ro_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_file).unwrap()).unwrap();
+    assert_eq!(ro_json["useG1Credits"], false);
+    assert_eq!(ro_json["enableTerminalSandbox"], true);
+    assert_eq!(ro_json["toolPermission"], "request-review");
+    assert_eq!(
+        ro_json["permissions"]["deny"],
+        serde_json::json!(["write_file(*)", "command(*)"])
+    );
+    assert!(ro_json["permissions"].get("allow").is_none());
+}
+
+#[tokio::test]
+async fn linked_git_worktree_mounts_git_common_dir_and_preserves_literal_base_placeholder() {
+    let dir = tempdir().unwrap();
+    let main_repo = dir.path().join("main-repo");
+    let wt_dir = dir.path().join("wt-feature");
+    fs::create_dir(&main_repo).unwrap();
+    init_git_repo(&main_repo, false);
+
+    let wt_out = Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "feature",
+            wt_dir.to_str().unwrap(),
+            "main",
+        ])
+        .current_dir(&main_repo)
+        .output()
+        .unwrap();
+    assert!(
+        wt_out.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
+    fs::write(
+        wt_dir.join("lib.rs"),
+        "pub fn alpha() -> i32 { 2 }\npub fn gamma() -> i32 { 4 }\n",
+    )
+    .unwrap();
+
+    let settings_file = dir.path().join("wt-settings.json");
+    let fake_agy = write_script(
+        dir.path(),
+        "fake-agy",
+        &format!(
+            r#"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--settings" ]; then
+    printf '%s' "$arg" > "{out}"
+  fi
+  prev="$arg"
+done
+cat >/dev/null
+printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"WT OK"}}}}'
+"#,
+            out = settings_file.display()
+        ),
+    );
+    let toml = format!(
+        r#"
+schema_version = 1
+default_order = ["agy-claude"]
+
+[profiles.agy-claude]
+kind = "agy-cli"
+bucket = "agy-3p"
+binary = "{fake_agy}"
+model = "claude-sonnet-5-5-high"
+usage_check = "off"
+allow_permissions = ["read_file(/opt/docs-{{base}})"]
+"#
+    );
+    let user_cfg = UserConfig::from_toml_str(&toml).unwrap();
+    let profiles = resolve_local_profiles(&user_cfg, None).unwrap();
+    let store = FileLocalStore::with_clock(
+        dir.path().join("local-state.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 26, 4, 0, 0))),
+    );
+    let report = run_local(
+        &profiles,
+        &store,
+        &runtime_for(&wt_dir),
+        LocalRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(report, LocalRunReport::Completed { .. }));
+
+    let settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_file).unwrap()).unwrap();
+    let expected_common = fs::canonicalize(main_repo.join(".git")).unwrap();
+    let expected_rule = format!("read_file({})", expected_common.display());
+    assert_eq!(
+        settings["permissions"]["allow"],
+        serde_json::json!([expected_rule, "read_file(/opt/docs-{base})"])
+    );
+}
+
+#[tokio::test]
+async fn linked_git_worktree_with_glob_metacharacters_omits_common_dir_rule() {
+    let dir = tempdir().unwrap();
+    let main_repo = dir.path().join("repo-{glob}");
+    let wt_dir = dir.path().join("wt-glob");
+    fs::create_dir(&main_repo).unwrap();
+    init_git_repo(&main_repo, false);
+
+    let wt_out = Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "feature-glob",
+            wt_dir.to_str().unwrap(),
+            "main",
+        ])
+        .current_dir(&main_repo)
+        .output()
+        .unwrap();
+    assert!(
+        wt_out.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
+    fs::write(
+        wt_dir.join("lib.rs"),
+        "pub fn alpha() -> i32 { 2 }\npub fn delta() -> i32 { 5 }\n",
+    )
+    .unwrap();
+
+    let settings_file = dir.path().join("wt-glob-settings.json");
+    let fake_agy = write_script(
+        dir.path(),
+        "fake-agy",
+        &format!(
+            r#"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--settings" ]; then
+    printf '%s' "$arg" > "{out}"
+  fi
+  prev="$arg"
+done
+cat >/dev/null
+printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"WT OK"}}}}'
+"#,
+            out = settings_file.display()
+        ),
+    );
+    let toml = format!(
+        r#"
+schema_version = 1
+default_order = ["agy-claude"]
+
+[profiles.agy-claude]
+kind = "agy-cli"
+bucket = "agy-3p"
+binary = "{fake_agy}"
+model = "claude-sonnet-5-5-high"
+usage_check = "off"
+"#
+    );
+    let user_cfg = UserConfig::from_toml_str(&toml).unwrap();
+    let profiles = resolve_local_profiles(&user_cfg, None).unwrap();
+    let store = FileLocalStore::with_clock(
+        dir.path().join("local-state.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 26, 4, 0, 0))),
+    );
+    let report = run_local(
+        &profiles,
+        &store,
+        &runtime_for(&wt_dir),
+        LocalRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(report, LocalRunReport::Completed { .. }));
+
+    let settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_file).unwrap()).unwrap();
+    assert!(settings["permissions"].get("allow").is_none());
+}
+
+#[tokio::test]
+async fn coderabbit_fallback_to_agy_injects_instructions_without_coderabbit_yaml() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo, true);
+    fs::write(repo.join(".coderabbit.yaml"), "CR_ONLY_SENTINEL: true\n").unwrap();
+    fs::write(repo.join("REVIEW_GUIDE.md"), "USER_GUIDE_SENTINEL\n").unwrap();
+
+    let cr_stub = write_script(
+        dir.path(),
+        "fake-cr",
+        "echo 'Error: Review rate limited' >&2\nexit 1",
+    );
+    let stdin_capture = dir.path().join("agy-stdin.ndjson");
+    let fake_agy = write_script(
+        dir.path(),
+        "fake-agy",
+        &format!(
+            r#"
+cat > "{cap}"
+printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"AGY OK"}}}}'
+"#,
+            cap = stdin_capture.display()
+        ),
+    );
+    let toml = format!(
+        r#"
+schema_version = 1
+default_order = ["cr", "agy-claude"]
+
+[profiles.cr]
+kind = "coderabbit-cli"
+bucket = "cr"
+argv = ["{cr_stub}", "review", "--agent", "--base", "{{base}}"]
+
+[profiles.agy-claude]
+kind = "agy-cli"
+bucket = "agy-3p"
+binary = "{fake_agy}"
+model = "claude-sonnet-5-5-high"
+usage_check = "off"
+"#
+    );
+    let user_cfg = UserConfig::from_toml_str(&toml).unwrap();
+    let profiles = resolve_local_profiles(&user_cfg, None).unwrap();
+    let store = FileLocalStore::with_clock(
+        dir.path().join("local-state.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 26, 4, 0, 0))),
+    );
+    let mut rt = runtime_for(&repo);
+    rt.fresh = true;
+    rt.instructions = vec!["REVIEW_GUIDE.md".to_owned()];
+    rt.prepend_coderabbit_yaml = true;
+
+    let report = run_local(&profiles, &store, &rt, LocalRunOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        report,
+        LocalRunReport::Completed { ref profile, .. } if profile.as_str() == "agy-claude"
+    ));
+
+    let stdin_line = fs::read_to_string(&stdin_capture).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(stdin_line.trim()).unwrap();
+    let content = parsed["message"]["content"].as_str().unwrap();
+    assert!(content.contains("USER_GUIDE_SENTINEL"));
+    assert!(!content.contains("CR_ONLY_SENTINEL"));
 }

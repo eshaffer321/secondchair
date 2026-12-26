@@ -1046,6 +1046,32 @@ pub(crate) fn inspect_rel_path_readonly(
     inspect_rel_path_inner(repo_root, canonical_root, rel, None)
 }
 
+/// Validates `rel` as a symlink-free regular file within `canonical_root` and
+/// reads its contents with TOCTOU verification (`symlink_metadata`, post-open
+/// `fstat`, Unix `(dev, ino)` equality) and a strict `max_bytes` cap.
+///
+/// Returns `Ok(None)` when the path does not exist.
+pub(crate) fn read_rel_file_readonly_bounded(
+    repo_root: &Path,
+    canonical_root: &Path,
+    rel: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, SyncError> {
+    match inspect_rel_path_readonly(repo_root, canonical_root, rel)? {
+        TargetFileState::Missing(_) => Ok(None),
+        TargetFileState::ExistingFile(canonical_path) => {
+            let verified = read_verified_bounded(&canonical_path, max_bytes, |p| SyncError::Io {
+                path: p,
+                source: std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "file exceeds maximum allowed size",
+                ),
+            })?;
+            Ok(Some(verified.bytes))
+        }
+    }
+}
+
 fn inspect_rel_path(
     repo_root: &Path,
     canonical_root: &Path,

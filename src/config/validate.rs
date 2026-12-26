@@ -483,6 +483,27 @@ fn validate_agy_cli_profile(id: &ProviderName, agy: &AgyCliProfile) -> Result<()
         }
     }
 
+    for entry in &agy.allow_permissions {
+        if entry.is_empty() || entry.trim().is_empty() {
+            return Err(ValidationError::InvalidAgyAllowPermission {
+                profile: id.clone(),
+                reason: "entries must not be empty or whitespace-only",
+            });
+        }
+        if entry.trim() != entry {
+            return Err(ValidationError::InvalidAgyAllowPermission {
+                profile: id.clone(),
+                reason: "entries must not have leading or trailing whitespace",
+            });
+        }
+        if entry.chars().any(char::is_control) {
+            return Err(ValidationError::InvalidAgyAllowPermission {
+                profile: id.clone(),
+                reason: "entries must not contain control or NUL characters",
+            });
+        }
+    }
+
     if !(MIN_MAX_STDIN_BYTES..=MAX_MAX_STDIN_BYTES).contains(&agy.max_stdin_bytes) {
         return Err(ValidationError::InvalidMaxStdinBytes {
             profile: id.clone(),
@@ -900,7 +921,7 @@ timeout_seconds = 900
 
     #[test]
     fn agy_cli_validation_inference_rounding_redaction_and_shared_bucket_checks() {
-        use crate::config::{AgyQuotaGroup, AgyUsageCheckMode};
+        use crate::config::{AgyQuotaGroup, AgyToolPermissions, AgyUsageCheckMode};
 
         // Valid inference, rounding (0.29 -> 2900 bps, not 2899), and Debug redaction.
         let valid = r#"
@@ -913,6 +934,7 @@ bucket = "agy-3p"
 binary = "/opt/secret-bin/agy"
 model = "claude-sonnet-5-5-high"
 min_remaining_fraction = 0.29
+allow_permissions = ["command(cargo test)", "read_url(secret-internal.example)"]
 prompt = "secret custom prompt text"
 api_key_env = "AGY_SECRET_VAR"
 env_passthrough = ["MY_PROXY_VAR"]
@@ -922,6 +944,7 @@ kind = "agy-cli"
 bucket = "agy-gemini"
 model = "gemini-4-neon-high"
 usage_check = "off"
+tool_permissions = "read_only"
 "#;
         let cfg = UserConfig::from_toml_str(valid).unwrap();
         let LocalProfileConfig::AgyCli(ref claude) = cfg.profiles["agy-claude"] else {
@@ -930,11 +953,15 @@ usage_check = "off"
         assert_eq!(claude.quota_group, AgyQuotaGroup::ThirdParty);
         assert_eq!(claude.min_remaining_bps, 2900);
         assert_eq!(claude.usage_check, AgyUsageCheckMode::Required);
+        assert_eq!(claude.tool_permissions, AgyToolPermissions::Sandbox);
+        assert_eq!(claude.allow_permissions.len(), 2);
         let debug_str = format!("{claude:?}");
         assert!(!debug_str.contains("/opt/secret-bin/agy"));
         assert!(!debug_str.contains("secret custom prompt text"));
         assert!(!debug_str.contains("AGY_SECRET_VAR"));
         assert!(!debug_str.contains("MY_PROXY_VAR"));
+        assert!(!debug_str.contains("secret-internal.example"));
+        assert!(!debug_str.contains("command(cargo test)"));
 
         let LocalProfileConfig::AgyCli(ref gemini) = cfg.profiles["agy-gemini"] else {
             panic!("expected agy-cli profile");
@@ -942,6 +969,68 @@ usage_check = "off"
         assert_eq!(gemini.quota_group, AgyQuotaGroup::Gemini);
         assert_eq!(gemini.min_remaining_bps, 0);
         assert_eq!(gemini.usage_check, AgyUsageCheckMode::Off);
+        assert_eq!(gemini.tool_permissions, AgyToolPermissions::ReadOnly);
+
+        let permissive_cfg = UserConfig::from_toml_str(
+            r#"
+schema_version = 1
+[profiles.p]
+kind = "agy-cli"
+bucket = "agy-p"
+model = "claude-sonnet-5-5-high"
+tool_permissions = "permissive"
+"#,
+        )
+        .unwrap();
+        let LocalProfileConfig::AgyCli(ref p_prof) = permissive_cfg.profiles["p"] else {
+            panic!("expected agy-cli profile");
+        };
+        assert_eq!(p_prof.tool_permissions, AgyToolPermissions::Permissive);
+
+        // Invalid allow_permissions entries fail without echoing raw sentinel values.
+        for bad in [
+            "",
+            "   ",
+            " command(git)",
+            "command(git) ",
+            "command(secret-sentinel\nrm)",
+        ] {
+            let err = UserConfig::from_toml_str(&format!(
+                "schema_version = 1\n[profiles.a]\nkind = \"agy-cli\"\nbucket = \"b\"\nmodel = \"claude-sonnet-5-5-high\"\nallow_permissions = [{bad:?}]\n"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation(ValidationError::InvalidAgyAllowPermission { .. })
+                ),
+                "expected InvalidAgyAllowPermission for {bad:?}, got {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("secret-sentinel"),
+                "raw allow_permissions value leaked: {err}"
+            );
+        }
+
+        // Direct validation checks for control characters (NUL / BEL).
+        for bad_ctrl in [
+            "command(secret-sentinel\0x)",
+            "command(secret-sentinel\x07x)",
+        ] {
+            let mut ctrl_cfg = permissive_cfg.clone();
+            if let Some(LocalProfileConfig::AgyCli(p)) = ctrl_cfg
+                .profiles
+                .get_mut(&ProviderName::try_from("p").unwrap())
+            {
+                p.allow_permissions = vec![bad_ctrl.to_owned()];
+            }
+            let ctrl_err = ctrl_cfg.validate().unwrap_err();
+            assert!(matches!(
+                ctrl_err,
+                ValidationError::InvalidAgyAllowPermission { .. }
+            ));
+            assert!(!ctrl_err.to_string().contains("secret-sentinel"));
+        }
 
         // Unrecognized model prefix requires explicit quota_group.
         let uninferred = UserConfig::from_toml_str(

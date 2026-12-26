@@ -3831,3 +3831,248 @@ fn run_instructions_validation_and_symlinks_fail_before_spawn_or_state_mutation(
     assert!(!spawn_marker.exists());
     assert!(!state_file.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn run_agy_cli_instructions_fresh_fallback_and_validation() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    let state_file = dir.path().join("state").join("local-state.json");
+    let agy_stdin = dir.path().join("agy-stdin.ndjson");
+    let cr_argv = dir.path().join("cr-argv.log");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo, &home, "main");
+    // Uncommitted change to tracked file so `agy-cli` does not skip empty diff.
+    fs::write(repo.join("file.txt"), "hello\nupdated\n").unwrap();
+    fs::write(repo.join(".coderabbit.yaml"), "CR_ONLY_YAML: true\n").unwrap();
+    fs::write(repo.join("GUIDE.md"), "CHECK_INVARIANTS_GUIDE\n").unwrap();
+    fs::write(repo.join("binary.md"), [0xFFu8, 0xFEu8, 0x00u8]).unwrap();
+    fs::write(repo.join("huge.md"), "x".repeat(256 * 1024 + 1)).unwrap();
+
+    let cr_stub = write_script(
+        dir.path(),
+        "cr-rl",
+        &format!(
+            ": > {}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {}; done\necho 'Error: Review rate limited' >&2\nexit 1",
+            sh_quote(&cr_argv),
+            sh_quote(&cr_argv),
+        ),
+    );
+    let agy_stub = write_script(
+        dir.path(),
+        "agy-stub",
+        &format!(
+            "cat > {}\nprintf '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"AGY_REVIEW_OK\"}}}}\\n'",
+            sh_quote(&agy_stdin),
+        ),
+    );
+
+    // 1. `coderabbit-cli` rate-limited -> `agy-cli` fallback with `--fresh --instructions`:
+    //    `coderabbit-cli` gets `.coderabbit.yaml` + `GUIDE.md`, `agy-cli` gets `GUIDE.md` only,
+    //    and zero warnings are emitted.
+    let cascade_cfg = dir.path().join("cr-agy.toml");
+    fs::write(
+        &cascade_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"cr\", \"agy-claude\"]\n\n[profiles.cr]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\nargv = [{}, \"review\", \"--agent\", \"--base\", \"{{base}}\"]\n\n[profiles.agy-claude]\nkind = \"agy-cli\"\nbucket = \"agy-3p\"\nbinary = {}\nmodel = \"claude-sonnet-5-5-high\"\nusage_check = \"off\"\n",
+            toml_path(&cr_stub),
+            toml_path(&agy_stub),
+        ),
+    )
+    .unwrap();
+    let out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            cascade_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--fresh",
+            "--instructions",
+            "GUIDE.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&out),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env = parse_envelope(&out);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["data"]["profile"], "agy-claude");
+    assert_eq!(env["data"]["stdout"], "AGY_REVIEW_OK\n");
+    assert_eq!(env["warnings"], serde_json::json!([]));
+
+    let cr_args: Vec<String> = fs::read_to_string(&cr_argv)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        cr_args,
+        vec![
+            "review",
+            "--agent",
+            "--base",
+            "main",
+            "--fresh",
+            "-c",
+            ".coderabbit.yaml",
+            "GUIDE.md",
+        ]
+    );
+
+    let agy_payload: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&agy_stdin).unwrap().trim()).unwrap();
+    let agy_content = agy_payload["message"]["content"].as_str().unwrap();
+    assert!(agy_content.contains("CHECK_INVARIANTS_GUIDE"));
+    assert!(!agy_content.contains("CR_ONLY_YAML"));
+
+    // 2. `agy-cli`-only config accepts `--fresh --instructions` and rejects non-UTF-8 / >256 KiB
+    //    with exit 2 on both live and `--dry-run`.
+    let agy_only_cfg = dir.path().join("agy-only.toml");
+    fs::write(
+        &agy_only_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"agy-claude\"]\n\n[profiles.agy-claude]\nkind = \"agy-cli\"\nbucket = \"agy-3p\"\nbinary = {}\nmodel = \"claude-sonnet-5-5-high\"\nusage_check = \"off\"\n",
+            toml_path(&agy_stub),
+        ),
+    )
+    .unwrap();
+    let ok_agy_only = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            agy_only_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--fresh",
+            "--instructions",
+            "GUIDE.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&ok_agy_only), 0);
+    assert_eq!(
+        parse_envelope(&ok_agy_only)["warnings"],
+        serde_json::json!([])
+    );
+
+    // 3. Explicit `--instructions .coderabbit.yaml`:
+    //    - with `coderabbit-cli` + `agy-cli`, `coderabbit-cli` still receives `-c .coderabbit.yaml`
+    //      while `agy-cli` excludes it.
+    //    - with `agy-cli` only, `.coderabbit.yaml` is excluded from the prompt.
+    let yaml_state_file = dir.path().join("state").join("yaml-state.json");
+    let cr_only_yaml = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            cascade_cfg.to_str().unwrap(),
+            "--state-file",
+            yaml_state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--instructions",
+            ".coderabbit.yaml",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&cr_only_yaml), 0);
+    let cr_yaml_args: Vec<String> = fs::read_to_string(&cr_argv)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        cr_yaml_args,
+        vec![
+            "review",
+            "--agent",
+            "--base",
+            "main",
+            "-c",
+            ".coderabbit.yaml",
+        ]
+    );
+    let agy_yaml_payload: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&agy_stdin).unwrap().trim()).unwrap();
+    let agy_yaml_content = agy_yaml_payload["message"]["content"].as_str().unwrap();
+    assert!(!agy_yaml_content.contains("CR_ONLY_YAML"));
+    assert!(!agy_yaml_content.contains("BEGIN REPOSITORY REVIEW INSTRUCTIONS"));
+
+    let agy_only_yaml = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            agy_only_cfg.to_str().unwrap(),
+            "--state-file",
+            yaml_state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--instructions",
+            ".coderabbit.yaml",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&agy_only_yaml), 0);
+    let agy_only_yaml_payload: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&agy_stdin).unwrap().trim()).unwrap();
+    let agy_only_yaml_content = agy_only_yaml_payload["message"]["content"]
+        .as_str()
+        .unwrap();
+    assert!(!agy_only_yaml_content.contains("CR_ONLY_YAML"));
+    assert!(!agy_only_yaml_content.contains("BEGIN REPOSITORY REVIEW INSTRUCTIONS"));
+
+    for bad_file in ["binary.md", "huge.md"] {
+        for extra in [vec![], vec!["--dry-run"]] {
+            let bad_out = bin()
+                .current_dir(&repo)
+                .env("HOME", &home)
+                .args([
+                    "--json",
+                    "--user-config",
+                    agy_only_cfg.to_str().unwrap(),
+                    "--state-file",
+                    state_file.to_str().unwrap(),
+                    "run",
+                    "--base",
+                    "main",
+                    "--instructions",
+                    bad_file,
+                ])
+                .args(&extra)
+                .output()
+                .unwrap();
+            assert_eq!(
+                exit_status_code(&bad_out),
+                i32::from(exit_code::USAGE_OR_VALIDATION),
+                "bad_file={bad_file} extra={extra:?}"
+            );
+            assert_eq!(
+                parse_envelope(&bad_out)["error"]["code"],
+                "validation_error"
+            );
+        }
+    }
+}

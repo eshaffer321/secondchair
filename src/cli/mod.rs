@@ -33,7 +33,7 @@ use crate::cli::output::{
 use crate::clock::Clock;
 use crate::compiler::lockfile::{
     TargetFileState, canonicalize_repo_root, inspect_rel_path_readonly,
-    validate_relative_target_path,
+    read_rel_file_readonly_bounded, validate_relative_target_path,
 };
 use crate::compiler::{
     SyncApplyOptions, SyncCheckReport, SyncDryRunReport, SyncReport, apply_sync, check_sync,
@@ -55,6 +55,7 @@ use crate::github::client::{
     GitHubClientConfig, GitHubReadHttpClient, GitHubWriteHttpClient, ValidatedGitHubClientConfig,
     build_default_http_client,
 };
+use crate::local::agy_cli::MAX_INSTRUCTIONS_BYTES;
 use crate::local::coderabbit_cli::has_config_flag;
 use crate::local::greptile_cli::{
     GreptileInstructionsLoadError, GreptileInstructionsPlan, has_instructions_flag,
@@ -230,16 +231,20 @@ pub struct RunArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Forward `--fresh` to `coderabbit-cli` profiles (deduplicated if already in `argv`).
+    /// Mark run as fresh for `coderabbit-cli` profiles (deduplicated if already in `argv`;
+    /// `agy-cli` is natively fresh on every invocation).
     #[arg(long)]
     pub fresh: bool,
 
-    /// Repo-relative instruction file forwarded to `coderabbit-cli` (via `-c`) and
-    /// `greptile-cli` (as inline `--instructions=<TEXT>`, repeatable).
+    /// Repo-relative instruction file forwarded to `coderabbit-cli` (via `-c`),
+    /// `greptile-cli` (as inline `--instructions=<TEXT>`, repeatable), and
+    /// `agy-cli` (injected into the review prompt).
     ///
     /// For `coderabbit-cli`, prepends `.coderabbit.yaml` first when present as a regular file.
     /// For `greptile-cli`, `.coderabbit.yaml` is excluded and combined contents exceeding
     /// 2,000 UTF-16 code units (or failing content checks) are omitted with a warning.
+    /// For `agy-cli`, `.coderabbit.yaml` is excluded and combined contents must be valid
+    /// UTF-8 within 256 KiB.
     /// Never accepts `-c`/`--config` aliases (which collide with global `--config <PATH>`).
     #[arg(
         long = "instructions",
@@ -1188,11 +1193,15 @@ async fn execute_run(
     let has_greptile_cli = profile_kinds
         .values()
         .any(|&kind| kind == ProviderKind::GreptileCli);
+    let has_agy_cli = profile_kinds
+        .values()
+        .any(|&kind| kind == ProviderKind::AgyCli);
     if has_runtime_flags {
-        if args.fresh && !has_coderabbit_cli {
+        if args.fresh && !has_coderabbit_cli && !has_agy_cli {
             return Err(ValidationError::NoCodeRabbitCliProfile.into());
         }
-        if !args.instructions.is_empty() && !has_coderabbit_cli && !has_greptile_cli {
+        if !args.instructions.is_empty() && !has_coderabbit_cli && !has_greptile_cli && !has_agy_cli
+        {
             return Err(ValidationError::NoInstructionsCapableProfile.into());
         }
         if !args.instructions.is_empty() {
@@ -1216,8 +1225,12 @@ async fn execute_run(
             }
         }
     }
-    let validated_instructions =
-        validate_instruction_paths(&worktree_root, &args.instructions, has_coderabbit_cli)?;
+    let validated_instructions = validate_instruction_paths(
+        &worktree_root,
+        &args.instructions,
+        has_coderabbit_cli,
+        has_agy_cli,
+    )?;
     let greptile_instructions = if !validated_instructions.user_paths.is_empty() && has_greptile_cli
     {
         load_greptile_instructions(&worktree_root, &validated_instructions.user_paths).map_err(
@@ -1316,6 +1329,7 @@ fn validate_instruction_paths(
     worktree_root: &Path,
     raw_instructions: &[String],
     inspect_coderabbit_yaml: bool,
+    validate_for_agy: bool,
 ) -> Result<ValidatedInstructions, CliError> {
     if raw_instructions.is_empty() {
         return Ok(ValidatedInstructions {
@@ -1359,19 +1373,14 @@ fn validate_instruction_paths(
         }
     }
 
+    let mut remaining_agy_budget = MAX_INSTRUCTIONS_BYTES;
+
     for raw in raw_instructions {
         if seen.contains(raw) {
             continue;
         }
-        match inspect_rel_path_readonly(worktree_root, &canonical_root, raw) {
-            Ok(TargetFileState::ExistingFile(canonical_path)) => {
-                let rel = canonical_relative_posix(&canonical_root, &canonical_path)
-                    .unwrap_or_else(|| raw.clone());
-                if seen.insert(rel.clone()) {
-                    seen.insert(raw.clone());
-                    user_paths.push(rel);
-                }
-            }
+        let canonical_path = match inspect_rel_path_readonly(worktree_root, &canonical_root, raw) {
+            Ok(TargetFileState::ExistingFile(path)) => path,
             Ok(TargetFileState::Missing(_)) => {
                 return Err(ValidationError::InvalidInstructionsPath {
                     reason: "instruction file does not exist",
@@ -1388,6 +1397,51 @@ fn validate_instruction_paths(
                 .into());
             }
             Err(err) => return Err(CliError::Sync(err)),
+        };
+        let canonical_rel = canonical_relative_posix(&canonical_root, &canonical_path)
+            .unwrap_or_else(|| raw.clone());
+        if seen.insert(canonical_rel.clone()) {
+            seen.insert(raw.clone());
+            // `agy-cli` excludes `.coderabbit.yaml` (matching `greptile-cli`), while
+            // `coderabbit-cli` retains it in `user_paths` so `-c .coderabbit.yaml`
+            // is still emitted when passed explicitly.
+            if validate_for_agy && !canonical_rel.eq_ignore_ascii_case(CODERABBIT_CONFIG_PATH) {
+                let bytes = read_rel_file_readonly_bounded(
+                    worktree_root,
+                    &canonical_root,
+                    &canonical_rel,
+                    remaining_agy_budget as u64,
+                )
+                .map_err(|err| match err {
+                    SyncError::SymlinkRefused { path } => CliError::SymlinkRefused { path },
+                    SyncError::OverwriteRefused { .. } => {
+                        ValidationError::InvalidInstructionsPath {
+                            reason: "instruction path must refer to a regular file",
+                        }
+                        .into()
+                    }
+                    SyncError::Io { ref source, .. }
+                        if source.kind() == io::ErrorKind::InvalidData =>
+                    {
+                        ValidationError::InvalidInstructionsPath {
+                            reason: "instruction files exceed maximum cumulative size (256 KiB)",
+                        }
+                        .into()
+                    }
+                    other => CliError::Sync(other),
+                })?
+                .ok_or(ValidationError::InvalidInstructionsPath {
+                    reason: "instruction file does not exist",
+                })?;
+                remaining_agy_budget = remaining_agy_budget.saturating_sub(bytes.len());
+                if std::str::from_utf8(&bytes).is_err() {
+                    return Err(ValidationError::InvalidInstructionsPath {
+                        reason: "instruction file must be valid UTF-8",
+                    }
+                    .into());
+                }
+            }
+            user_paths.push(canonical_rel);
         }
     }
 
@@ -1502,7 +1556,10 @@ fn collect_runtime_flag_warnings(
     let mut warnings = Vec::new();
     let fresh_ignored = if fresh {
         profiles_used_in_report(report, profile_kinds, |kind| {
-            kind != Some(ProviderKind::CodeRabbitCli)
+            !matches!(
+                kind,
+                Some(ProviderKind::CodeRabbitCli | ProviderKind::AgyCli)
+            )
         })
     } else {
         Vec::new()
@@ -1511,7 +1568,9 @@ fn collect_runtime_flag_warnings(
         profiles_used_in_report(report, profile_kinds, |kind| {
             !matches!(
                 kind,
-                Some(ProviderKind::CodeRabbitCli | ProviderKind::GreptileCli)
+                Some(
+                    ProviderKind::CodeRabbitCli | ProviderKind::GreptileCli | ProviderKind::AgyCli
+                )
             )
         })
     } else {
@@ -3055,6 +3114,20 @@ mod tests {
             }],
         };
         assert!(fallback_profiles_for_report(&cr_only, &kinds).is_empty());
+
+        let agy = ProviderName::try_from("agy-claude").unwrap();
+        let b_agy = BucketId::try_from("agy-3p").unwrap();
+        let mut kinds_with_agy = kinds.clone();
+        kinds_with_agy.insert(agy.clone(), ProviderKind::AgyCli);
+        let dry_run_agy = LocalRunReport::DryRunSelected {
+            profile: agy,
+            bucket: b_agy,
+            skipped: vec![],
+        };
+        assert!(
+            collect_runtime_flag_warnings(&dry_run_agy, &kinds_with_agy, true, true, None)
+                .is_empty()
+        );
 
         // Warning formatter: singular vs plural and flag combinations.
         assert_eq!(

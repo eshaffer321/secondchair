@@ -323,6 +323,25 @@ pub enum AgyUsageCheckMode {
     Off,
 }
 
+/// Session-only tool permission policy passed to `agy --settings` for
+/// `agy-cli` profiles.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyToolPermissions {
+    /// Enable the OS terminal sandbox (`proceed-in-sandbox`), hard-deny
+    /// `write_file(*)`, and automatically mount the linked-worktree
+    /// `.git` common dir read-only when applicable.
+    #[default]
+    Sandbox,
+    /// Disable the OS terminal sandbox (`always-proceed`) while keeping
+    /// `write_file(*)` denied. Note: shell redirections/commands are NOT
+    /// blocked by `write_file(*)` deny when unsandboxed.
+    Permissive,
+    /// Enable `request-review` and hard-deny both `write_file(*)` and
+    /// `command(*)` so only read-only file/search tools may execute.
+    ReadOnly,
+}
+
 /// Trusted local executable profile tagged by `kind`.
 ///
 /// Only `coderabbit-cli`, `agy-cli`, `greptile-cli`, and `command` are
@@ -499,6 +518,8 @@ pub struct AgyCliProfile {
     /// (`0..=9_999`, i.e., `0.00%..=99.99%`) to preserve `Eq` and avoid `NaN`.
     pub min_remaining_bps: u16,
     pub usage_check: AgyUsageCheckMode,
+    pub tool_permissions: AgyToolPermissions,
+    pub allow_permissions: Vec<String>,
     pub prompt: Option<String>,
     pub max_stdin_bytes: usize,
     pub hourly_cap: Option<NonZeroU32>,
@@ -521,6 +542,11 @@ impl fmt::Debug for AgyCliProfile {
             .field("quota_group", &self.quota_group)
             .field("min_remaining_bps", &self.min_remaining_bps)
             .field("usage_check", &self.usage_check)
+            .field("tool_permissions", &self.tool_permissions)
+            .field(
+                "allow_permissions",
+                &RedactedList(self.allow_permissions.len()),
+            )
             .field("prompt", &self.prompt.as_ref().map(|_| Redacted))
             .field("max_stdin_bytes", &self.max_stdin_bytes)
             .field("hourly_cap", &self.hourly_cap)
@@ -1816,6 +1842,10 @@ struct RawAgyCliProfile {
     #[serde(default)]
     usage_check: AgyUsageCheckMode,
     #[serde(default)]
+    tool_permissions: AgyToolPermissions,
+    #[serde(default)]
+    allow_permissions: Vec<String>,
+    #[serde(default)]
     prompt: Option<String>,
     #[serde(default = "default_max_stdin_bytes")]
     max_stdin_bytes: usize,
@@ -2453,6 +2483,8 @@ impl LocalProfileConfig {
                     quota_group,
                     min_remaining_bps,
                     usage_check: p.usage_check,
+                    tool_permissions: p.tool_permissions,
+                    allow_permissions: p.allow_permissions,
                     prompt: p.prompt,
                     max_stdin_bytes: p.max_stdin_bytes,
                     hourly_cap: opt_non_zero_cap(id, "hourly_cap", p.hourly_cap)?,
