@@ -92,7 +92,7 @@ v0.1 ships **one proven trigger mode per vendor** (alternate modes are deferred 
   3. `2xx` → `Accepted { remote_review_id: Some(resp.id), .. }`.
   4. `429` → `Rejected(QuotaDenied { scope: RollingWindow, retry_after })`.
   5. `401` → `Rejected(ConfigError { billing_inactive: false })`.
-  6. `403` → decode Greptile's structured error body (inactive subscription → `ConfigError { billing_inactive: true }`; unavailable tier/disabled reviews/posting restriction → `ConfigError { billing_inactive: false }`; do **not** assume every `403` is auth failure).
+  6. `403` → decode Greptile's structured error body or RFC 9457 `application/problem+json` top-level `type` URI (`https://docs.greptile.com/errors/billing_denied` → `ConfigError { reason: "billing_denied", billing_inactive: true }`; `permission_required` → `ConfigError { reason: "auth_rejected", billing_inactive: false }`; inactive subscription → `ConfigError { billing_inactive: true }`; unavailable tier/disabled reviews/posting restriction → `ConfigError { billing_inactive: false }`; do **not** assume every `403` is auth failure). Error bodies are decoded with a 64 KiB cap; `warn!` logs emit strictly static/numeric fields and validated `docs.greptile.com/errors/<slug>` slugs (never prose or tokens).
   7. `5xx`/post-connect timeout → `Ambiguous` (stays `Unconfirmed`; check list-by-PR recovery in M0.3). *(Do not assume HTTP `402` is the billing signal until proven in a fixture.)*
 * **`poll_remote`:** `GET {api_base_url}/v1/code-reviews/{percent_encode(id)}` → `Ok` (`200`), `NotFound` (`404`), `FailedTransient` (`429`/`5xx`/transport/`401`/`403`).
 * **`probe`:**

@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 
 ## [Unreleased]
 
+### Fixed
+- **Greptile RFC 9457 `application/problem+json` error parsing, `billing_denied` breaker, and sanitized `warn!` diagnostics:**
+  - Extends `src/pr/greptile.rs` to parse top-level RFC 9457 `type` URIs strictly under `https://docs.greptile.com/errors/` (lenient non-string `type` ignored so sibling `code` fields survive), mapping `billing_denied` → `ConfigError { reason: "billing_denied", billing_inactive: true }` (refunds reservation, sets provider-wide `BillingCycle` breaker until `reset_day`, cascades) and `permission_required` → `ConfigError { reason: "auth_rejected", billing_inactive: false }` (single-provider exit `5`).
+  - Adds `"billing_denied"` to `ALLOWLISTED_BILLING_INACTIVE_REASONS` in `src/pr/state.rs` *(note: older pinned binaries reading `SECONDCHAIR_STATE` while `"billing_denied"` is stored as `exhausted_reason` will fail state validation until cleared or upgraded)*.
+  - Extracts `decode_json_with_limit` (`64 KiB` cap for Greptile error bodies) and zero-alloc `exposes_token_ignore_ascii_case` in `src/github/client.rs`, introduces `RepoLookupMiss` (`empty_repository_list`, `no_valid_repository_id`, `no_matching_remote_url`, accurate `ambiguous_repository_ids` count), and emits sanitized `warn!` diagnostics across `lookup_repository_id`, `trigger` (splitting `redirect` vs `origin_mismatch` and `2xx` decode/ID failures), and `poll_remote` (without altering `FailedTransient` or non-`403` `config_error` dispositions).
+
 ### Added
 - **Native auto-review detection for `cubic` and `sourcery`, emitter drop warnings, and `sync --check` obsolete reporting (#43):**
   - Extends `src/config/detect.rs` with `CUBIC_CONFIG_PATH` (`cubic.yaml`) scanning via a shared block-YAML `enabled`-flag scanner (`reviews.enabled: false`, failing closed as `ConfigUnparseable` on anchors, aliases, merge keys, flow mappings, tabs, multi-doc markers, and duplicate keys) and `AutoReviewFindingKind::DashboardCheckRequired` for `sourcery` strictly when explicitly enabled in `[[providers]]`. Default fallback (`config = None` or empty `[[providers]]`) checks `CodeRabbit`, `Greptile`, and `Cubic` only.

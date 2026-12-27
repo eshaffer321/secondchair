@@ -455,6 +455,25 @@ impl RedactedAuthHeader {
         };
         !token.is_empty() && (candidate == token || (token.len() >= 8 && candidate.contains(token)))
     }
+
+    /// ASCII case-insensitive counterpart to [`Self::exposes_token`] (zero
+    /// allocation), used to block case-shifted token echoes in sanitized logs.
+    pub(crate) fn exposes_token_ignore_ascii_case(&self, candidate: &str) -> bool {
+        let Ok(value) = self.0.to_str() else {
+            return false;
+        };
+        let Some(token) = value.strip_prefix("Bearer ") else {
+            return false;
+        };
+        let token_bytes = token.as_bytes();
+        let cand_bytes = candidate.as_bytes();
+        !token_bytes.is_empty()
+            && (cand_bytes.eq_ignore_ascii_case(token_bytes)
+                || (token_bytes.len() >= 8
+                    && cand_bytes
+                        .windows(token_bytes.len())
+                        .any(|window| window.eq_ignore_ascii_case(token_bytes))))
+    }
 }
 
 impl fmt::Debug for RedactedAuthHeader {
@@ -1570,10 +1589,17 @@ fn page_query_number(url: &Url) -> Option<usize> {
 }
 
 pub(crate) async fn decode_json_bounded<T: DeserializeOwned>(
+    resp: Response,
+) -> Result<T, GitHubError> {
+    decode_json_with_limit(resp, MAX_RESPONSE_BODY_BYTES).await
+}
+
+pub(crate) async fn decode_json_with_limit<T: DeserializeOwned>(
     mut resp: Response,
+    max_bytes: usize,
 ) -> Result<T, GitHubError> {
     if let Some(len) = resp.content_length()
-        && usize::try_from(len).is_ok_and(|n| n > MAX_RESPONSE_BODY_BYTES)
+        && usize::try_from(len).is_ok_and(|n| n > max_bytes)
     {
         return Err(GitHubError::Transport {
             reason: "GitHub API response body exceeded size limit",
@@ -1587,7 +1613,7 @@ pub(crate) async fn decode_json_bounded<T: DeserializeOwned>(
         .await
         .map_err(|err| GitHubError::from_reqwest_error(&err))?
     {
-        if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(GitHubError::Transport {
                 reason: "GitHub API response body exceeded size limit",
                 is_connect: false,

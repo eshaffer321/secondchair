@@ -1326,6 +1326,320 @@ async fn test_06_structured_403_decoding_and_billing_breaker() {
     }
 }
 
+// --- Test 6b: RFC 9457 `application/problem+json` `billing_denied` & `permission_required` ---
+
+#[tokio::test]
+async fn test_06b_rfc9457_problem_json_billing_denied_and_permission_required() {
+    let clock = StepClock::new(utc(12, 0, 0));
+    let head_a = sha('f');
+    let head_b = sha('1');
+
+    // 1. Direct matrix on POST /v1/code-reviews and GET /v1/repositories.
+    let problem_json_cases = [
+        (
+            403,
+            r#"{"type":"https://docs.greptile.com/errors/billing_denied","title":"Billing required","status":403,"detail":"Organization credit balance is exhausted."}"#,
+            "billing_denied",
+            true,
+        ),
+        (
+            403,
+            r#"{"type":"https://docs.greptile.com/errors/permission_required","permission":"code-reviews:write","title":"Permission required","status":403}"#,
+            "auth_rejected",
+            false,
+        ),
+        (
+            403,
+            r#"{"code":"SUBSCRIPTION_UNPAID","type":"https://docs.greptile.com/errors/permission_required"}"#,
+            "SUBSCRIPTION_UNPAID",
+            true,
+        ),
+        (
+            403,
+            r#"{"type":"https://evil.example/errors/billing_denied"}"#,
+            "config_error",
+            false,
+        ),
+        (
+            403,
+            r#"{"type":"about:blank","title":"Forbidden","detail":"billing_denied"}"#,
+            "config_error",
+            false,
+        ),
+        (
+            // Non-403 status (402) must NOT run 403 classification even with billing_denied `type`.
+            402,
+            r#"{"type":"https://docs.greptile.com/errors/billing_denied","title":"Payment Required","status":402}"#,
+            "config_error",
+            false,
+        ),
+    ];
+
+    for (status, body, expected_reason, expected_billing) in problem_json_cases {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/code-reviews"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("content-type", "application/problem+json")
+                    .set_body_string(body),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let adapter = greptile_adapter_for(&srv.uri(), Some("repo-1"), true, None, &clock);
+        let (rt, _) = build_harness(&srv.uri(), &clock, TestEnv::with_greptile(GREPTILE_KEY));
+        assert_eq!(
+            adapter.trigger(&dispatch_ctx(42, &head_a), &rt).await,
+            TriggerResult::Rejected(AttemptDisposition::ConfigError {
+                reason: expected_reason.to_owned(),
+                billing_inactive: expected_billing,
+            }),
+            "status={status} body={body}"
+        );
+    }
+
+    // GET /v1/repositories returning 403 billing_denied also classifies without POSTing.
+    let srv_get = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/repositories"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("content-type", "application/problem+json")
+                .set_body_string(
+                    r#"{"type":"https://docs.greptile.com/errors/billing_denied","status":403}"#,
+                ),
+        )
+        .expect(1)
+        .mount(&srv_get)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/code-reviews"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&srv_get)
+        .await;
+    let adapter_get = greptile_adapter_for(&srv_get.uri(), None, true, None, &clock);
+    let (rt_get, _) = build_harness(&srv_get.uri(), &clock, TestEnv::with_greptile(GREPTILE_KEY));
+    assert_eq!(
+        adapter_get
+            .trigger(&dispatch_ctx(43, &head_a), &rt_get)
+            .await,
+        TriggerResult::Rejected(AttemptDisposition::ConfigError {
+            reason: "billing_denied".to_owned(),
+            billing_inactive: true,
+        })
+    );
+
+    // 2. End-to-end dispatch_pr: first PR hits 403 billing_denied -> refunds credits, sets
+    // provider-wide BillingCycle breaker until 2027-01-01T00:00:00Z, cascades to coderabbit;
+    // second PR skips greptile with zero additional HTTP calls (`expect(1)` total).
+    let gh_srv = MockServer::start().await;
+    let gr_srv = MockServer::start().await;
+    let vars = VarBackend::new(None);
+    vars.mount(&gh_srv).await;
+    mount_open_pr(&gh_srv, 44, &head_a).await;
+    mount_open_pr(&gh_srv, 45, &head_b).await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 42,
+            "login": "pat-bot",
+            "type": "User"
+        })))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/issues/44/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/issues/45/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/secondchair/issues/44/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 9001,
+            "body": "@coderabbitai review",
+            "created_at": "2026-12-18T12:00:00Z",
+            "updated_at": "2026-12-18T12:00:00Z",
+            "user": {"id": 42, "login": "pat-bot", "type": "User"}
+        })))
+        .expect(1)
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/secondchair/issues/45/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 9002,
+            "body": "@coderabbitai review",
+            "created_at": "2026-12-18T12:00:00Z",
+            "updated_at": "2026-12-18T12:00:00Z",
+            "user": {"id": 42, "login": "pat-bot", "type": "User"}
+        })))
+        .expect(1)
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex_commit_check_runs())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 0,
+            "check_runs": []
+        })))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head_a}/statuses"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head_b}/statuses"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/44/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/45/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&gh_srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/code-reviews"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("content-type", "application/problem+json")
+                .set_body_string(
+                    r#"{"type":"https://docs.greptile.com/errors/billing_denied","title":"Billing required","status":403}"#,
+                ),
+        )
+        .expect(1)
+        .mount(&gr_srv)
+        .await;
+
+    let gr_adapter = greptile_adapter_for(&gr_srv.uri(), Some("repo-1"), true, None, &clock);
+    let cr_adapter = Arc::new(CodeRabbitAdapter::with_defaults(pname("coderabbit")));
+    let cfg = PrEngineConfig::new(
+        PrEngineRoutingConfig::default(),
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![
+            ConfiguredPrProvider::new(greptile_policy("greptile", Some(50), 1), gr_adapter)
+                .unwrap(),
+            ConfiguredPrProvider::new(coderabbit_policy("coderabbit"), cr_adapter).unwrap(),
+        ],
+    )
+    .unwrap();
+    let (rt, store) = build_harness(&gh_srv.uri(), &clock, TestEnv::with_greptile(GREPTILE_KEY));
+
+    let rep1 = dispatch_pr(
+        &repo(),
+        pr(44),
+        &cfg,
+        &store,
+        &rt,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        rep1,
+        DispatchReport::Dispatched { ref receipt, .. } if receipt.provider == pname("coderabbit")
+    ));
+    let saved = vars.state().unwrap();
+    let gr_state = &saved.providers[&pname("greptile")];
+    assert_eq!(gr_state.monthly_count, 0);
+    assert!(gr_state.dispatch_timestamps.is_empty());
+    assert_eq!(
+        gr_state.exhausted_until,
+        Some(Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap())
+    );
+    assert_eq!(gr_state.exhausted_reason.as_deref(), Some("billing_denied"));
+
+    let rep2 = dispatch_pr(
+        &repo(),
+        pr(45),
+        &cfg,
+        &store,
+        &rt,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        rep2,
+        DispatchReport::Dispatched { ref receipt, .. } if receipt.provider == pname("coderabbit")
+    ));
+
+    // 3. Single enabled provider hitting 403 permission_required -> EngineError::AuthFailed (exit 5),
+    // without setting a BillingCycle breaker.
+    let gh_auth = MockServer::start().await;
+    let gr_auth = MockServer::start().await;
+    let vars_auth = VarBackend::new(None);
+    vars_auth.mount(&gh_auth).await;
+    mount_open_pr(&gh_auth, 46, &head_a).await;
+    mount_empty_marker_recovery(&gh_auth, 46).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/code-reviews"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("content-type", "application/problem+json")
+                .set_body_string(
+                    r#"{"type":"https://docs.greptile.com/errors/permission_required","permission":"code-reviews:write","status":403}"#,
+                ),
+        )
+        .expect(1)
+        .mount(&gr_auth)
+        .await;
+    let gr_auth_adapter = greptile_adapter_for(&gr_auth.uri(), Some("repo-1"), true, None, &clock);
+    let cfg_auth = PrEngineConfig::new(
+        PrEngineRoutingConfig::default(),
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![
+            ConfiguredPrProvider::new(greptile_policy("greptile", None, 1), gr_auth_adapter)
+                .unwrap(),
+        ],
+    )
+    .unwrap();
+    let (rt_auth, store_auth) =
+        build_harness(&gh_auth.uri(), &clock, TestEnv::with_greptile(GREPTILE_KEY));
+    let err = dispatch_pr(
+        &repo(),
+        pr(46),
+        &cfg_auth,
+        &store_auth,
+        &rt_auth,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, EngineError::AuthFailed));
+    assert_eq!(
+        vars_auth.state().unwrap().providers[&pname("greptile")].exhausted_until,
+        None
+    );
+}
+
+fn path_regex_commit_check_runs() -> wiremock::matchers::PathRegexMatcher {
+    wiremock::matchers::path_regex(r"^/repos/acme/secondchair/commits/[0-9a-f]{40}/check-runs$")
+}
+
 // --- Test 7: poll_remote encoding, validation, missing key, and status mapping ---
 
 #[tokio::test]

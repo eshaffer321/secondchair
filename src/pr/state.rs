@@ -51,6 +51,7 @@ const ALLOWLISTED_BILLING_REASONS: &[&str] = &[
 
 const ALLOWLISTED_BILLING_INACTIVE_REASONS: &[&str] = &[
     "billing_inactive",
+    "billing_denied",
     "SUBSCRIPTION_INACTIVE",
     "SUBSCRIPTION_UNPAID",
 ];

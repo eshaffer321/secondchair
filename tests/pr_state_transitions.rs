@@ -814,6 +814,33 @@ fn transitions_and_runtime_never_leak_secrets_into_state_or_debug() {
         s4.providers[&pname("greptile")].exhausted_reason.as_deref(),
         Some("billing_inactive")
     );
+    // `billing_denied` round-trips as an allowlisted exhausted reason.
+    assert!(secondchair::pr::state::is_allowlisted_exhausted_reason(
+        "billing_denied"
+    ));
+    let bd_state = PrState::empty(now);
+    let (bd_state, bd_receipt) = submit_and_commit(&bd_state, 3, sha("c3"), "carol", &gr, &c);
+    let bd_state = apply_trigger_result(
+        &bd_state,
+        pr(3),
+        bd_receipt.target(),
+        &TriggerResult::Rejected(AttemptDisposition::ConfigError {
+            reason: "billing_denied".to_owned(),
+            billing_inactive: true,
+        }),
+        &gr,
+        &c,
+    )
+    .unwrap()
+    .next_state
+    .unwrap();
+    let bd_roundtrip = PrState::from_json_str(&bd_state.to_json_string().unwrap()).unwrap();
+    assert_eq!(
+        bd_roundtrip.providers[&pname("greptile")]
+            .exhausted_reason
+            .as_deref(),
+        Some("billing_denied")
+    );
     // Allowlisted vendor enum strings pass through verbatim.
     let s5 = PrState::empty(now);
     let (s6, r3) = submit_and_commit(&s5, 2, sha("b2"), "bob", &gr, &c);
