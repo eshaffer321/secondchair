@@ -88,6 +88,7 @@ tests/
   github_client.rs          # (1B.2) wiremock GitHub REST client, `GithubActionsVarStore`, redirect/Link origin, retry, redaction, marker, `probe_helpers`, & `duration` tests
   pr_engine.rs              # (1B.3) wiremock PR dispatch/reconcile/CodeRabbit integration tests (provisional/synthetic payloads, M0.1–M0.3 still UNVERIFIED)
   greptile_adapter.rs       # (1B.4) wiremock Greptile adapter & end-to-end dispatch/reconcile/cascade integration tests (provisional/synthetic payloads, M0.3 still UNVERIFIED)
+  greptile_warn_logs.rs     # Dedicated integration test binary verifying GreptileAdapter `warn!`-level diagnostics and sentinel redaction without colliding with `greptile_adapter`'s global subscriber
   cubic_adapter.rs          # (2.1) wiremock cubic adapter & end-to-end dispatch/reconcile/cascade integration tests (provisional/synthetic payloads, M0.8 still UNVERIFIED)
   sourcery_adapter.rs       # (2.2) wiremock sourcery adapter, sanitized PR #342 & PR #10 fixture replays, & end-to-end dispatch/reconcile/cascade integration tests (normal/rolling rate-limit M0.8 still UNVERIFIED)
   compiler_lockfile.rs      # (3.1) M3 config parsing/validation, deep-merge, rule IDs, VendorConfigKind deduplication, and `.secondchair/sync.lock` safety/recovery tests

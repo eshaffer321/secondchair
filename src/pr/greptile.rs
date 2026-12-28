@@ -77,6 +77,7 @@ const ACCEPT_JSON: &str = "application/json";
 const MAX_ERROR_CODE_LEN: usize = 128;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_LOGGED_PROBLEM_SLUG_LEN: usize = 64;
+const ERROR_LOG_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
 const GREPTILE_ERROR_TYPE_PREFIX: &str = "https://docs.greptile.com/errors/";
 
 /// Provisional anchored first-non-empty-line prefixes for Greptile `FAILED`
@@ -1236,7 +1237,8 @@ fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a st
 }
 
 fn extract_problem_type_slug(raw: &str) -> Option<&str> {
-    raw.trim().strip_prefix(GREPTILE_ERROR_TYPE_PREFIX)
+    let slug = raw.trim().strip_prefix(GREPTILE_ERROR_TYPE_PREFIX)?;
+    (!slug.is_empty() && !slug.chars().any(char::is_whitespace)).then_some(slug)
 }
 
 /// Strict lowercase `[a-z0-9_-]{1,64}` check applied ONLY to slugs extracted
@@ -1271,12 +1273,16 @@ fn classify_docs_problem_type_for_log(
 }
 
 async fn peek_problem_type_for_log(resp: Response, auth: &RedactedAuthHeader) -> ProblemTypeLog {
-    decode_json_with_limit::<JsonObject<WireProblemTypeOnly>>(resp, MAX_ERROR_BODY_BYTES)
-        .await
-        .ok()
-        .map_or(ProblemTypeLog::None, |JsonObject(body)| {
-            classify_docs_problem_type_for_log(body.kind.as_deref(), auth)
-        })
+    tokio::time::timeout(
+        ERROR_LOG_PEEK_TIMEOUT,
+        decode_json_with_limit::<JsonObject<WireProblemTypeOnly>>(resp, MAX_ERROR_BODY_BYTES),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map_or(ProblemTypeLog::None, |JsonObject(body)| {
+        classify_docs_problem_type_for_log(body.kind.as_deref(), auth)
+    })
 }
 
 async fn classify_forbidden_response(
@@ -2390,10 +2396,12 @@ mod tests {
         assert_eq!(classified_num.reason, "SUBSCRIPTION_INACTIVE");
         assert!(classified_num.billing_inactive);
 
-        // Foreign host, bare slug, query/fragment/extra path, and `about:blank` are rejected as unmapped.
+        // Foreign host, bare slug, internal whitespace, query/fragment/extra path, and `about:blank` are rejected as unmapped.
         for bad_type in [
             r#"{"type": "billing_denied"}"#,
             r#"{"type": "BillingDenied"}"#,
+            r#"{"type": "https://docs.greptile.com/errors/ billing_denied"}"#,
+            r#"{"type": "https://docs.greptile.com/errors/billing denied"}"#,
             r#"{"type": "https://evil.example/errors/billing_denied"}"#,
             r#"{"type": "https://docs.greptile.com/errors/billing_denied?x=1"}"#,
             r#"{"type": "https://docs.greptile.com/errors/billing_denied/extra"}"#,
@@ -2434,9 +2442,19 @@ mod tests {
             "prefix-gtp_unitsentineltoken123-suffix",
             &auth
         ));
+        // Short (< 8-byte) embedded tokens are also blocked in log-only slug checks.
+        let short_auth = RedactedAuthHeader::from_bearer_token("AbC1234").unwrap();
+        assert!(!is_safe_docs_slug_for_log(
+            "prefix-abc1234-suffix",
+            &short_auth
+        ));
         assert_eq!(
             extract_problem_type_slug("  https://docs.greptile.com/errors/billing_denied  "),
             Some("billing_denied")
+        );
+        assert_eq!(
+            extract_problem_type_slug("https://docs.greptile.com/errors/ billing_denied"),
+            None
         );
         assert_eq!(
             extract_problem_type_slug("https://evil.example/errors/billing_denied"),

@@ -458,6 +458,10 @@ impl RedactedAuthHeader {
 
     /// ASCII case-insensitive counterpart to [`Self::exposes_token`] (zero
     /// allocation), used to block case-shifted token echoes in sanitized logs.
+    ///
+    /// Unlike [`Self::exposes_token`], this checks substring containment for
+    /// any non-empty token length (even `< 8` bytes) so short configured tokens
+    /// cannot leak inside a logged error slug.
     pub(crate) fn exposes_token_ignore_ascii_case(&self, candidate: &str) -> bool {
         let Ok(value) = self.0.to_str() else {
             return false;
@@ -469,10 +473,9 @@ impl RedactedAuthHeader {
         let cand_bytes = candidate.as_bytes();
         !token_bytes.is_empty()
             && (cand_bytes.eq_ignore_ascii_case(token_bytes)
-                || (token_bytes.len() >= 8
-                    && cand_bytes
-                        .windows(token_bytes.len())
-                        .any(|window| window.eq_ignore_ascii_case(token_bytes))))
+                || cand_bytes
+                    .windows(token_bytes.len())
+                    .any(|window| window.eq_ignore_ascii_case(token_bytes)))
     }
 }
 
