@@ -112,7 +112,7 @@ flowchart TD
 
 ## Supported Reviewers
 
-Release: `v0.2.2`. Live verification status separates real vendor captures from synthetic `wiremock` or unit tests.
+Release: `v0.2.3`. Live verification status separates real vendor captures from synthetic `wiremock` or unit tests.
 
 | Mode | Kind | Transport & Key Behavior | Status |
 | :--- | :--- | :--- | :--- |
@@ -122,7 +122,7 @@ Release: `v0.2.2`. Live verification status separates real vendor captures from 
 | Local CLI | `command` | Runs any user-approved executable (e.g. `claude -p`, `codex`, `sourcery`) via discrete `argv` or `git diff` on `stdin`. Exit `0` is always `Completed`; non-zero matches `rate_limit_exit_codes` or `rate_limit_patterns` on `stderr`. Timeout `300s`. | Generic runner tested; `claude -p --tools ""` flags pending live capture. |
 | GitHub PR | `coderabbit` | `@coderabbitai review` + line-2 `secondchair:v1` marker. Handles in-place placeholder comment edits and passing `"Review rate limited"` check titles (checked before `conclusion == "success"`). | **Partial.** In-place edit (`secondchair` PR #17) and `itemize` PR #375 cascade verified live. Passing rate-limited check, App token trigger, and author-vs-commenter billing unverified. |
 | GitHub PR | `greptile` | REST API v1 (`GET /v1/repositories`, `POST /v1/code-reviews`, `GET /v1/code-reviews/{id}`; zero GitHub list calls while polling). Settles on `billableCredits` and checks `headCommitKey`. | **Partial.** Repo lookup, uppercase `tier`, `monthly_count` settlement (`12` in December), and PR #375 verified live. `SKIPPED`, structured `403`, and list-by-PR recovery synthetic only. |
-| GitHub PR | `cubic` | `@cubic-dev-ai review this PR` + marker; probes `issue_comments`, `pull_reviews`, `check_runs`. Quota templates conservatively emit `RollingWindow`. | **Unverified.** Provisional defaults and templates pending live fixtures. |
+| GitHub PR | `cubic` | `@cubic-dev-ai review this PR` + marker; probes `issue_comments`, `pull_reviews`, `check_runs` (`name = "cubic · AI code reviewer"`). Quota templates conservatively emit `RollingWindow`. | **Partial.** Identity (`cubic-dev-ai[bot]` / `cubic-dev-ai`), `"cubic · AI code reviewer"` check run, `cubic.yaml` `reviews.enabled: false`, and manual trigger/reconcile verified live (`secondchair` PR #67 & #68); rate-limit and benign-noop templates pending live capture. |
 | GitHub PR | `sourcery` | `@sourcery-ai review` + marker; probes `check_runs` (`app.slug = "sourcery-ai"`, `name = "Sourcery review"`, `commit_statuses: false`; [ADR-013](docs/design/05-adrs-and-open-questions.md#adr-013--sourcery-check_runs--scoped-oss-skip-classification)). | **Partial.** Per-PR 2,500-line OSS skip (`Ineligible`, `itemize` PR #342) and monthly 10,000-line OSS skip (`BillingCycle` anchored to UTC month-start, `secondchair` PR #10) verified live; normal and rolling-limit outcomes unverified. |
 
 ## GitHub Actions PR Failover
@@ -135,7 +135,7 @@ secondchair init
 secondchair init --action-repo eshaffer321/secondchair --action-ref <full-commit-sha>
 ```
 
-`init` defaults to `eshaffer321/secondchair@v0.2.2` and `actions/checkout@v6` (`--action-ref` accepts `vX.Y.Z` with optional prerelease, or a `40`/`64`-char hex commit SHA), and warns to pin both to full commit SHAs before production use. Note that `action.yml` downloads prebuilt binaries only for `Linux:X64` (`x86_64-unknown-linux-musl`) and `Linux:ARM64` (`aarch64-unknown-linux-musl`); other runner platforms (including macOS) require `build-from-source: "true"`. The generated workflow uses `concurrency` (`queue: max`, `cancel-in-progress: false`) and a `*/15` reconciliation schedule.
+`init` defaults to `eshaffer321/secondchair@v0.2.3` and `actions/checkout@v6` (`--action-ref` accepts `vX.Y.Z` with optional prerelease, or a `40`/`64`-char hex commit SHA), and warns to pin both to full commit SHAs before production use. Note that `action.yml` downloads prebuilt binaries only for `Linux:X64` (`x86_64-unknown-linux-musl`) and `Linux:ARM64` (`aarch64-unknown-linux-musl`); other runner platforms (including macOS) require `build-from-source: "true"`. The generated workflow uses `concurrency` (`queue: max`, `cancel-in-progress: false`) and a `*/15` reconciliation schedule.
 
 Configure repository secrets ([ADR-003](docs/design/05-adrs-and-open-questions.md#adr-003--dual-token-github-authentication)):
 
