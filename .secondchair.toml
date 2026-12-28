@@ -41,6 +41,13 @@ ignore_base_branches = []
 # v0.1 ships one trigger mode per vendor: CodeRabbit = comment, Greptile = REST API.
 
 [[providers]]
+name = "cubic"
+kind = "cubic"
+enabled = true
+check_name = "cubic · AI code reviewer"
+cooldown_minutes_fallback = 60
+
+[[providers]]
 name = "coderabbit"
 kind = "coderabbit"
 enabled = true
@@ -59,10 +66,4 @@ tier = "base"
 monthly_cap = 50
 credits_per_dispatch = 1
 reset_day = 1
-cooldown_minutes_fallback = 60
-
-[[providers]]
-name = "cubic"
-kind = "cubic"
-enabled = true
 cooldown_minutes_fallback = 60
