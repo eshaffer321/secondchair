@@ -1,0 +1,22 @@
+{
+  "total_count": 1,
+  "check_runs": [
+    {
+      "id": 161474010770,
+      "name": "cubic · AI code reviewer",
+      "head_sha": "5e4c135b1374ecb6aff88e38e97c210a76c66336",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-12-28T03:28:01Z",
+      "completed_at": "2026-12-28T03:29:29Z",
+      "output": {
+        "title": "AI review completed",
+        "summary": "AI review completed with 1 review. No issues found in 4 files."
+      },
+      "app": {
+        "id": 1082092,
+        "slug": "cubic-dev-ai"
+      }
+    }
+  ]
+}

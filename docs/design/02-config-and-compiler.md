@@ -173,7 +173,7 @@ Every PR variant accepts: `name: ProviderName`, `enabled: bool` (`true`), `coold
 | :--- | :---: | :--- |
 | `coderabbit` | M1B | `mention_command` (`@coderabbitai review`), `bot_login` (`coderabbitai[bot]`), `app_slug` (`coderabbitai`), `check_name` (exact check name from M0.2; default `"CodeRabbit"`) |
 | `greptile` | M1B | `api_base_url` (`https://api.greptile.com`), `api_key_env` (`GREPTILE_API_KEY`), `repository_id`, `post_comments` (`true`), `tier` (`"base" \| "plus" \| "apex"`), `bot_login` (`greptile-apps[bot]`), `app_slug` (`greptile-apps`) |
-| `cubic` | M2 | `mention_command` (`@cubic-dev-ai review this PR`), `bot_login` (`cubic-dev-ai[bot]`), `app_slug` (`cubic-dev-ai`), `check_name` |
+| `cubic` | M2 | `mention_command` (`@cubic-dev-ai review this PR`), `bot_login` (`cubic-dev-ai[bot]`), `app_slug` (`cubic-dev-ai`), `check_name` (`cubic · AI code reviewer`) |
 | `sourcery` | M2 | `mention_command` (`@sourcery-ai review`), `bot_login` (`sourcery-ai[bot]`), `app_slug` (`sourcery-ai`), `check_name` (`Sourcery review`), deprecated `status_context` (`Sourcery review`, accepted quietly for compatibility) |
 
 **Key validation rules (all exit `2`):**

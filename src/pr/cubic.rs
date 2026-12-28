@@ -5,16 +5,18 @@
 //! probes strictly against declared `issue_comments`, `pull_reviews`, and
 //! `check_runs` using [`crate::pr::probe_helpers`].
 //!
-//! # Provisional defaults and templates (M0.8 — `UNVERIFIED`)
+//! # Verified vs. provisional defaults and templates (`M0.8`)
 //!
-//! Milestone 0 empirical item `M0.8` in
-//! `docs/design/06-roadmap-and-verification.md` §1 (and the live verification
-//! ledger in `docs/design/05-adrs-and-open-questions.md` §3) remains
-//! `UNVERIFIED`. The default `bot_login`, `app_slug`, `check_name`, and
-//! anchored rate-limit / benign-noop prefixes below are provisional and must be
-//! calibrated once real `M0.8` sandbox fixtures are captured. All provisional
-//! quota templates currently emit [`LimitScope::RollingWindow`] with reason
-//! `"review_rate_limited"` to avoid risking a multi-week false
+//! Live PR #67 (`5e4c135`) verified `DEFAULT_CUBIC_BOT_LOGIN`
+//! (`"cubic-dev-ai[bot]"`), `DEFAULT_CUBIC_APP_SLUG` (`"cubic-dev-ai"`),
+//! `DEFAULT_CUBIC_CHECK_NAME` (`"cubic · AI code reviewer"`), the normal
+//! `completed`/`success` check run (`"AI review completed"`), and the
+//! `COMMENTED` pull-request review payload (`tests/fixtures/cubic/`).
+//! The manual `@cubic-dev-ai review this PR` trigger with `reviews.enabled:
+//! false` and the anchored rate-limit / benign-noop prefixes below remain
+//! `UNVERIFIED` pending live `M0.8` rate-limit and manual-trigger fixtures.
+//! All provisional quota templates currently emit [`LimitScope::RollingWindow`]
+//! with reason `"review_rate_limited"` to avoid risking a multi-week false
 //! [`LimitScope::BillingCycle`] lockout before exact monthly-limit wording is
 //! captured in `M0.8`.
 
@@ -39,14 +41,14 @@ use crate::types::{ProviderKind, ProviderName, TriggerMode};
 /// Default cubic manual-review mention command (`02 §4`, `04 §3.3`).
 pub const DEFAULT_CUBIC_MENTION_COMMAND: &str = "@cubic-dev-ai review this PR";
 
-/// Default cubic GitHub bot login (provisional/`UNVERIFIED` pending `M0.8`; `02 §4`).
+/// Default cubic GitHub bot login (verified via PR #67 `M0.8`; `02 §4`).
 pub const DEFAULT_CUBIC_BOT_LOGIN: &str = "cubic-dev-ai[bot]";
 
-/// Default cubic GitHub App slug (provisional/`UNVERIFIED` pending `M0.8`; `02 §4`).
+/// Default cubic GitHub App slug (verified via PR #67 `M0.8`; `02 §4`).
 pub const DEFAULT_CUBIC_APP_SLUG: &str = "cubic-dev-ai";
 
-/// Default cubic check-run name (provisional/`UNVERIFIED` pending `M0.8`; `02 §4`).
-pub const DEFAULT_CUBIC_CHECK_NAME: &str = "cubic";
+/// Default cubic check-run name (verified via PR #67 `M0.8`; `02 §4`).
+pub const DEFAULT_CUBIC_CHECK_NAME: &str = "cubic · AI code reviewer";
 
 /// Provisional anchored check-run `name` / `output_title` prefixes for
 /// rate-limited or quota-exhausted cubic runs (`UNVERIFIED` pending `M0.8`).
@@ -493,6 +495,7 @@ mod tests {
         assert_eq!(adapter.config().bot_login, DEFAULT_CUBIC_BOT_LOGIN);
         assert_eq!(adapter.config().app_slug, DEFAULT_CUBIC_APP_SLUG);
         assert_eq!(adapter.config().check_name, DEFAULT_CUBIC_CHECK_NAME);
+        assert_eq!(DEFAULT_CUBIC_CHECK_NAME, "cubic · AI code reviewer");
 
         let req = adapter.evidence_requirements(&sample_receipt(utc(12, 0, 0)));
         assert_eq!(

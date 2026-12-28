@@ -6,8 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 
 ## [Unreleased]
 
+### Fixed
+- **`cubic` default check-run name calibrated from live PR #67 capture (`M0.8`):** Updates `DEFAULT_CUBIC_CHECK_NAME` in `src/pr/cubic.rs` from provisional `"cubic"` to `"cubic · AI code reviewer"` (verified alongside `bot_login = "cubic-dev-ai[bot]"` and `app_slug = "cubic-dev-ai"`) and adds sanitized PR #67 check-run and pull-review replay fixtures under `tests/fixtures/cubic/`.
+
 ### Pending
-- Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
+- Capture remaining live `M0.8` `cubic` (manual `@cubic-dev-ai review this PR` trigger with `reviews.enabled: false`, rate-limit, and benign-noop) and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11; cubic identity, `"cubic · AI code reviewer"` check run, and `COMMENTED` review verified via PR #67.)*
 - Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).
 
 ## [0.2.2] - 2026-12-27

@@ -4242,6 +4242,12 @@ reset_day = 1
         assert_eq!(p.bot_login(), DEFAULT_CUBIC_BOT_LOGIN);
         assert_eq!(p.app_slug(), Some(DEFAULT_CUBIC_APP_SLUG));
         assert_eq!(p.api_key_env(), None);
+        if let RepoProviderConfig::Cubic(c) = p {
+            assert_eq!(c.mention_command, DEFAULT_CUBIC_MENTION_COMMAND);
+            assert_eq!(c.check_name, DEFAULT_CUBIC_CHECK_NAME);
+        } else {
+            panic!("expected Cubic provider config");
+        }
         assert!(!cfg.requires_remote_trust_approval());
         assert!(cfg.validate_remote_trust(None).is_ok());
 

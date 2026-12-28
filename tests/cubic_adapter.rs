@@ -1,8 +1,9 @@
 //! Integration tests for Slice 2.1:
 //! - `cubic` comment-only PR adapter (`src/pr/cubic.rs`) using `wiremock`
-//! - Provisional/synthetic payloads (`M0.8` empirical calibration remains
-//!   `UNVERIFIED` in `docs/design/05-adrs-and-open-questions.md` §3 and
-//!   `docs/design/06-roadmap-and-verification.md` §1)
+//! - Sanitized PR #67 `M0.8` check-run (`"cubic · AI code reviewer"`) and
+//!   `COMMENTED` pull-review fixture replays alongside provisional/synthetic
+//!   rate-limit and benign-noop payloads (remaining `M0.8` calibration tracked
+//!   in `docs/design/05-adrs-and-open-questions.md` §3)
 //! - Declared evidence fetching (`issue_comments`, `pull_reviews`, `check_runs`
 //!   with `check_name_filter`, never `commit_statuses` or `remote_poll`)
 //! - Trigger comment + marker formatting, `dispatched_at_override`, and
@@ -1270,5 +1271,169 @@ fn cubic_probe_subtracts_elapsed_retry_after_for_comments_and_check_runs() {
             }),
             "{label} at +42m"
         );
+    }
+}
+
+#[tokio::test]
+async fn cubic_replays_pr67_live_check_run_and_pull_review_fixtures() {
+    const CHECK_RUNS_FIXTURE: &str = include_str!("fixtures/cubic/pr67_5e4c135_check_runs.json");
+    const PULL_REVIEWS_FIXTURE: &str =
+        include_str!("fixtures/cubic/pr67_5e4c135_pull_reviews.json");
+
+    let head: CommitSha = "5e4c135b1374ecb6aff88e38e97c210a76c66336".parse().unwrap();
+    let check_runs_json: Value = serde_json::from_str(CHECK_RUNS_FIXTURE).unwrap();
+    let pull_reviews_json: Value = serde_json::from_str(PULL_REVIEWS_FIXTURE).unwrap();
+
+    // Verify fixture carries the live UTF-8 middle-dot check name, app slug, and bot login.
+    assert_eq!(
+        check_runs_json["check_runs"][0]["name"].as_str(),
+        Some("cubic · AI code reviewer")
+    );
+    assert_eq!(
+        check_runs_json["check_runs"][0]["app"]["slug"].as_str(),
+        Some(DEFAULT_CUBIC_APP_SLUG)
+    );
+    assert_eq!(
+        pull_reviews_json[0]["user"]["login"].as_str(),
+        Some(DEFAULT_CUBIC_BOT_LOGIN)
+    );
+
+    // Replay over wiremock to verify `check_name = "cubic · AI code reviewer"` (non-ASCII `·`)
+    // URL-encodes and matches GitHub's `check-runs?filter=all&check_name=...` query end to end.
+    let repo_cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+
+[[providers]]
+name = "cubic"
+kind = "cubic"
+enabled = true
+"#,
+    )
+    .unwrap();
+    let pr_num = pr(67);
+    let dispatched_at = Utc.with_ymd_and_hms(2026, 12, 28, 3, 28, 0).unwrap();
+
+    for (include_check_run, expected_evidence) in
+        [(true, "check_run_success"), (false, "review_posted")]
+    {
+        let gh = MockServer::start().await;
+        let clock = StepClock::new(dispatched_at);
+        let vars = VarBackend::new(None);
+        vars.mount(&gh).await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/secondchair/pulls/67"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(67, &head, "octocat")))
+            .mount(&gh)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 1,
+                "login": "secondchair-bot",
+                "type": "User"
+            })))
+            .mount(&gh)
+            .await;
+
+        let posted_comments = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let comments_get = Arc::clone(&posted_comments);
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/secondchair/issues/67/comments"))
+            .respond_with(move |_req: &Request| {
+                ResponseTemplate::new(200).set_body_json(comments_get.lock().unwrap().clone())
+            })
+            .mount(&gh)
+            .await;
+        let comments_post = Arc::clone(&posted_comments);
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/secondchair/issues/67/comments"))
+            .respond_with(move |req: &Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let text = body["body"].as_str().unwrap().to_owned();
+                let c = comment_json(100, &text, dispatched_at, "secondchair-bot", "User");
+                comments_post.lock().unwrap().push(c.clone());
+                ResponseTemplate::new(201).set_body_json(c)
+            })
+            .expect(1)
+            .mount(&gh)
+            .await;
+
+        let reviews_ready = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let reviews_get = Arc::clone(&reviews_ready);
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/secondchair/pulls/67/reviews"))
+            .respond_with(move |_req: &Request| {
+                ResponseTemplate::new(200).set_body_json(reviews_get.lock().unwrap().clone())
+            })
+            .mount(&gh)
+            .await;
+
+        let checks_ready = Arc::new(Mutex::new(json!({ "check_runs": [] })));
+        let checks_get = Arc::clone(&checks_ready);
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/acme/secondchair/commits/{head}/check-runs"
+            )))
+            .and(query_param("filter", "all"))
+            .and(query_param("check_name", "cubic · AI code reviewer"))
+            .respond_with(move |_req: &Request| {
+                ResponseTemplate::new(200).set_body_json(checks_get.lock().unwrap().clone())
+            })
+            .expect(1)
+            .mount(&gh)
+            .await;
+
+        let engine_cfg = repo_cfg
+            .build_pr_engine_config_with_loopback_for_tests(None, Arc::new(clock.clone()))
+            .unwrap();
+        let (rt, store) = build_harness(&gh.uri(), &clock, TestEnv::empty());
+
+        let d_report = dispatch_pr(
+            &repo(),
+            pr_num,
+            &engine_cfg,
+            &store,
+            &rt,
+            &clock,
+            DispatchOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            d_report,
+            DispatchReport::Dispatched { ref receipt, .. }
+                if receipt.provider == pname("cubic") && receipt.provider_kind == ProviderKind::Cubic
+        ));
+
+        // Deliver the live PR #67 fixture payloads after dispatch and reconcile.
+        clock.advance_secs(95); // 03:29:35Z, after review (03:29:24Z) and check run (03:29:29Z)
+        *reviews_ready.lock().unwrap() = pull_reviews_json.as_array().unwrap().clone();
+        if include_check_run {
+            *checks_ready.lock().unwrap() = check_runs_json.clone();
+        }
+
+        let report = reconcile_pr(
+            &repo(),
+            pr_num,
+            &engine_cfg,
+            &store,
+            &rt,
+            &clock,
+            ReconcileOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            report.settlement,
+            ReconcileSettlement::Resolved {
+                ref provider,
+                disposition: AttemptDisposition::Succeeded { ref evidence, .. },
+                ..
+            } if provider == &pname("cubic") && evidence == expected_evidence
+        ));
+        assert!(report.cascade.is_none());
+        assert!(vars.state().unwrap().pending_dispatches.is_empty());
     }
 }

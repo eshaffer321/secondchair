@@ -1,0 +1,14 @@
+[
+  {
+    "id": 6525623166,
+    "state": "COMMENTED",
+    "body": "<!-- cubic:review-summary:start -->\n**No issues found** across 4 files\n<!-- cubic:review-summary:end -->\n\n<sub>**Tip**: Get a Slack DM when cubic finishes reviewing your PRs. [Connect Slack](https://www.cubic.dev/settings?tab=integrations&integration=slack&utm_source=github)<br /><br />[View guided diff](https://www.cubic.dev/pr/<owner>/<repo>/pull/67?utm_source=github&utm_medium=review_footer) | [Turn on auto-fix](https://www.cubic.dev/action/auto-fix/pr/<owner>/<repo>/67?returnTo=https%3A%2F%2Fgithub.com%2F<owner>%2F<repo>%2Fpull%2F67) | [Re-trigger cubic](https://www.cubic.dev/action/re-review/pr/<owner>/<repo>/67/<delivery_id>?returnTo=https%3A%2F%2Fgithub.com%2F<owner>%2F<repo>%2Fpull%2F67)</sub>\n\n<!-- cubic:review-post:<delivery_id>:5e4c135b1374ecb6aff88e38e97c210a76c66336:<post_uuid> -->",
+    "commit_id": "5e4c135b1374ecb6aff88e38e97c210a76c66336",
+    "submitted_at": "2026-12-28T03:29:24Z",
+    "user": {
+      "id": 191113872,
+      "login": "cubic-dev-ai[bot]",
+      "type": "Bot"
+    }
+  }
+]
