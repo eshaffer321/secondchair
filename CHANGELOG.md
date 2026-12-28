@@ -6,20 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 
 ## [Unreleased]
 
+### Pending
+- Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
+- Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).
+
+## [0.2.2] - 2026-12-27
+
 ### Fixed
-- **Greptile RFC 9457 `application/problem+json` error parsing, `billing_denied` breaker, and sanitized `warn!` diagnostics:**
-  - Extends `src/pr/greptile.rs` to parse top-level RFC 9457 `type` URIs strictly under `https://docs.greptile.com/errors/` (lenient non-string `type` ignored so sibling `code` fields survive), mapping `billing_denied` → `ConfigError { reason: "billing_denied", billing_inactive: true }` (refunds reservation, sets provider-wide `BillingCycle` breaker until `reset_day`, cascades) and `permission_required` → `ConfigError { reason: "auth_rejected", billing_inactive: false }` (single-provider exit `5`).
+- **Greptile RFC 9457 `application/problem+json` error parsing, `billing_denied` breaker, and sanitized `warn!` diagnostics (PR #64):**
+  - Extends `src/pr/greptile.rs` to parse top-level RFC 9457 `type` URIs strictly under `https://docs.greptile.com/errors/` (rejecting empty suffixes and internal whitespace; lenient non-string `type` ignored so sibling `code` fields survive), mapping `billing_denied` → `ConfigError { reason: "billing_denied", billing_inactive: true }` (refunds reservation, sets provider-wide `BillingCycle` breaker until `reset_day`, cascades) and `permission_required` → `ConfigError { reason: "auth_rejected", billing_inactive: false }` (single-provider exit `5`).
   - Adds `"billing_denied"` to `ALLOWLISTED_BILLING_INACTIVE_REASONS` in `src/pr/state.rs` *(note: older pinned binaries reading `SECONDCHAIR_STATE` while `"billing_denied"` is stored as `exhausted_reason` will fail state validation until cleared or upgraded)*.
-  - Extracts `decode_json_with_limit` (`64 KiB` cap for Greptile error bodies) and zero-alloc `exposes_token_ignore_ascii_case` in `src/github/client.rs`, introduces `RepoLookupMiss` (`empty_repository_list`, `no_valid_repository_id`, `no_matching_remote_url`, accurate `ambiguous_repository_ids` count), and emits sanitized `warn!` diagnostics across `lookup_repository_id`, `trigger` (splitting `redirect` vs `origin_mismatch` and `2xx` decode/ID failures), and `poll_remote` (without altering `FailedTransient` or non-`403` `config_error` dispositions).
+  - Extracts `decode_json_with_limit` (`64 KiB` cap for Greptile error bodies) and zero-alloc `exposes_token_ignore_ascii_case` (blocking embedded `< 8`-byte tokens in log-only slug checks) in `src/github/client.rs`, introduces `RepoLookupMiss` (`empty_repository_list`, `no_valid_repository_id`, `no_matching_remote_url`, accurate `ambiguous_repository_ids` count), wraps log-only `peek_problem_type_for_log` reads in a `2s` timeout, and emits sanitized `warn!` diagnostics across `lookup_repository_id`, `trigger` (splitting `redirect` vs `origin_mismatch` and `2xx` decode/ID failures), and `poll_remote` (without altering `FailedTransient` or non-`403` `config_error` dispositions).
+- **CodeRabbit auto-review-disabled skipped checks, duration/retry-after handling, and `fs_guard` hardening (PR #62 — #38, #39, #40, #42):**
+  - Excludes `"Review skipped"` / bare `"Skipped"` from CodeRabbit's benign `NoOp` allowlist so companion skipped runs cannot wedge a SHA (#38).
+  - Tightens duration parsing, retry-after accounting, and `trigger_mode` eviction (#39), extracts shared `fs_guard` helpers and hardens `RepoConfig::load` / `init` (#40), removes dead Sourcery comment scanning, and hardens tests and proptests (#42).
 
 ### Added
-- **Native auto-review detection for `cubic` and `sourcery`, emitter drop warnings, and `sync --check` obsolete reporting (#43):**
+- **Native auto-review detection for `cubic` and `sourcery`, emitter drop warnings, and `sync --check` obsolete reporting (PR #62 — #43):**
   - Extends `src/config/detect.rs` with `CUBIC_CONFIG_PATH` (`cubic.yaml`) scanning via a shared block-YAML `enabled`-flag scanner (`reviews.enabled: false`, failing closed as `ConfigUnparseable` on anchors, aliases, merge keys, flow mappings, tabs, multi-doc markers, and duplicate keys) and `AutoReviewFindingKind::DashboardCheckRequired` for `sourcery` strictly when explicitly enabled in `[[providers]]`. Default fallback (`config = None` or empty `[[providers]]`) checks `CodeRabbit`, `Greptile`, and `Cubic` only.
   - Emits deterministic, secret-free compiler warnings in `emit_cubic` (dropped `review.language`, `triggers.vendor_native.rebase`, non-default or active-auto-review `triggers.dispatch.ignore_labels`, `review.rules[].severity`, blank `rule.instruction`/`rule.paths[]`, and `"*"`/`"**"` in `review.ignore`) and `emit_sourcery` (dropped `review.language`, non-`balanced` `review.verbosity`, `review.instructions`, `review.rules`, `triggers.vendor_native.{auto_review, incremental, drafts, rebase}`, `triggers.dispatch.ignore_base_branches`, and `"*"`/`"**"` in `review.ignore`).
   - Extends `SyncCheckReport` (`schema_version = 1` additive) with `obsolete_kept` and `warnings` so read-only `sync --check` inspects obsolete `.secondchair/sync.lock` entries with exit-`3` symlink/hand-edit precedence and warns on clean or already-absent leftovers; adds `secondchair sync --check --fail-on-obsolete` to exit `4` with zero writes when obsolete entries remain.
+- **`coderabbit-cli` heartbeat stripping (PR #62 — #44):** Strips `"type": "heartbeat"` NDJSON frames from `data.stdout` on successful `--json` runs unless `--raw-stdout` is passed.
 
-### Pending
-- Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
+### Changed
+- **Documentation & Marketplace polish (PR #62 — #41, PR #63):** Reconciled `v0.2.1` drift across `action.yml`, skills, `README.md`, `AGENTS.md`, and design docs; refreshed `README.md`, added `docs/48kb-actions-queue.md`, and polished Marketplace copy.
 
 ## [0.2.1] - 2026-12-26
 
