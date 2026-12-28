@@ -44,7 +44,6 @@ ignore_base_branches = []
 name = "cubic"
 kind = "cubic"
 enabled = true
-check_name = "cubic · AI code reviewer"
 cooldown_minutes_fallback = 60
 
 [[providers]]
