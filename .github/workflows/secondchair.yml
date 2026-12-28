@@ -57,7 +57,7 @@ jobs:
       (github.event_name == 'issue_comment' &&
         github.event.issue.pull_request != null &&
         github.event.comment.user.type == 'Bot' &&
-        contains(fromJSON('["coderabbitai[bot]","greptile-apps[bot]"]'), github.event.comment.user.login) &&
+        contains(fromJSON('["coderabbitai[bot]","cubic-dev-ai[bot]","greptile-apps[bot]"]'), github.event.comment.user.login) &&
         (github.event.action == 'created' ||
           (github.event.action == 'edited' &&
             github.event.sender.type == 'Bot' &&
@@ -67,9 +67,9 @@ jobs:
       (github.event_name == 'pull_request_review' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.review.user.type == 'Bot' &&
-        contains(fromJSON('["coderabbitai[bot]","greptile-apps[bot]"]'), github.event.review.user.login)) ||
+        contains(fromJSON('["coderabbitai[bot]","cubic-dev-ai[bot]","greptile-apps[bot]"]'), github.event.review.user.login)) ||
       (github.event_name == 'check_run' &&
-        contains(fromJSON('["coderabbitai","greptile-apps"]'), github.event.check_run.app.slug)) ||
+        contains(fromJSON('["coderabbitai","cubic-dev-ai","greptile-apps"]'), github.event.check_run.app.slug)) ||
       (github.event_name == 'schedule' &&
         vars.SECONDCHAIR_STATE != '' &&
         !contains(vars.SECONDCHAIR_STATE, '"pending_dispatches":{}')) ||
