@@ -7,16 +7,18 @@
 //!
 //! # Verified vs. provisional defaults and templates (`M0.8`)
 //!
-//! Live PR #67 (`5e4c135`) verified `DEFAULT_CUBIC_BOT_LOGIN`
+//! Live PR #67 (`5e4c135`) and PR #68 (`4d4ca8e`) verified
+//! `DEFAULT_CUBIC_MENTION_COMMAND` (`"@cubic-dev-ai review this PR"` with the
+//! line-2 `secondchair:v1` marker while `cubic.yaml` sets
+//! `reviews.enabled: false`), `DEFAULT_CUBIC_BOT_LOGIN`
 //! (`"cubic-dev-ai[bot]"`), `DEFAULT_CUBIC_APP_SLUG` (`"cubic-dev-ai"`),
 //! `DEFAULT_CUBIC_CHECK_NAME` (`"cubic · AI code reviewer"`), the normal
 //! `completed`/`success` check run (`"AI review completed"`), and the
 //! `COMMENTED` pull-request review payload (`tests/fixtures/cubic/`).
-//! The manual `@cubic-dev-ai review this PR` trigger with `reviews.enabled:
-//! false` and the anchored rate-limit / benign-noop prefixes below remain
-//! `UNVERIFIED` pending live `M0.8` rate-limit and manual-trigger fixtures.
-//! All provisional quota templates currently emit [`LimitScope::RollingWindow`]
-//! with reason `"review_rate_limited"` to avoid risking a multi-week false
+//! The anchored rate-limit / benign-noop prefixes below remain `UNVERIFIED`
+//! pending live `M0.8` rate-limit and benign-noop fixtures. All provisional
+//! quota templates currently emit [`LimitScope::RollingWindow`] with reason
+//! `"review_rate_limited"` to avoid risking a multi-week false
 //! [`LimitScope::BillingCycle`] lockout before exact monthly-limit wording is
 //! captured in `M0.8`.
 
