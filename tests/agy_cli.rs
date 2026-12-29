@@ -1484,8 +1484,8 @@ usage_check = "off"
     let parsed: serde_json::Value = serde_json::from_str(stdin_line.trim()).unwrap();
     let content = parsed["message"]["content"].as_str().unwrap();
     assert!(content.contains("BEGIN OMITTED FILES"));
-    assert!(content.contains("tests/golden/case_0.json (line exceeds 16 KiB limit)"));
-    assert!(content.contains("tests/golden/case_8.json (line exceeds 16 KiB limit)"));
+    assert!(content.contains("\"tests/golden/case_0.json\" (line exceeds 16 KiB limit)"));
+    assert!(content.contains("\"tests/golden/case_8.json\" (line exceeds 16 KiB limit)"));
     assert!(content.contains("pub fn review_me() -> bool { true }"));
     assert!(!content.contains(&"b".repeat(1000)));
 }
