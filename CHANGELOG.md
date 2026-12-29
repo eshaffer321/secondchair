@@ -6,12 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 
 ## [Unreleased]
 
-### Removed
-- **Breaking config change (target next minor `0.x` release) — removed unused deprecated Sourcery `status_context` config field (#56):** Removed `status_context` from `[[providers]]` (`kind = "sourcery"`), `SourceryConfig::status_context`, and `DEFAULT_SOURCERY_STATUS_CONTEXT` (deprecated before `v0.1.0` when Sourcery moved to `check_runs` with `commit_statuses: false` and never read in any tagged release). Because `RawRepoSourceryProvider` enforces `#[serde(deny_unknown_fields)]`, `.secondchair.toml` files that still set `status_context` on a `kind = "sourcery"` provider now fail validation with exit code `2`—delete the unused `status_context` key to migrate.
-
 ### Pending
 - Capture remaining live `M0.8` `cubic` (rate-limit and benign-noop) and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11; cubic identity, `"cubic · AI code reviewer"` check run, `COMMENTED` review, `cubic.yaml` `reviews.enabled: false`, and manual `@cubic-dev-ai review this PR` + marker dispatch/reconcile verified via PR #67 and PR #68.)*
 - Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).
+
+## [0.3.0] - 2026-12-28
+
+### Removed
+- **Breaking config change — removed unused deprecated Sourcery `status_context` config field (PR #71 / #56):** Removed `status_context` from `[[providers]]` (`kind = "sourcery"`), `SourceryConfig::status_context`, and `DEFAULT_SOURCERY_STATUS_CONTEXT` (deprecated before `v0.1.0` when Sourcery moved to `check_runs` with `commit_statuses: false` and never read in any tagged release). Because `RawRepoSourceryProvider` enforces `#[serde(deny_unknown_fields)]`, `.secondchair.toml` files that still set `status_context` on a `kind = "sourcery"` provider now fail validation with exit code `2`—delete the unused `status_context` key to migrate.
 
 ## [0.2.3] - 2026-12-27
 

@@ -112,7 +112,7 @@ flowchart TD
 
 ## Supported Reviewers
 
-Release: `v0.2.3`. Live verification status separates real vendor captures from synthetic `wiremock` or unit tests.
+Release: `v0.3.0`. Live verification status separates real vendor captures from synthetic `wiremock` or unit tests.
 
 | Mode | Kind | Transport & Key Behavior | Status |
 | :--- | :--- | :--- | :--- |
@@ -135,7 +135,7 @@ secondchair init
 secondchair init --action-repo eshaffer321/secondchair --action-ref <full-commit-sha>
 ```
 
-`init` defaults to `eshaffer321/secondchair@v0.2.3` and `actions/checkout@v6` (`--action-ref` accepts `vX.Y.Z` with optional prerelease, or a `40`/`64`-char hex commit SHA), and warns to pin both to full commit SHAs before production use. Note that `action.yml` downloads prebuilt binaries only for `Linux:X64` (`x86_64-unknown-linux-musl`) and `Linux:ARM64` (`aarch64-unknown-linux-musl`); other runner platforms (including macOS) require `build-from-source: "true"`. The generated workflow uses `concurrency` (`queue: max`, `cancel-in-progress: false`) and a `*/15` reconciliation schedule.
+`init` defaults to `eshaffer321/secondchair@v0.3.0` and `actions/checkout@v6` (`--action-ref` accepts `vX.Y.Z` with optional prerelease, or a `40`/`64`-char hex commit SHA), and warns to pin both to full commit SHAs before production use. Note that `action.yml` downloads prebuilt binaries only for `Linux:X64` (`x86_64-unknown-linux-musl`) and `Linux:ARM64` (`aarch64-unknown-linux-musl`); other runner platforms (including macOS) require `build-from-source: "true"`. The generated workflow uses `concurrency` (`queue: max`, `cancel-in-progress: false`) and a `*/15` reconciliation schedule.
 
 Configure repository secrets ([ADR-003](docs/design/05-adrs-and-open-questions.md#adr-003--dual-token-github-authentication)):
 
