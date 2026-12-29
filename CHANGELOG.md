@@ -6,16 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 
 ## [Unreleased]
 
+### Pending
+- Capture remaining live `M0.8` `cubic` (rate-limit and benign-noop) and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11; cubic identity, `"cubic · AI code reviewer"` check run, `COMMENTED` review, `cubic.yaml` `reviews.enabled: false`, and manual `@cubic-dev-ai review this PR` + marker dispatch/reconcile verified via PR #67 and PR #68.)*
+- Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).
+
+## [0.4.0] - 2026-12-28
+
 ### Added
-- **Non-destructive workflow lifecycle (`init --upgrade-workflow`, `--check-workflow`, `--dry-run`) and shared fork-safety lint (#46):**
+- **Non-destructive workflow lifecycle (`init --upgrade-workflow`, `--check-workflow`, `--dry-run`) and shared fork-safety lint (PR #74 / #46):**
   - Emits `# secondchair-workflow-template: v2` on line 1 of rendered `.github/workflows/secondchair.yml` files and switches the default reconciliation schedule from `"*/15 * * * *"` to the deterministic off-minute cadence `"7,22,37,52 * * * *"` (noting GitHub `schedule` still offers no hard SLA).
   - Adds `secondchair init --upgrade-workflow` (preserving operator full-SHA `uses:` pins and inline comments as well as `pull_request` vs `pull_request_target` trigger mode, writing exclusive `create_new(true)` `.bak.<unix>` backups via shared `fs_guard::create_exclusive_backup`, and failing closed with exit `3` when unrecognized jobs, custom `run:` steps, or other edits exist outside managed anchors), `--upgrade-workflow --dry-run` (read-only unified diff via `similar`), and `--check-workflow` (read-only; exits `0` when current, `4` on drift, `3` on symlink, unmanaged edits, or unsafe fork checkout).
   - Adds a shared, fail-closed linear workflow/config fork-safety lint (`src/cli/workflow.rs`, zero YAML parser crates per ADR-002) flagging `triggers.dispatch.forks = true` + `pull_request` and `pull_request_target` + `triggers.dispatch.forks = false` mismatches as warnings, and loudly rejecting `pull_request_target` paired with `head.sha`/`head.ref` in `actions/checkout` (exit `3`, enforcing Non-Goal #8).
   - Extends `InitReport` (`schema_version = 1` additive) with `mode`, `dry_run`, `workflow_template_version`, `workflow_trigger_mode`, `workflow_backup`, `workflow_diff`, and `workflow_lint`.
-
-### Pending
-- Capture remaining live `M0.8` `cubic` (rate-limit and benign-noop) and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11; cubic identity, `"cubic · AI code reviewer"` check run, `COMMENTED` review, `cubic.yaml` `reviews.enabled: false`, and manual `@cubic-dev-ai review this PR` + marker dispatch/reconcile verified via PR #67 and PR #68.)*
-- Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).
 
 ## [0.3.0] - 2026-12-28
 
