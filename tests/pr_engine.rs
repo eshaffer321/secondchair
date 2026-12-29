@@ -5558,6 +5558,67 @@ async fn trigger_mention_comment_emits_sanitized_warn_diagnostics_with_hints() {
             "status={status} leaked token in logs={logs}"
         );
     }
+
+    // 429 GitHub API throttling emits sanitized WARN while staying TransientFailure.
+    let rl_server = MockServer::start().await;
+    let rl_pr = pr(810);
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/repos/acme/secondchair/issues/{rl_pr}/comments"
+        )))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "60")
+                .set_body_string(format!(r#"{{"message":"throttled {WRITE_TOKEN}"}}"#)),
+        )
+        .expect(1)
+        .mount(&rl_server)
+        .await;
+    let (rl_rt, _store) = build_harness(&rl_server.uri(), &clock);
+    let adapter = CodeRabbitAdapter::with_defaults(pname("coderabbit"));
+    let rl_ctx = PrDispatchContext {
+        repo: repo(),
+        repository_id: REPO_ID,
+        pr_number: rl_pr,
+        head_sha: head.clone(),
+        pr_author: "octocat".to_owned(),
+        attempt: 1,
+        attempt_id: format_attempt_id(rl_pr, &head, 1),
+    };
+    let rl_buf = SharedLogBuffer::default();
+    let rl_subscriber = tracing_subscriber::fmt()
+        .with_writer(rl_buf.clone())
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    let _rl_guard = tracing::subscriber::set_default(rl_subscriber);
+    let rl_result = adapter.trigger(&rl_ctx, &rl_rt).await;
+    assert_eq!(
+        rl_result,
+        TriggerResult::Rejected(AttemptDisposition::TransientFailure {
+            reason: "transient_failure".to_owned(),
+        })
+    );
+    let rl_logs = rl_buf.contents();
+    assert!(rl_logs.contains("WARN"), "logs={rl_logs}");
+    assert!(
+        rl_logs.contains("provider=\"coderabbit\""),
+        "logs={rl_logs}"
+    );
+    assert!(
+        rl_logs.contains("endpoint=\"create_issue_comment\""),
+        "logs={rl_logs}"
+    );
+    assert!(rl_logs.contains("cause=\"rate_limited\""), "logs={rl_logs}");
+    assert!(
+        rl_logs.contains("reason=\"transient_failure\""),
+        "logs={rl_logs}"
+    );
+    assert!(rl_logs.contains("2026-12-18T12:01:00"), "logs={rl_logs}");
+    assert!(
+        !rl_logs.contains(READ_TOKEN) && !rl_logs.contains(WRITE_TOKEN),
+        "leaked token in logs={rl_logs}"
+    );
 }
 
 #[tokio::test]

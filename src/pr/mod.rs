@@ -1274,7 +1274,16 @@ pub(crate) async fn trigger_mention_comment(
                 billing_inactive: false,
             })
         }
-        Err(GitHubError::RateLimited { .. }) => {
+        Err(GitHubError::RateLimited { reset_at }) => {
+            warn!(
+                provider = name.as_str(),
+                pr_number = ctx.pr_number.get(),
+                endpoint = "create_issue_comment",
+                cause = "rate_limited",
+                reason = "transient_failure",
+                reset_at = reset_at.map(|ts| ts.to_rfc3339()).as_deref(),
+                "GitHub API rate limit hit when posting trigger comment"
+            );
             // Do not conflate GitHub API throttling with vendor review quota.
             TriggerResult::Rejected(AttemptDisposition::TransientFailure {
                 reason: "transient_failure".to_owned(),
