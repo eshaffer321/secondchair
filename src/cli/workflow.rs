@@ -2222,7 +2222,10 @@ fn parse_uses_value(raw_rhs: &str) -> Result<ScannedUses, WorkflowScanError> {
         ));
     }
     let comment = match raw_comment {
-        Some(c) if c.bytes().any(|b| b < 0x20 || b == 0x7f) => {
+        Some(c)
+            if c.chars()
+                .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) =>
+        {
             return Err(WorkflowScanError::UnsupportedYamlSyntax(
                 "invalid control characters in `uses:` comment",
             ));

@@ -503,6 +503,14 @@ jobs:
     )
 }
 
+fn is_safe_inline_comment(comment: &str) -> bool {
+    let trimmed = comment.trim();
+    !trimmed.is_empty()
+        && !trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 fn format_uses_line(
     target: &str,
     git_ref: &str,
@@ -510,8 +518,10 @@ fn format_uses_line(
     default_tag_comment: &str,
 ) -> String {
     if is_commit_sha(git_ref) {
-        match preserved_comment {
-            Some(comment) if !comment.is_empty() => format!("{target}@{git_ref} # {comment}"),
+        match preserved_comment.map(str::trim) {
+            Some(comment) if is_safe_inline_comment(comment) => {
+                format!("{target}@{git_ref} # {comment}")
+            }
             _ => format!("{target}@{git_ref}"),
         }
     } else {
@@ -3168,5 +3178,63 @@ app_slug = "my-cr"
             vec!["secondchair.yml"],
             "expected zero orphaned backup files after symlink swap, found {entries:?}"
         );
+    }
+
+    #[test]
+    fn render_workflow_rejects_control_and_line_separator_chars_in_uses_comments() {
+        let cfg = RepoConfig::from_toml_str(render_starter_repo_config()).unwrap();
+        let sha = "e04269220b5d1945ee5afe0d9aa89ac2e300feea";
+
+        for bad_comment in [
+            "v0.3.0\n      - run: echo pwned",
+            "v0.3.0\r\n      - run: echo pwned",
+            "v0.3.0\u{0085}injected",
+            "v0.3.0\u{2028}injected",
+            "v0.3.0\u{2029}injected",
+            "v0.3.0\tcomment",
+            "   ",
+        ] {
+            let rendered = render_workflow_with_options(
+                &cfg,
+                &WorkflowRenderOptions {
+                    trigger_mode: WorkflowTriggerMode::PullRequest,
+                    checkout_ref: sha,
+                    checkout_comment: Some(bad_comment),
+                    action_repo: DEFAULT_ACTION_REPO,
+                    action_ref: sha,
+                    action_comment: Some(bad_comment),
+                },
+            );
+            assert!(
+                rendered.contains(&format!("      - uses: {DEFAULT_CHECKOUT_ACTION}@{sha}\n")),
+                "expected unsafe checkout comment {bad_comment:?} to be omitted"
+            );
+            assert!(
+                rendered.contains(&format!("      - uses: {DEFAULT_ACTION_REPO}@{sha}\n")),
+                "expected unsafe action comment {bad_comment:?} to be omitted"
+            );
+            assert!(
+                !rendered.contains("echo pwned") && !rendered.contains("injected"),
+                "unsafe comment content leaked into rendered workflow"
+            );
+        }
+
+        let safe = render_workflow_with_options(
+            &cfg,
+            &WorkflowRenderOptions {
+                trigger_mode: WorkflowTriggerMode::PullRequest,
+                checkout_ref: sha,
+                checkout_comment: Some(" v6.1.0 "),
+                action_repo: DEFAULT_ACTION_REPO,
+                action_ref: sha,
+                action_comment: Some("v0.3.0"),
+            },
+        );
+        assert!(safe.contains(&format!(
+            "      - uses: {DEFAULT_CHECKOUT_ACTION}@{sha} # v6.1.0\n"
+        )));
+        assert!(safe.contains(&format!(
+            "      - uses: {DEFAULT_ACTION_REPO}@{sha} # v0.3.0\n"
+        )));
     }
 }
