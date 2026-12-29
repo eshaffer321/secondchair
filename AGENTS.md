@@ -66,6 +66,7 @@ src/
     mod.rs                  # LocalRuntime, LocalOutcome, LocalAdapter, LocalRunReport, run_local()
     state.rs                # LocalState, LocalReservation, FileLocalStore (spawn_blocking File::lock + atomic persist, orphan sweep)
     subprocess.rs           # env_clear() allowlist, git query helper, single-pass placeholders, git_diff stdin, 10 MiB caps, process-group SIGKILL
+    diff_filter.rs          # `[review].ignore` Git `:(exclude,top,glob)` normalization & streaming per-file oversized (`256 KiB`) / minified (`16 KiB`) diff omission filter
     coderabbit_cli.rs       # Structured `coderabbit review --agent` NDJSON adapter + exit-code fallback
     greptile_cli.rs         # Dedicated `greptile review` adapter: inline `--instructions=<TEXT>` (<= 2,000 UTF-16, warn-and-omit, ps-visible caveat) & v4.1.0 exit/stderr classification
     agy_cli.rs              # Dedicated Google Antigravity CLI (`agy`) adapter: `usage --json` preflight, per-pool headroom floors, tool permissions, `--instructions` (256 KiB UTF-8, excludes `.coderabbit.yaml`), `stream-json` review

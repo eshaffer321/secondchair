@@ -652,7 +652,7 @@ pub(crate) async fn collect_git_diff(
 
     let normalized = normalize_ignore_patterns(&rt.review_ignore);
     let mut warnings = normalized.warnings;
-    let mut ignored_paths: BTreeSet<String> = BTreeSet::new();
+    let mut ignored_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
 
     // When `[review].ignore` has active exclude pathspecs, compare NUL-delimited
     // `--name-only -z` lists before and after exclusions so we report exact
@@ -693,12 +693,17 @@ pub(crate) async fn collect_git_diff(
     }
 
     // Never pass profile `api_key_env` or `env_passthrough` to `git`.
+    // Force `--src-prefix=a/` and `--dst-prefix=b/` so user `~/.gitconfig`
+    // settings (`diff.noprefix`, `diff.mnemonicPrefix`, custom prefixes)
+    // cannot corrupt omitted-file path extraction.
     let base_env = build_base_env(rt.env.as_ref());
     let mut cmd = Command::new("git");
     cmd.args([
         "-c",
         "core.quotepath=false",
         "diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "--no-ext-diff",
         "--no-textconv",
         "--color=never",
@@ -833,7 +838,7 @@ async fn run_git_name_only(
     exclude_pathspecs: &[String],
     timeout: Duration,
     started: Instant,
-) -> Result<BTreeSet<String>, SubprocessOutcome> {
+) -> Result<BTreeSet<Vec<u8>>, SubprocessOutcome> {
     let remaining = timeout.saturating_sub(started.elapsed());
     if remaining.is_zero() {
         return Err(SubprocessOutcome::TimedOut {

@@ -4798,21 +4798,11 @@ fn init_workflow_upgrade_check_dry_run_and_fork_safety_lint_end_to_end() {
 #[test]
 fn run_filters_review_ignore_and_omits_minified_fixtures_for_agy_and_command_cli() {
     let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
     let repo = dir.path().join("repo");
+    fs::create_dir(&home).unwrap();
     fs::create_dir(&repo).unwrap();
-    let run_git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-    };
-    run_git(&["init", "-b", "main"]);
+    run_git(&repo, &home, &["init", "-q", "-b", "main"]);
     fs::create_dir_all(repo.join("tests/golden")).unwrap();
     fs::write(repo.join("src.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
     fs::write(repo.join("tests/golden/a.json"), "{}\n").unwrap();
@@ -4822,8 +4812,23 @@ fn run_filters_review_ignore_and_omits_minified_fixtures_for_agy_and_command_cli
         "schema_version = 1\n[review]\nignore = [\"tests/golden/**\"]\n",
     )
     .unwrap();
-    run_git(&["add", "."]);
-    run_git(&["commit", "-m", "initial"]);
+    run_git(&repo, &home, &["add", "."]);
+    run_git(
+        &repo,
+        &home,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ],
+    );
 
     // Modify real code, ignored golden fixture, and unignored minified fixture.
     fs::write(repo.join("src.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();

@@ -1395,8 +1395,11 @@ async fn nine_single_line_golden_json_fixtures_auto_omitted_without_repo_config(
     }
     let run_git = |args: &[&str]| {
         let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")
@@ -1496,8 +1499,11 @@ async fn review_ignore_and_all_excluded_skip_with_warning_and_release_quota() {
 
     let run_git = |args: &[&str]| {
         let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")
@@ -1509,18 +1515,21 @@ async fn review_ignore_and_all_excluded_skip_with_warning_and_release_quota() {
 
     fs::create_dir_all(repo.join("ignored")).unwrap();
     fs::create_dir_all(repo.join("tests/fixtures")).unwrap();
+    fs::create_dir_all(repo.join("generated")).unwrap();
     fs::write(repo.join("ignored/from_ignored.rs"), "pub fn a() {}\n").unwrap();
     fs::write(repo.join("old_source.rs"), "pub fn moved_out() {}\n").unwrap();
     fs::write(repo.join("Cargo.lock"), "lock = 1\n").unwrap();
     fs::write(repo.join("tests/fixtures/huge.json"), "{}\n").unwrap();
+    fs::write(repo.join("generated/data.json"), "{}\n").unwrap();
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "seed"]);
 
     // Rename ignored -> non-ignored (MUST be reviewed), rename non-ignored -> ignored,
-    // modify Cargo.lock and huge ignored fixture, and edit lib.rs.
+    // modify Cargo.lock, generated/data.json, and huge ignored fixture, and edit lib.rs.
     run_git(&["mv", "ignored/from_ignored.rs", "kept_renamed.rs"]);
     run_git(&["mv", "old_source.rs", "tests/fixtures/moved_out.rs"]);
     fs::write(repo.join("Cargo.lock"), "lock = 2\n").unwrap();
+    fs::write(repo.join("generated/data.json"), "{\"gen\":true}\n").unwrap();
     fs::write(
         repo.join("tests/fixtures/huge.json"),
         format!(r#"{{"huge":"{}"}}"#, "x".repeat(300_000)),
@@ -1563,10 +1572,12 @@ usage_check = "off"
         Arc::new(FixedClock::new(utc(2026, 12, 29, 7, 10, 0))),
     );
 
-    // 1. Ignore patterns exclude Cargo.lock + tests/fixtures/** while keeping renamed source.
+    // 1. Ignore patterns (including `**/fixtures` and anchored `/gen*` wildcard dir patterns)
+    // exclude Cargo.lock, generated/data.json, and tests/fixtures/** while keeping renamed source.
     let mut rt = runtime_for(&repo);
     rt.review_ignore = vec![
-        "tests/fixtures/**".to_owned(),
+        "**/fixtures".to_owned(),
+        "/gen*".to_owned(),
         "*.lock".to_owned(),
         "!ignored/**".to_owned(),
         "../outside".to_owned(),
@@ -1599,6 +1610,7 @@ usage_check = "off"
     assert!(content.contains("kept_renamed.rs"));
     assert!(content.contains("pub fn alpha() -> i32 { 99 }"));
     assert!(!content.contains("tests/fixtures/huge.json\n---"));
+    assert!(!content.contains("generated/data.json\n---"));
     assert!(!content.contains("lock = 2"));
 
     // 2. Wildcard `**` excludes all files -> skips without spawning `agy`, releases quota, warns loudly.
@@ -1699,8 +1711,11 @@ async fn cascade_deduplicates_identical_diff_filter_warnings_across_attempts() {
     init_git_repo(&repo, true);
     let run_git = |args: &[&str]| {
         let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")
@@ -1772,4 +1787,87 @@ usage_check = "off"
         "warnings should be deduplicated: {warnings:?}"
     );
     assert!(warnings[0].contains("fixture.json"));
+}
+
+#[tokio::test]
+async fn user_gitconfig_mnemonic_and_noprefix_do_not_corrupt_omitted_paths() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let fake_home = dir.path().join("home");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir(&fake_home).unwrap();
+    init_git_repo(&repo, false);
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    fs::create_dir_all(repo.join("b")).unwrap();
+    fs::write(repo.join("b/min.json"), "{}\n").unwrap();
+    run_git(&["add", "b/min.json"]);
+    run_git(&["commit", "-m", "add b/min.json"]);
+    fs::write(
+        repo.join("b/min.json"),
+        format!(r#"{{"p":"{}"}}"#, "m".repeat(30_000)),
+    )
+    .unwrap();
+    fs::write(repo.join("lib.rs"), "pub fn alpha() -> i32 { 11 }\n").unwrap();
+
+    // Configure both `mnemonicPrefix = true` and `noprefix = true` in the user's ~/.gitconfig.
+    fs::write(
+        fake_home.join(".gitconfig"),
+        "[diff]\n\tmnemonicPrefix = true\n\tnoprefix = true\n",
+    )
+    .unwrap();
+
+    let fake_agy = write_script(
+        dir.path(),
+        "fake-agy",
+        r#"printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"OK"}}'"#,
+    );
+    let toml = format!(
+        r#"
+schema_version = 1
+default_order = ["agy-gemini"]
+
+[profiles.agy-gemini]
+kind = "agy-cli"
+bucket = "agy-gemini"
+binary = "{fake_agy}"
+model = "gemini-3-pro-high"
+usage_check = "off"
+"#
+    );
+    let user_cfg = UserConfig::from_toml_str(&toml).unwrap();
+    let profiles = resolve_local_profiles(&user_cfg, None).unwrap();
+    let store = FileLocalStore::with_clock(
+        dir.path().join("local-state.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 7, 35, 0))),
+    );
+    let mut env = MapEnv::base_unix();
+    env.0
+        .insert("HOME".to_owned(), fake_home.to_str().unwrap().to_owned());
+    let mut rt = runtime_for(&repo);
+    rt.env = Arc::new(env);
+
+    let report = run_local(&profiles, &store, &rt, LocalRunOptions::default())
+        .await
+        .unwrap();
+    let LocalRunReport::Completed { attempts, .. } = report else {
+        panic!("expected Completed, got {report:?}");
+    };
+    let summary = attempts[0].diff_filter.as_ref().unwrap();
+    assert_eq!(summary.omitted_files_count, 1);
+    assert_eq!(summary.omitted_files[0].path, "b/min.json");
 }

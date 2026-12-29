@@ -216,6 +216,9 @@ pub(crate) fn normalize_ignore_patterns(patterns: &[String]) -> NormalizedIgnore
             }
         } else if root_anchored || has_slash {
             push_spec(format!(":(exclude,top,glob){normalized}"));
+            if normalized != "**" && !normalized.ends_with("/**") {
+                push_spec(format!(":(exclude,top,glob){normalized}/**"));
+            }
         } else if normalized == "**" {
             push_spec(":(exclude,top,glob)**".to_owned());
         } else {
@@ -233,13 +236,14 @@ pub(crate) fn normalize_ignore_patterns(patterns: &[String]) -> NormalizedIgnore
 }
 
 /// Parses NUL-delimited paths emitted by `git diff --name-only -z` into a
-/// deterministic sorted set.
+/// deterministic sorted set of raw path bytes so distinct non-UTF-8 Unix paths
+/// never collide under lossy UTF-8 replacement before set comparison.
 #[must_use]
-pub(crate) fn parse_nul_path_list(bytes: &[u8]) -> BTreeSet<String> {
+pub(crate) fn parse_nul_path_list(bytes: &[u8]) -> BTreeSet<Vec<u8>> {
     bytes
         .split(|&b| b == b'\0')
         .filter(|entry| !entry.is_empty())
-        .map(|entry| String::from_utf8_lossy(entry).into_owned())
+        .map(<[u8]>::to_vec)
         .collect()
 }
 
@@ -376,6 +380,7 @@ impl ActiveSection {
         {
             self.exact_path = Some(unquote_git_path(rest));
         } else if let Some(rest) = text.strip_prefix("+++ ") {
+            let rest = rest.strip_suffix('\t').unwrap_or(rest);
             if rest == "/dev/null" {
                 if self.exact_path.is_none()
                     && let Some(old) = self.old_path.clone()
@@ -386,11 +391,12 @@ impl ActiveSection {
                 let path = strip_git_diff_prefix(&unquote_git_path(rest), "b/");
                 self.exact_path = Some(path);
             }
-        } else if let Some(rest) = text.strip_prefix("--- ")
-            && rest != "/dev/null"
-        {
-            let path = strip_git_diff_prefix(&unquote_git_path(rest), "a/");
-            self.old_path = Some(path);
+        } else if let Some(rest) = text.strip_prefix("--- ") {
+            let rest = rest.strip_suffix('\t').unwrap_or(rest);
+            if rest != "/dev/null" {
+                let path = strip_git_diff_prefix(&unquote_git_path(rest), "a/");
+                self.old_path = Some(path);
+            }
         }
     }
 }
@@ -812,11 +818,11 @@ fn unquote_git_path(raw: &str) -> String {
     raw.to_owned()
 }
 
-/// Builds a [`DiffFilterSummary`] from ignored paths, filtered stream stats,
-/// and whether zero kept files remained despite changes existing.
+/// Builds a [`DiffFilterSummary`] from raw ignored path bytes, filtered stream
+/// stats, and whether zero kept files remained despite changes existing.
 #[must_use]
 pub(crate) fn build_diff_filter_summary(
-    ignored_paths: &BTreeSet<String>,
+    ignored_paths: &BTreeSet<Vec<u8>>,
     kept_files_count: usize,
     omitted_files_count: usize,
     omitted_files: Vec<OmittedDiffFile>,
@@ -828,7 +834,7 @@ pub(crate) fn build_diff_filter_summary(
     let ignored_sample = ignored_paths
         .iter()
         .take(MAX_IGNORED_SAMPLE_PATHS)
-        .map(|p| sanitize_display_path(p))
+        .map(|p| sanitize_display_path(&String::from_utf8_lossy(p)))
         .collect();
     let all_files_excluded = kept_files_count == 0;
     Some(DiffFilterSummary {
@@ -985,6 +991,9 @@ mod tests {
             "!!double".to_owned(),
             "**".to_owned(),
             "*".to_owned(),
+            "/*".to_owned(),
+            "**/fixtures".to_owned(),
+            "/gen*".to_owned(),
             ":(icase)literal.json".to_owned(),
         ];
 
@@ -998,12 +1007,19 @@ mod tests {
                 ":(exclude,top,glob)**/fixtures/**",
                 ":(exclude,top,glob)tests/golden/**",
                 ":(exclude,top,glob)Cargo.lock",
+                ":(exclude,top,glob)Cargo.lock/**",
                 ":(exclude,top,glob)src/gen/**",
                 ":(exclude,top,glob)vendor/**",
                 ":(exclude,top,glob)**/*.min.js",
+                ":(exclude,top,glob)**/*.min.js/**",
                 ":(exclude,top,glob)**",
                 ":(exclude,top,glob)**/*",
                 ":(exclude,top,glob)**/*/**",
+                ":(exclude,top,glob)*",
+                ":(exclude,top,glob)*/**",
+                ":(exclude,top,glob)**/fixtures",
+                ":(exclude,top,glob)gen*",
+                ":(exclude,top,glob)gen*/**",
                 ":(exclude,top,glob)**/:(icase)literal.json",
                 ":(exclude,top,glob)**/:(icase)literal.json/**",
             ]
@@ -1208,7 +1224,7 @@ rename to dir with space/new b/name.json\n\
     fn warnings_and_prompt_block_sanitize_paths_and_cap_samples() {
         let mut ignored = BTreeSet::new();
         for i in 0..7 {
-            ignored.insert(format!("fixtures/file\x1b[31m_{i}\n.json"));
+            ignored.insert(format!("fixtures/file\x1b[31m_{i}\n.json").into_bytes());
         }
         let omitted: Vec<OmittedDiffFile> = (0..22)
             .map(|i| OmittedDiffFile {
@@ -1289,11 +1305,28 @@ deleted file mode 100644\n\
         assert_eq!(r2.omitted_files_count, 0);
         assert_eq!(r2.bytes, combined_hdr.as_bytes());
 
-        // Test NUL-delimited path parsing.
-        let parsed = parse_nul_path_list(b"a/b c.json\0caf\xc3\xa9.rs\0\0");
-        assert_eq!(
-            parsed,
-            BTreeSet::from(["a/b c.json".to_owned(), "café.rs".to_owned()])
+        // Test NUL-delimited path parsing preserves distinct non-UTF-8 byte sequences.
+        let parsed =
+            parse_nul_path_list(b"a/b c.json\0caf\xc3\xa9.rs\0a\xff.rs\0a\xef\xbf\xbd.rs\0\0");
+        assert_eq!(parsed.len(), 4);
+        assert!(parsed.contains(b"a/b c.json".as_slice()));
+        assert!(parsed.contains("café.rs".as_bytes()));
+        assert!(parsed.contains(b"a\xff.rs".as_slice()));
+        assert!(parsed.contains("a\u{fffd}.rs".as_bytes()));
+
+        // Test trailing tab on `+++ ` / `--- ` quoted path lines.
+        let quoted_tab_diff = format!(
+            "diff --git \"a/old\\t1.json\" \"b/new\\t2.json\"\n\
+--- \"a/old\\t1.json\"\t\n\
++++ \"b/new\\t2.json\"\t\n\
+@@ -1,1 +1,1 @@\n\
++{}\n",
+            "t".repeat(120)
         );
+        let mut f3 = DiffSectionFilter::with_limits(4096, 4096, 100, 64 * 1024);
+        f3.push(quoted_tab_diff.as_bytes()).unwrap();
+        let r3 = f3.finish().unwrap();
+        assert_eq!(r3.omitted_files_count, 1);
+        assert_eq!(r3.omitted_files[0].path, "new 2.json");
     }
 }
