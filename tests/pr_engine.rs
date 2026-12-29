@@ -5454,3 +5454,417 @@ fn coderabbit_probe_subtracts_elapsed_retry_after_for_comments_and_check_runs() 
         );
     }
 }
+
+#[tokio::test]
+async fn trigger_mention_comment_emits_sanitized_warn_diagnostics_with_hints() {
+    let t0 = utc(12, 0, 0);
+    let clock = StepClock::new(t0);
+    let head = sha('e');
+
+    let cases: &[(u16, Option<&str>, &str, &str, &str)] = &[
+        (
+            403,
+            None,
+            "forbidden",
+            "auth_rejected",
+            "Pull requests: write",
+        ),
+        (401, None, "unauthorized", "auth_rejected", "status=401"),
+        (404, None, "not_found", "config_error", "status=404"),
+        (422, None, "unexpected_status", "config_error", "status=422"),
+        (
+            302,
+            Some("https://evil.example/steal"),
+            "cross_host_redirect",
+            "config_error",
+            "cross_host_redirect",
+        ),
+    ];
+
+    for (idx, &(status, location, expected_cause, expected_reason, expected_detail)) in
+        cases.iter().enumerate()
+    {
+        let server = MockServer::start().await;
+        let pr_num = pr(800 + idx as u64);
+        let mut resp = ResponseTemplate::new(status).set_body_string(format!(
+            r#"{{"message":"raw body echoing {READ_TOKEN} and {WRITE_TOKEN}"}}"#
+        ));
+        if let Some(loc) = location {
+            resp = resp.insert_header("location", loc);
+        }
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/repos/acme/secondchair/issues/{pr_num}/comments"
+            )))
+            .respond_with(resp)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (rt, _store) = build_harness(&server.uri(), &clock);
+        let adapter = CodeRabbitAdapter::with_defaults(pname("coderabbit"));
+        let ctx = PrDispatchContext {
+            repo: repo(),
+            repository_id: REPO_ID,
+            pr_number: pr_num,
+            head_sha: head.clone(),
+            pr_author: "octocat".to_owned(),
+            attempt: 1,
+            attempt_id: format_attempt_id(pr_num, &head, 1),
+        };
+
+        let buf = SharedLogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let result = adapter.trigger(&ctx, &rt).await;
+        assert_eq!(
+            result,
+            TriggerResult::Rejected(AttemptDisposition::ConfigError {
+                reason: expected_reason.to_owned(),
+                billing_inactive: false,
+            }),
+            "status={status}"
+        );
+
+        let logs = buf.contents();
+        assert!(logs.contains("WARN"), "status={status} logs={logs}");
+        assert!(
+            logs.contains("provider=\"coderabbit\""),
+            "status={status} logs={logs}"
+        );
+        assert!(
+            logs.contains("endpoint=\"create_issue_comment\""),
+            "status={status} logs={logs}"
+        );
+        assert!(
+            logs.contains(&format!("cause=\"{expected_cause}\"")),
+            "status={status} logs={logs}"
+        );
+        assert!(
+            logs.contains(&format!("reason=\"{expected_reason}\"")),
+            "status={status} logs={logs}"
+        );
+        assert!(
+            logs.contains(expected_detail),
+            "status={status} expected_detail={expected_detail} logs={logs}"
+        );
+        assert!(
+            !logs.contains(READ_TOKEN) && !logs.contains(WRITE_TOKEN),
+            "status={status} leaked token in logs={logs}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dispatch_returns_auth_failed_when_non_billing_exhausted_providers_all_fail_auth() {
+    let t0 = utc(12, 0, 0);
+    let clock = StepClock::new(t0);
+    let head = sha('f');
+    let no_req = EvidenceRequirements::default();
+
+    // 1. Run 1 (MageKnight reproduction): coderabbit (403) + greptile (billing_denied,
+    // billing_inactive=true) + cubic (403) -> EngineError::AuthFailed (exit 5),
+    // greptile billing breaker persisted, and permission hint logged at WARN.
+    let srv1 = MockServer::start().await;
+    let vars1 = VarBackend::new(None);
+    vars1.mount(&srv1).await;
+    mount_open_pr(&srv1, 1683, &head, "octocat").await;
+    mount_reviews(&srv1, 1683, json!([])).await;
+    mount_check_runs(&srv1, &head, json!({"total_count": 0, "check_runs": []})).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/secondchair/issues/1683/comments"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(2)
+        .mount(&srv1)
+        .await;
+
+    let greptile_stub1 = Arc::new(StubAdapter::new(
+        "greptile",
+        ProviderKind::Greptile,
+        TriggerMode::Api,
+        no_req.clone(),
+    ));
+    greptile_stub1.push_trigger(TriggerResult::Rejected(AttemptDisposition::ConfigError {
+        reason: "billing_denied".to_owned(),
+        billing_inactive: true,
+    }));
+
+    let cfg1 = PrEngineConfig::new(
+        PrEngineRoutingConfig {
+            comment_marker_idempotency: false,
+            post_exhausted_comment: true,
+            ..Default::default()
+        },
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![
+            coderabbit_provider("coderabbit"),
+            ConfiguredPrProvider::new(
+                policy("greptile", ProviderKind::Greptile, TriggerMode::Api),
+                Arc::clone(&greptile_stub1) as _,
+            )
+            .unwrap(),
+            ConfiguredPrProvider::new(
+                policy("cubic", ProviderKind::Cubic, TriggerMode::Comment),
+                Arc::new(secondchair::pr::cubic::CubicAdapter::with_defaults(pname(
+                    "cubic",
+                ))),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let (rt1, store1) = build_harness(&srv1.uri(), &clock);
+    let buf = SharedLogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let err1 = dispatch_pr(
+        &repo(),
+        pr(1683),
+        &cfg1,
+        &store1,
+        &rt1,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err1, EngineError::AuthFailed));
+    assert_eq!(err1.exit_code(), exit_code::AUTH);
+
+    let persisted1 = vars1.state().expect("state persisted");
+    assert!(persisted1.pending_dispatches.is_empty());
+    assert_eq!(
+        persisted1.providers[&pname("greptile")]
+            .exhausted_reason
+            .as_deref(),
+        Some("billing_denied")
+    );
+    let logs = buf.contents();
+    assert!(logs.contains("provider=\"coderabbit\""), "{logs}");
+    assert!(logs.contains("provider=\"cubic\""), "{logs}");
+    assert!(logs.contains("Pull requests: write"), "{logs}");
+
+    // 2. Run 2 (persisted BillingCycleExhausted): a new PR skips greptile via
+    // BillingCycleExhausted and hits 403 on coderabbit + cubic -> still AuthFailed (exit 5).
+    let srv2 = MockServer::start().await;
+    let vars2 = VarBackend::new(Some(&persisted1));
+    vars2.mount(&srv2).await;
+    mount_open_pr(&srv2, 1684, &head, "octocat").await;
+    mount_reviews(&srv2, 1684, json!([])).await;
+    mount_check_runs(&srv2, &head, json!({"total_count": 0, "check_runs": []})).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/secondchair/issues/1684/comments"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(2)
+        .mount(&srv2)
+        .await;
+
+    let greptile_stub2 = Arc::new(StubAdapter::new(
+        "greptile",
+        ProviderKind::Greptile,
+        TriggerMode::Api,
+        no_req.clone(),
+    ));
+    let cfg2 = PrEngineConfig::new(
+        PrEngineRoutingConfig {
+            comment_marker_idempotency: false,
+            ..Default::default()
+        },
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![
+            coderabbit_provider("coderabbit"),
+            ConfiguredPrProvider::new(
+                policy("greptile", ProviderKind::Greptile, TriggerMode::Api),
+                Arc::clone(&greptile_stub2) as _,
+            )
+            .unwrap(),
+            ConfiguredPrProvider::new(
+                policy("cubic", ProviderKind::Cubic, TriggerMode::Comment),
+                Arc::new(secondchair::pr::cubic::CubicAdapter::with_defaults(pname(
+                    "cubic",
+                ))),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let (rt2, store2) = build_harness(&srv2.uri(), &clock);
+    let err2 = dispatch_pr(
+        &repo(),
+        pr(1684),
+        &cfg2,
+        &store2,
+        &rt2,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err2, EngineError::AuthFailed));
+    assert_eq!(greptile_stub2.triggers(), 0);
+
+    // 3. Billing-only exhaustion without any auth_rejected stays AllExhausted (not AuthFailed).
+    let srv3 = MockServer::start().await;
+    VarBackend::new(Some(&persisted1)).mount(&srv3).await;
+    mount_open_pr(&srv3, 1685, &head, "octocat").await;
+    let greptile_stub3 = Arc::new(StubAdapter::new(
+        "greptile",
+        ProviderKind::Greptile,
+        TriggerMode::Api,
+        no_req.clone(),
+    ));
+    let cfg3 = PrEngineConfig::new(
+        PrEngineRoutingConfig {
+            comment_marker_idempotency: false,
+            ..Default::default()
+        },
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![
+            ConfiguredPrProvider::new(
+                policy("greptile", ProviderKind::Greptile, TriggerMode::Api),
+                Arc::clone(&greptile_stub3) as _,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let (rt3, store3) = build_harness(&srv3.uri(), &clock);
+    let rep3 = dispatch_pr(
+        &repo(),
+        pr(1685),
+        &cfg3,
+        &store3,
+        &rt3,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(rep3, DispatchReport::AllExhausted { .. }));
+
+    // 4. QuotaDenied BillingCycle + auth_rejected -> AuthFailed;
+    //    QuotaDenied RollingWindow + auth_rejected -> AllExhausted.
+    for (scope, expect_auth_failed, pr_num) in [
+        (LimitScope::BillingCycle, true, 1686),
+        (LimitScope::RollingWindow, false, 1687),
+    ] {
+        let srv = MockServer::start().await;
+        VarBackend::new(None).mount(&srv).await;
+        mount_open_pr(&srv, pr_num, &head, "octocat").await;
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/repos/acme/secondchair/issues/{pr_num}/comments"
+            )))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let q_stub = Arc::new(StubAdapter::new(
+            "greptile",
+            ProviderKind::Greptile,
+            TriggerMode::Api,
+            no_req.clone(),
+        ));
+        q_stub.push_trigger(TriggerResult::Rejected(AttemptDisposition::QuotaDenied {
+            retry_after: None,
+            scope,
+            reason: if scope == LimitScope::BillingCycle {
+                "CREDITS_EXHAUSTED".to_owned()
+            } else {
+                "rate_limited".to_owned()
+            },
+        }));
+        let cfg = PrEngineConfig::new(
+            PrEngineRoutingConfig {
+                comment_marker_idempotency: false,
+                ..Default::default()
+            },
+            PrDispatchTriggerConfig::default(),
+            CompactionConfig::default(),
+            vec![
+                coderabbit_provider("coderabbit"),
+                ConfiguredPrProvider::new(
+                    policy("greptile", ProviderKind::Greptile, TriggerMode::Api),
+                    Arc::clone(&q_stub) as _,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let (rt, store) = build_harness(&srv.uri(), &clock);
+        let res = dispatch_pr(
+            &repo(),
+            pr(pr_num),
+            &cfg,
+            &store,
+            &rt,
+            &clock,
+            DispatchOptions::default(),
+        )
+        .await;
+        if expect_auth_failed {
+            assert!(matches!(res, Err(EngineError::AuthFailed)), "{scope:?}");
+        } else {
+            assert!(
+                matches!(res, Ok(DispatchReport::AllExhausted { .. })),
+                "{scope:?}"
+            );
+        }
+    }
+
+    // 5. Reconcile cascade isolation: if provider 1 is AlreadyAttempted on (pr, sha),
+    // provider 2 is BillingCycleExhausted, and provider 3 fails with 403, non-manual
+    // dispatch stays AllExhausted so reconcile --all-pending is not aborted.
+    let srv5 = MockServer::start().await;
+    let mut s5 = persisted1.clone();
+    s5.attempt_ledger.push(AttemptLedgerEntry {
+        pr_number: pr(1688),
+        sha: head.clone(),
+        last_attempt: 1,
+        attempted_providers: vec![pname("coderabbit")],
+        completed_provider: None,
+        terminal_state: None,
+        exhausted_notified: false,
+        updated_at: t0,
+    });
+    VarBackend::new(Some(&s5)).mount(&srv5).await;
+    mount_open_pr(&srv5, 1688, &head, "octocat").await;
+    mount_reviews(&srv5, 1688, json!([])).await;
+    mount_check_runs(&srv5, &head, json!({"total_count": 0, "check_runs": []})).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/secondchair/issues/1688/comments"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&srv5)
+        .await;
+    let (rt5, store5) = build_harness(&srv5.uri(), &clock);
+    let rep5 = dispatch_pr(
+        &repo(),
+        pr(1688),
+        &cfg2,
+        &store5,
+        &rt5,
+        &clock,
+        DispatchOptions {
+            event_action: Some("opened"),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(rep5, DispatchReport::AllExhausted { .. }));
+}

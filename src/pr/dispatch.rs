@@ -33,7 +33,7 @@ use crate::pr::{
     TriggerResult, evaluate_dispatch_skip_rules, evaluate_live_pr_skip_rules, validate_store_repo,
 };
 use crate::quota::{QuotaLimits, truncate_seconds};
-use crate::types::{AttemptStatus, CommitSha, PrNumber, ProviderName, RepoSlug};
+use crate::types::{AttemptStatus, CommitSha, LimitScope, PrNumber, ProviderName, RepoSlug};
 
 /// Options controlling [`dispatch_pr`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -825,13 +825,33 @@ async fn persist_exhausted_notified_if_retained(
 }
 
 /// Returns `true` when at least one provider failed with non-billing
-/// `auth_rejected` and every other skipped provider was `Disabled` (`04 §4`,
-/// `05 §2` fork 15).
+/// `auth_rejected` and every other skipped provider was either `Disabled` or
+/// unavailable for the rest of its billing cycle (`BillingCycleExhausted`,
+/// `ConfigError { billing_inactive: true }`, or `BillingCycle` `QuotaDenied`)
+/// (`04 §4`, `05 §2` fork 15).
+///
+/// WHY: When the only other enabled provider(s) are already billing-exhausted,
+/// silently exiting `0` (`AllExhausted`) masks a broken `SECONDCHAIR_GITHUB_TOKEN`
+/// or vendor API key across every subsequent PR, while temporary rate-limit
+/// cooldowns (`Cooldown`) and prior attempts (`AlreadyAttempted`, including
+/// `reconcile` cascades) still stay `AllExhausted`.
 fn is_all_auth_failed(skipped: &[SkippedProvider]) -> bool {
     let mut saw_auth_failure = false;
     for entry in skipped {
         match &entry.reason {
-            PrSkipReason::Disabled => {}
+            PrSkipReason::Disabled
+            | PrSkipReason::BillingCycleExhausted { .. }
+            | PrSkipReason::Rejected {
+                disposition:
+                    AttemptDisposition::ConfigError {
+                        billing_inactive: true,
+                        ..
+                    }
+                    | AttemptDisposition::QuotaDenied {
+                        scope: LimitScope::BillingCycle,
+                        ..
+                    },
+            } => {}
             PrSkipReason::Rejected {
                 disposition:
                     AttemptDisposition::ConfigError {

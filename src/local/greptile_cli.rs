@@ -506,6 +506,8 @@ fn matches_billing_exhausted(lower: &str) -> bool {
         "your organization has insufficient credits for this review",
         "monthly flex usage limit",
         "your trial review limit",
+        "billing required",
+        "add credits in billing settings",
     ];
     TEMPLATES.iter().any(|tpl| lower.contains(tpl))
         || (lower.contains("you've used all ") && lower.contains(" trial review"))

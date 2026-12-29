@@ -24,7 +24,7 @@ use secondchair::config::{GreptileCliProfile, LocalProfileConfig};
 use secondchair::env::EnvLookup;
 use secondchair::error::exit_code;
 use secondchair::local::greptile_cli::GreptileCliAdapter;
-use secondchair::local::state::FileLocalStore;
+use secondchair::local::state::{CooldownReason, FileLocalStore, SkipReason};
 use secondchair::local::{
     LocalAdapter, LocalAttemptOutcome, LocalOutcome, LocalRunOptions, LocalRunReport, LocalRuntime,
     run_local,
@@ -758,5 +758,177 @@ fn cli_cascade_coderabbit_greptile_command_and_no_spurious_warning() {
             "fell back to non-`coderabbit-cli` profiles `gp`, `cmd`; ignored `--fresh`",
             "fell back to profile `cmd` without `--instructions` support; ignored `--instructions`"
         ])
+    );
+}
+
+#[tokio::test]
+async fn billing_required_fixture_sets_billing_cycle_cooldown_and_skips_repeat_runs() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let now = utc(2026, 12, 25, 12, 0, 0);
+    let clock = Arc::new(FixedClock::new(now));
+    let rt = runtime_with_instructions(&repo, Vec::new());
+
+    let fixture = include_str!("fixtures/greptile/cli_billing_required.stderr");
+    let fixture_path = dir.path().join("billing.stderr");
+    fs::write(&fixture_path, fixture).unwrap();
+
+    // Direct adapter classification on exit 1 and exit 4 (fixture, ANSI-colored, and tail phrase).
+    let pid = ProviderName::try_from("greptile-cli").unwrap();
+    for (idx, (code, body)) in [
+        (1, format!("cat {} >&2", sh_quote(&fixture_path))),
+        (4, format!("cat {} >&2", sh_quote(&fixture_path))),
+        (
+            1,
+            "printf '\\033[31merror: Billing required: Add credits in billing settings\\033[39m\\n' >&2"
+                .to_owned(),
+        ),
+        (
+            1,
+            "echo 'error: Add credits in billing settings to continue.' >&2".to_owned(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let script = write_script(
+            dir.path(),
+            &format!("gp-billing-req-{idx}"),
+            &format!("{body}\nexit {code}"),
+        );
+        let adapter = GreptileCliAdapter::new(
+            pid.clone(),
+            greptile_profile("greptile-cli", vec![script]),
+            clock.clone(),
+        );
+        assert!(
+            matches!(
+                adapter.run(&rt, Duration::from_secs(10)).await,
+                LocalOutcome::RateLimited {
+                    scope: LimitScope::BillingCycle,
+                    retry_after: None,
+                    ..
+                }
+            ),
+            "case={idx} code={code}"
+        );
+    }
+
+    // Exit 0 mentioning "Billing required" in stdout/stderr must still stay Completed.
+    let ok_script = write_script(
+        dir.path(),
+        "gp-billing-exit0",
+        &format!(
+            "cat {} >&2\ncat {}",
+            sh_quote(&fixture_path),
+            sh_quote(&fixture_path)
+        ),
+    );
+    let ok_adapter = GreptileCliAdapter::new(
+        pid.clone(),
+        greptile_profile("greptile-cli", vec![ok_script]),
+        clock.clone(),
+    );
+    assert!(matches!(
+        ok_adapter.run(&rt, Duration::from_secs(10)).await,
+        LocalOutcome::Completed {
+            exit_code: 0,
+            review_skipped: false,
+            ..
+        }
+    ));
+
+    // End-to-end two-run cascade:
+    // Run 1: greptile-cli hits billing_required fixture -> cascades to fallback & sets
+    //        BillingCycleExhausted until 2027-01-01T00:00:00Z (reset_day = 1).
+    // Run 2: greptile-cli is skipped immediately without spawning the script again.
+    let call_log = dir.path().join("gp-calls.log");
+    let gp_billing_script = write_script(
+        dir.path(),
+        "gp-billing-counted",
+        &format!(
+            "echo call >> {}\ncat {} >&2\nexit 1",
+            sh_quote(&call_log),
+            sh_quote(&fixture_path)
+        ),
+    );
+    let fallback_script = write_script(dir.path(), "fallback-ok", "echo fallback-review-ok");
+
+    let p_gp =
+        LocalProfileConfig::GreptileCli(greptile_profile("greptile-cli", vec![gp_billing_script]));
+    let p_fb = LocalProfileConfig::GreptileCli(greptile_profile("fallback", vec![fallback_script]));
+    let fb_id = ProviderName::try_from("fallback").unwrap();
+    let store = FileLocalStore::with_clock(dir.path().join("billing-state.json"), clock);
+
+    let run1 = run_local(
+        &[(&pid, &p_gp), (&fb_id, &p_fb)],
+        &store,
+        &rt,
+        LocalRunOptions { dry_run: false },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        run1,
+        LocalRunReport::Completed {
+            ref profile,
+            ref attempts,
+            ..
+        } if profile == &fb_id
+            && attempts.len() == 2
+            && matches!(
+                attempts[0].outcome,
+                LocalAttemptOutcome::RateLimited {
+                    scope: LimitScope::BillingCycle,
+                    retry_after_seconds: None,
+                    cooldown_until: Some(until),
+                    ..
+                } if until == utc(2027, 1, 1, 0, 0, 0)
+            )
+    ));
+    let state_after_1 = store.load().await.unwrap();
+    let gp_bucket = &state_after_1.buckets[&BucketId::try_from("greptile-cli").unwrap()];
+    assert!(gp_bucket.dispatch_timestamps.is_empty());
+    assert_eq!(gp_bucket.monthly_count, 0);
+    assert_eq!(gp_bucket.cooldown_until, Some(utc(2027, 1, 1, 0, 0, 0)));
+    assert_eq!(
+        gp_bucket.cooldown_reason,
+        Some(CooldownReason::BillingCycleExhausted)
+    );
+    assert_eq!(fs::read_to_string(&call_log).unwrap().lines().count(), 1);
+
+    let run2 = run_local(
+        &[(&pid, &p_gp), (&fb_id, &p_fb)],
+        &store,
+        &rt,
+        LocalRunOptions { dry_run: false },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        run2,
+        LocalRunReport::Completed {
+            ref profile,
+            ref skipped,
+            ref attempts,
+            ..
+        } if profile == &fb_id
+            && attempts.len() == 1
+            && skipped.len() == 1
+            && skipped[0].profile == pid
+            && matches!(
+                skipped[0].reason,
+                SkipReason::Cooldown {
+                    until,
+                    reason: Some(CooldownReason::BillingCycleExhausted),
+                    ..
+                } if until == utc(2027, 1, 1, 0, 0, 0)
+            )
+    ));
+    assert_eq!(
+        fs::read_to_string(&call_log).unwrap().lines().count(),
+        1,
+        "greptile-cli must not be re-invoked while BillingCycleExhausted"
     );
 }

@@ -25,7 +25,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, Serializer};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::config::validate::validate_quota_cap;
 use crate::duration::parse_human_duration;
@@ -1243,7 +1243,32 @@ pub(crate) async fn trigger_mention_comment(
         }) => TriggerResult::Rejected(AttemptDisposition::TransientFailure {
             reason: "connect_error".to_owned(),
         }),
-        Err(GitHubError::Unauthorized | GitHubError::Forbidden { .. }) => {
+        Err(GitHubError::Unauthorized) => {
+            warn!(
+                provider = name.as_str(),
+                pr_number = ctx.pr_number.get(),
+                endpoint = "create_issue_comment",
+                status = 401u16,
+                cause = "unauthorized",
+                reason = "auth_rejected",
+                "GitHub write token rejected when posting trigger comment; verify SECONDCHAIR_GITHUB_TOKEN is valid"
+            );
+            TriggerResult::Rejected(AttemptDisposition::ConfigError {
+                reason: "auth_rejected".to_owned(),
+                billing_inactive: false,
+            })
+        }
+        Err(GitHubError::Forbidden { hint }) => {
+            warn!(
+                provider = name.as_str(),
+                pr_number = ctx.pr_number.get(),
+                endpoint = "create_issue_comment",
+                status = 403u16,
+                cause = "forbidden",
+                reason = "auth_rejected",
+                hint,
+                "GitHub write token forbidden when posting trigger comment"
+            );
             TriggerResult::Rejected(AttemptDisposition::ConfigError {
                 reason: "auth_rejected".to_owned(),
                 billing_inactive: false,
@@ -1255,12 +1280,50 @@ pub(crate) async fn trigger_mention_comment(
                 reason: "transient_failure".to_owned(),
             })
         }
-        Err(
-            GitHubError::HttpStatus { .. } | GitHubError::NotFound | GitHubError::CrossHostRedirect,
-        ) => TriggerResult::Rejected(AttemptDisposition::ConfigError {
-            reason: "config_error".to_owned(),
-            billing_inactive: false,
-        }),
+        Err(GitHubError::NotFound) => {
+            warn!(
+                provider = name.as_str(),
+                pr_number = ctx.pr_number.get(),
+                endpoint = "create_issue_comment",
+                status = 404u16,
+                cause = "not_found",
+                reason = "config_error",
+                "GitHub API returned 404 Not Found when posting trigger comment; verify repository access and permissions on SECONDCHAIR_GITHUB_TOKEN"
+            );
+            TriggerResult::Rejected(AttemptDisposition::ConfigError {
+                reason: "config_error".to_owned(),
+                billing_inactive: false,
+            })
+        }
+        Err(GitHubError::CrossHostRedirect) => {
+            warn!(
+                provider = name.as_str(),
+                pr_number = ctx.pr_number.get(),
+                endpoint = "create_issue_comment",
+                cause = "cross_host_redirect",
+                reason = "config_error",
+                "GitHub API attempted cross-host redirect when posting trigger comment"
+            );
+            TriggerResult::Rejected(AttemptDisposition::ConfigError {
+                reason: "config_error".to_owned(),
+                billing_inactive: false,
+            })
+        }
+        Err(GitHubError::HttpStatus { status }) => {
+            warn!(
+                provider = name.as_str(),
+                pr_number = ctx.pr_number.get(),
+                endpoint = "create_issue_comment",
+                status,
+                cause = "unexpected_status",
+                reason = "config_error",
+                "GitHub API returned unexpected HTTP status when posting trigger comment"
+            );
+            TriggerResult::Rejected(AttemptDisposition::ConfigError {
+                reason: "config_error".to_owned(),
+                billing_inactive: false,
+            })
+        }
     }
 }
 
