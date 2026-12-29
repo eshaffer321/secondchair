@@ -10,6 +10,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 - Capture remaining live `M0.8` `cubic` (rate-limit and benign-noop) and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11; cubic identity, `"cubic · AI code reviewer"` check run, `COMMENTED` review, `cubic.yaml` `reviews.enabled: false`, and manual `@cubic-dev-ai review this PR` + marker dispatch/reconcile verified via PR #67 and PR #68.)*
 - Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).
 
+## [0.6.0] - 2026-12-29
+
+### Added
+- **Local `git_diff` `[review].ignore` filtering & oversized/minified whole-file omission (PR #83):**
+  - Wires `.secondchair.toml` `[review].ignore` into `LocalRuntime` (redacted count in `Debug`) and `collect_git_diff` (`src/local/diff_filter.rs`, `src/local/subprocess.rs`) for `agy-cli` and `command` profiles using `stdin_mode = "git_diff"`, normalizing globs into validated Git `:(exclude,top,glob)` pathspecs (matching `.gitignore` slashless, trailing-slash, and anchored/nested wildcard directory semantics; stripping a single leading `!` with a warning; rejecting NUL/control chars and `.`/`..` traversal with content-free warnings) and comparing raw-byte `git diff --name-only -z` sets before and after exclusions so non-UTF-8 paths never collide.
+  - Streams `git -c core.quotepath=false diff --src-prefix=a/ --dst-prefix=b/ --submodule=short --no-ext-diff --no-textconv --color=never` per file section in bounded memory (`O(max_stdin_bytes + 256 KiB)`), omitting whole files whose per-file diff section exceeds `256 KiB` (`exceeds_file_size_limit`) or contains any hunk content line (`+`, `-`, or ` ` after `@@ `) exceeding `16 KiB` (`minified_line`), with a `64 MiB` raw-stream drain ceiling while keeping `max_stdin_bytes` fail-closed on remaining source code.
+  - Adds additive `LocalAttemptRecord.diff_filter: Option<DiffFilterSummary>` (`skip_serializing_if = "Option::is_none"`) under `schema_version = 1` and surfaces deduplicated, control-char-sanitized warnings on `stderr` / `--json` `warnings` on successful diff collection. `agy-cli` prepends a bounded, JSON-quoted (`=` escaped as `\u003d`) `OMITTED FILES` untrusted-metadata block in its prompt and returns `Completed { review_skipped: true }` (releasing quota) with an explicit warning when zero reviewable diff remains; `command` profiles continue receiving pure unified diff bytes on `stdin`.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
