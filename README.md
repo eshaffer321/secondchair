@@ -133,9 +133,14 @@ secondchair init
 
 # Or pin a specific commit SHA from the start (alternative to the command above):
 secondchair init --action-repo eshaffer321/secondchair --action-ref <full-commit-sha>
+
+# Non-destructive workflow checks & upgrades (preserves pinned SHAs and trigger mode; creates .bak.<unix>):
+secondchair init --check-workflow
+secondchair init --upgrade-workflow --dry-run
+secondchair init --upgrade-workflow
 ```
 
-`init` defaults to `eshaffer321/secondchair@v0.3.0` and `actions/checkout@v6` (`--action-ref` accepts `vX.Y.Z` with optional prerelease, or a `40`/`64`-char hex commit SHA), and warns to pin both to full commit SHAs before production use. Note that `action.yml` downloads prebuilt binaries only for `Linux:X64` (`x86_64-unknown-linux-musl`) and `Linux:ARM64` (`aarch64-unknown-linux-musl`); other runner platforms (including macOS) require `build-from-source: "true"`. The generated workflow uses `concurrency` (`queue: max`, `cancel-in-progress: false`) and a `*/15` reconciliation schedule.
+`init` emits `# secondchair-workflow-template: v2`, defaults to `eshaffer321/secondchair@v0.3.0` and `actions/checkout@v6` (`--action-ref` accepts `vX.Y.Z` with optional prerelease, or a `40`/`64`-char hex commit SHA), and warns to pin both to full commit SHAs before production use. Note that `action.yml` downloads prebuilt binaries only for `Linux:X64` (`x86_64-unknown-linux-musl`) and `Linux:ARM64` (`aarch64-unknown-linux-musl`); other runner platforms (including macOS) require `build-from-source: "true"`. The generated workflow uses `concurrency` (`queue: max`, `cancel-in-progress: false`) and an off-minute `"7,22,37,52 * * * *"` reconciliation schedule (GitHub `schedule` still offers no hard SLA). `--upgrade-workflow` and `--check-workflow` fail closed (exit `3`) on unmanaged edits (unrecognized jobs, custom `run:` steps) and loudly reject unsafe `pull_request_target` + PR-head checkouts (`head.sha`/`head.ref`).
 
 Configure repository secrets ([ADR-003](docs/design/05-adrs-and-open-questions.md#adr-003--dual-token-github-authentication)):
 
@@ -198,18 +203,18 @@ Global: `--config <PATH>` · `--user-config <PATH>` · `--state-file <PATH>` · 
 | `reset` | `[--bucket <ID>] [--clear-reservations] [--repo <OWNER/REPO>] [--provider <NAME>] [--clear-pending]` |
 | `dispatch` | `--repo <OWNER/REPO> --pr <NUMBER> [--event-action <ACTION>] [--dry-run] [--fail-on-exhausted]` |
 | `reconcile` | `--repo <OWNER/REPO> (--pr <NUMBER> \| --sha <SHA> \| --all-pending) [--dry-run]` |
-| `init` | `[--force] [--no-workflow] [--action-repo <OWNER/REPO>] [--action-ref <REF>]` |
+| `init` | `[--force] [--no-workflow] [--upgrade-workflow [--dry-run]] [--check-workflow] [--action-repo <OWNER/REPO>] [--action-ref <REF>]` |
 | `sync` | `[--check [--fail-on-obsolete]] [--dry-run] [--force [--backup]] [--prune]` |
 
 ### Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | Success (incl. `review_skipped`, `AlreadyCompleted`, `Unconfirmed`, `Waiting`, clean `sync --check`, default CI `dispatch` exhaustion) |
+| `0` | Success (incl. `review_skipped`, `AlreadyCompleted`, `Unconfirmed`, `Waiting`, clean `sync --check` / `init --check-workflow`, default CI `dispatch` exhaustion) |
 | `1` | Runtime, I/O, state conflict, `BudgetExceeded`, or symlinked `local-state.json`/`.lock` |
 | `2` | Usage/config error (incl. symlinked `.secondchair.toml`), remote write outside `GITHUB_ACTIONS=true`, or local `GateFailed` |
-| `3` | Overwrite or symlink refusal in `init`, `sync`, or `run --instructions`/`.coderabbit.yaml` |
-| `4` | `sync --check` drift detected (or obsolete managed targets with `--fail-on-obsolete`) |
+| `3` | Overwrite, symlink, unmanaged workflow, or unsafe fork-checkout refusal in `init`, `sync`, or `run --instructions`/`.coderabbit.yaml` |
+| `4` | Drift detected (`sync --check`, incl. `--fail-on-obsolete`, or `init --check-workflow`) |
 | `5` | Authentication error or missing token |
 | `6` | All profiles/providers exhausted (`run`, or `dispatch --fail-on-exhausted`) |
 | `7` | All attempted providers failed (transient or config failure) |

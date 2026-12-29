@@ -4417,3 +4417,379 @@ fn run_json_strips_coderabbit_heartbeat_lines_unless_raw_stdout() {
         "{\"type\":\"heartbeat\",\"ts\":1}\nreview ok\n"
     );
 }
+
+#[test]
+fn init_workflow_upgrade_check_dry_run_and_fork_safety_lint_end_to_end() {
+    use secondchair::cli::init::{
+        DEFAULT_ACTION_REF, DEFAULT_ACTION_REPO, WORKFLOW_RELATIVE_PATH,
+        render_starter_repo_config, render_workflow,
+    };
+    use secondchair::cli::workflow::{
+        DEFAULT_WORKFLOW_CRON, WORKFLOW_TEMPLATE_HEADER, WorkflowLintKind, WorkflowLintSeverity,
+        lint_workflow_and_config, scan_workflow,
+    };
+    use secondchair::config::RepoConfig;
+
+    let checkout_sha = "d23441a48e516b6c34aea4fa41551a30e30af803";
+    let action_sha = "e04269220b5d1945ee5afe0d9aa89ac2e300feea";
+
+    // 1. Fresh `init` emits `# secondchair-workflow-template: v2` and off-minute cron
+    //    `"7,22,37,52 * * * *"`, and `--check-workflow` immediately exits 0.
+    let fresh_dir = tempdir().unwrap();
+    let fresh_init = bin()
+        .current_dir(fresh_dir.path())
+        .args(["--json", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&fresh_init), 0);
+    let fresh_env = parse_envelope(&fresh_init);
+    assert_eq!(fresh_env["data"]["workflow_template_version"], 2);
+    assert_eq!(fresh_env["data"]["workflow_trigger_mode"], "pull_request");
+    let fresh_wf = fs::read_to_string(fresh_dir.path().join(WORKFLOW_RELATIVE_PATH)).unwrap();
+    assert!(fresh_wf.starts_with(&format!("{WORKFLOW_TEMPLATE_HEADER}\nname: secondchair\n")));
+    assert!(fresh_wf.contains(&format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\"\n")));
+    assert!(!fresh_wf.contains("*/15 * * * *"));
+
+    let fresh_check = bin()
+        .current_dir(fresh_dir.path())
+        .args(["--json", "init", "--check-workflow"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&fresh_check), 0);
+    let fresh_check_env = parse_envelope(&fresh_check);
+    assert_eq!(fresh_check_env["ok"], true);
+    assert_eq!(fresh_check_env["data"]["mode"], "check_workflow");
+
+    let fresh_check_human = bin()
+        .current_dir(fresh_dir.path())
+        .args(["init", "--check-workflow"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&fresh_check_human), 0);
+    assert!(String::from_utf8_lossy(&fresh_check_human.stdout).contains(
+        "workflow check: ok (.github/workflows/secondchair.yml is up to date, template v2)"
+    ));
+
+    // 2. `--upgrade-workflow --dry-run` on a v1 pinned workflow prints unified diff with
+    //    zero writes; real `--upgrade-workflow` preserves both 40-char SHAs + comments,
+    //    writes `.bak.<unix>`, and subsequent `--check-workflow` exits 0.
+    let v1_dir = tempdir().unwrap();
+    let starter = render_starter_repo_config();
+    fs::write(v1_dir.path().join(".secondchair.toml"), starter).unwrap();
+    let wf_dir = v1_dir.path().join(".github/workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    let wf_path = wf_dir.join("secondchair.yml");
+    let starter_cfg = RepoConfig::from_toml_str(starter).unwrap();
+    let v1_wf = render_workflow(&starter_cfg)
+        .strip_prefix(&format!("{WORKFLOW_TEMPLATE_HEADER}\n"))
+        .unwrap()
+        .replace(
+            &format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\""),
+            "- cron: \"*/15 * * * *\"",
+        )
+        .replace(
+            "uses: actions/checkout@v6 # Node 24; pin to full commit SHA in production",
+            &format!("uses: actions/checkout@{checkout_sha} # v6.1.0"),
+        )
+        .replace(
+            &format!("uses: {DEFAULT_ACTION_REPO}@{DEFAULT_ACTION_REF} # pin to full commit SHA in production"),
+            &format!("uses: {DEFAULT_ACTION_REPO}@{action_sha} # v0.2.3"),
+        );
+    fs::write(&wf_path, &v1_wf).unwrap();
+
+    // `--check-workflow` reports exit 4 (`workflow_drift`) with zero writes.
+    let v1_check = bin()
+        .current_dir(v1_dir.path())
+        .args(["--json", "init", "--check-workflow"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&v1_check),
+        i32::from(exit_code::SYNC_DRIFT)
+    );
+    let v1_check_env = parse_envelope(&v1_check);
+    assert_eq!(v1_check_env["ok"], false);
+    assert_eq!(v1_check_env["error"]["code"], "workflow_drift");
+    assert_eq!(fs::read_to_string(&wf_path).unwrap(), v1_wf);
+    assert_eq!(fs::read_dir(&wf_dir).unwrap().count(), 1);
+
+    // `--upgrade-workflow --dry-run` (human mode) prints unified diff with zero writes.
+    let dry_human = bin()
+        .current_dir(v1_dir.path())
+        .args(["init", "--upgrade-workflow", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&dry_human), 0);
+    let dry_stdout = String::from_utf8_lossy(&dry_human.stdout);
+    assert!(dry_stdout.contains("--- a/.github/workflows/secondchair.yml"));
+    assert!(dry_stdout.contains("+++ b/.github/workflows/secondchair.yml"));
+    assert!(dry_stdout.contains("+# secondchair-workflow-template: v2"));
+    assert!(dry_stdout.contains("-    - cron: \"*/15 * * * *\""));
+    assert!(dry_stdout.contains(&format!("+    - cron: \"{DEFAULT_WORKFLOW_CRON}\"")));
+    assert_eq!(fs::read_to_string(&wf_path).unwrap(), v1_wf);
+    assert_eq!(fs::read_dir(&wf_dir).unwrap().count(), 1);
+
+    // Real `--upgrade-workflow` preserves both 40-char SHA pins and creates `.bak.<unix>`.
+    let up_out = bin()
+        .current_dir(v1_dir.path())
+        .args(["--json", "init", "--upgrade-workflow"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&up_out), 0);
+    let up_env = parse_envelope(&up_out);
+    assert_eq!(up_env["ok"], true);
+    assert_eq!(up_env["data"]["mode"], "upgrade_workflow");
+    assert_eq!(
+        up_env["data"]["files_written"],
+        serde_json::json!([WORKFLOW_RELATIVE_PATH])
+    );
+    let backup_rel = up_env["data"]["workflow_backup"].as_str().unwrap();
+    assert!(
+        backup_rel.starts_with(".github/workflows/secondchair.yml.bak."),
+        "unexpected backup path: {backup_rel}"
+    );
+    assert_eq!(
+        fs::read_to_string(v1_dir.path().join(backup_rel)).unwrap(),
+        v1_wf
+    );
+    let upgraded_wf = fs::read_to_string(&wf_path).unwrap();
+    assert!(upgraded_wf.starts_with(&format!("{WORKFLOW_TEMPLATE_HEADER}\n")));
+    assert!(upgraded_wf.contains(&format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\"")));
+    assert!(upgraded_wf.contains(&format!("uses: actions/checkout@{checkout_sha} # v6.1.0")));
+    assert!(upgraded_wf.contains(&format!(
+        "uses: {DEFAULT_ACTION_REPO}@{action_sha} # v0.2.3"
+    )));
+    assert_eq!(
+        fs::read_to_string(v1_dir.path().join(".secondchair.toml")).unwrap(),
+        starter
+    );
+
+    let after_up_check = bin()
+        .current_dir(v1_dir.path())
+        .args(["--json", "init", "--check-workflow"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&after_up_check), 0);
+
+    // 3. `pull_request_target` trigger mode preserved + fork-safety mismatch warnings
+    //    (`forks = true` + `pull_request` and `pull_request_target` + `forks = false`).
+    let forks_dir = tempdir().unwrap();
+    let forks_true_toml = "schema_version = 1\n[sync]\nenabled = false\n[triggers.dispatch]\nforks = true\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n";
+    fs::write(forks_dir.path().join(".secondchair.toml"), forks_true_toml).unwrap();
+    let forks_init = bin()
+        .current_dir(forks_dir.path())
+        .args(["--json", "--config", ".secondchair.toml", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&forks_init), 0);
+    let forks_init_env = parse_envelope(&forks_init);
+    assert_eq!(
+        forks_init_env["data"]["workflow_lint"][0]["kind"],
+        "forks_enabled_with_pull_request"
+    );
+    assert!(
+        forks_init_env["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w
+                .as_str()
+                .unwrap()
+                .contains("triggers.dispatch.forks = true"))
+    );
+
+    // Switch workflow to `pull_request_target` and flip `forks = false` -> mismatch warning
+    // on `--upgrade-workflow` while preserving `pull_request_target`.
+    let prt_wf = fs::read_to_string(forks_dir.path().join(WORKFLOW_RELATIVE_PATH))
+        .unwrap()
+        .replace("  pull_request:\n", "  pull_request_target:\n")
+        .replace(
+            &format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\""),
+            "- cron: \"*/15 * * * *\"",
+        );
+    fs::write(forks_dir.path().join(WORKFLOW_RELATIVE_PATH), &prt_wf).unwrap();
+    fs::write(
+        forks_dir.path().join(".secondchair.toml"),
+        forks_true_toml.replace("forks = true", "forks = false"),
+    )
+    .unwrap();
+    let prt_upgrade = bin()
+        .current_dir(forks_dir.path())
+        .args(["--json", "init", "--upgrade-workflow"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&prt_upgrade), 0);
+    let prt_up_env = parse_envelope(&prt_upgrade);
+    assert_eq!(
+        prt_up_env["data"]["workflow_trigger_mode"],
+        "pull_request_target"
+    );
+    assert_eq!(
+        prt_up_env["data"]["workflow_lint"][0]["kind"],
+        "pull_request_target_with_forks_disabled"
+    );
+    assert!(
+        fs::read_to_string(forks_dir.path().join(WORKFLOW_RELATIVE_PATH))
+            .unwrap()
+            .contains("  pull_request_target:\n")
+    );
+
+    // 4. Unrecognized job and custom `run:` step fail closed with exit 3 (`unmanaged_workflow`)
+    //    and leave the workflow untouched with zero backups.
+    for (label, mutated) in [
+        (
+            "extra_job",
+            format!(
+                "{upgraded_wf}\n  custom_job:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v6\n"
+            ),
+        ),
+        (
+            "custom_run",
+            format!("{upgraded_wf}\n      - run: echo custom\n"),
+        ),
+    ] {
+        let bad_dir = tempdir().unwrap();
+        fs::write(bad_dir.path().join(".secondchair.toml"), starter).unwrap();
+        let bad_wf_dir = bad_dir.path().join(".github/workflows");
+        fs::create_dir_all(&bad_wf_dir).unwrap();
+        let bad_wf_path = bad_wf_dir.join("secondchair.yml");
+        fs::write(&bad_wf_path, &mutated).unwrap();
+
+        for flag in ["--upgrade-workflow", "--check-workflow"] {
+            let out = bin()
+                .current_dir(bad_dir.path())
+                .args(["--json", "init", flag])
+                .output()
+                .unwrap();
+            assert_eq!(
+                exit_status_code(&out),
+                i32::from(exit_code::OVERWRITE_OR_SYMLINK),
+                "label={label} flag={flag}"
+            );
+            let env = parse_envelope(&out);
+            assert_eq!(env["ok"], false);
+            assert_eq!(env["error"]["code"], "unmanaged_workflow");
+            assert_eq!(fs::read_to_string(&bad_wf_path).unwrap(), mutated);
+            assert_eq!(fs::read_dir(&bad_wf_dir).unwrap().count(), 1);
+        }
+    }
+
+    // 5. `pull_request_target` + `head.sha` / `head.ref` in `actions/checkout` loudly fails
+    //    closed with exit 3 (`unsafe_workflow`, Non-Goal #8) and zero writes.
+    for bad_ref in [
+        "${{ github.event.pull_request.head.sha }}",
+        "${{ github.event.pull_request.head.ref }}",
+    ] {
+        let unsafe_dir = tempdir().unwrap();
+        fs::write(unsafe_dir.path().join(".secondchair.toml"), forks_true_toml).unwrap();
+        let unsafe_wf_dir = unsafe_dir.path().join(".github/workflows");
+        fs::create_dir_all(&unsafe_wf_dir).unwrap();
+        let unsafe_wf_path = unsafe_wf_dir.join("secondchair.yml");
+        let unsafe_yaml = upgraded_wf
+            .replace("  pull_request:\n", "  pull_request_target:\n")
+            .replace(
+                "ref: ${{ github.event.repository.default_branch }}",
+                &format!("ref: {bad_ref}"),
+            );
+        fs::write(&unsafe_wf_path, &unsafe_yaml).unwrap();
+
+        // Direct shared lint API check.
+        let scanned = scan_workflow(&unsafe_yaml).unwrap();
+        let parsed = RepoConfig::from_toml_str(forks_true_toml).unwrap();
+        let findings = lint_workflow_and_config(&scanned, &parsed);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, WorkflowLintSeverity::Error);
+        assert_eq!(
+            findings[0].kind,
+            WorkflowLintKind::PullRequestTargetChecksOutPrHead
+        );
+
+        for flag in ["--upgrade-workflow", "--check-workflow"] {
+            let out = bin()
+                .current_dir(unsafe_dir.path())
+                .args(["--json", "init", flag])
+                .output()
+                .unwrap();
+            assert_eq!(
+                exit_status_code(&out),
+                i32::from(exit_code::OVERWRITE_OR_SYMLINK)
+            );
+            let env = parse_envelope(&out);
+            assert_eq!(env["error"]["code"], "unsafe_workflow");
+            assert!(
+                env["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Non-Goal #8")
+            );
+            assert_eq!(fs::read_to_string(&unsafe_wf_path).unwrap(), unsafe_yaml);
+            assert_eq!(fs::read_dir(&unsafe_wf_dir).unwrap().count(), 1);
+        }
+    }
+
+    // 6. `--check-workflow` exits 4 on missing workflow and 3 on symlink (zero writes).
+    let missing_dir = tempdir().unwrap();
+    fs::write(missing_dir.path().join(".secondchair.toml"), starter).unwrap();
+    let missing_out = bin()
+        .current_dir(missing_dir.path())
+        .args(["--json", "init", "--check-workflow"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&missing_out),
+        i32::from(exit_code::SYNC_DRIFT)
+    );
+    assert_eq!(
+        parse_envelope(&missing_out)["error"]["code"],
+        "workflow_drift"
+    );
+    assert!(!missing_dir.path().join(".github").exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let victim = outside.path().join("victim.yml");
+        fs::write(&victim, &upgraded_wf).unwrap();
+        fs::write(sym_dir.path().join(".secondchair.toml"), starter).unwrap();
+        fs::create_dir_all(sym_dir.path().join(".github/workflows")).unwrap();
+        symlink(&victim, sym_dir.path().join(WORKFLOW_RELATIVE_PATH)).unwrap();
+
+        for flag in ["--check-workflow", "--upgrade-workflow"] {
+            let out = bin()
+                .current_dir(sym_dir.path())
+                .args(["--json", "init", flag])
+                .output()
+                .unwrap();
+            assert_eq!(
+                exit_status_code(&out),
+                i32::from(exit_code::OVERWRITE_OR_SYMLINK)
+            );
+            assert_eq!(parse_envelope(&out)["error"]["code"], "symlink_refused");
+            assert_eq!(fs::read_to_string(&victim).unwrap(), upgraded_wf);
+        }
+    }
+
+    // 7. Conflicting flag combinations fail with exit 2 and `command == "init"` in `--json`.
+    for bad_flags in [
+        vec!["--json", "init", "--dry-run"],
+        vec!["--json", "init", "--upgrade-workflow", "--force"],
+        vec!["--json", "init", "--upgrade-workflow", "--check-workflow"],
+        vec!["--json", "init", "--check-workflow", "--dry-run"],
+    ] {
+        let out = bin()
+            .current_dir(fresh_dir.path())
+            .args(&bad_flags)
+            .output()
+            .unwrap();
+        assert_eq!(
+            exit_status_code(&out),
+            i32::from(exit_code::USAGE_OR_VALIDATION),
+            "flags={bad_flags:?}"
+        );
+        let env = parse_envelope(&out);
+        assert_eq!(env["command"], "init");
+        assert_eq!(env["ok"], false);
+    }
+}

@@ -22,10 +22,10 @@
 //!   is enabled) same-parent case-folded filename comparison.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read as _, Write as _};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use tempfile::NamedTempFile;
@@ -443,6 +443,70 @@ pub(crate) fn sync_parent_dir(dir: &Path) {
     }
 }
 
+/// Writes an exclusive backup of `src` next to `target_abs` using
+/// `OpenOptions::new().write(true).create_new(true)` (`<target_rel>.bak.<unix_ts>`,
+/// retrying `.1`, `.2`, … on `AlreadyExists`), syncing both file and parent
+/// directory and cleaning up any partially written backup on I/O failure.
+///
+/// Never overwrites an existing backup file or follows a symlink at the backup
+/// destination (`O_CREAT | O_EXCL` returns `AlreadyExists` for symlinks too).
+pub(crate) fn create_exclusive_backup(
+    repo_root: &Path,
+    target_abs: &Path,
+    target_rel: &str,
+    src: &VerifiedFile,
+    unix_ts: i64,
+) -> Result<String, FsGuardError> {
+    let base_rel = format!("{target_rel}.bak.{unix_ts}");
+    let parent = target_abs
+        .parent()
+        .map_or_else(|| repo_root.to_path_buf(), Path::to_path_buf);
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    open_opts.mode(src.mode);
+    let mut attempt: u64 = 0;
+    loop {
+        let rel = if attempt == 0 {
+            base_rel.clone()
+        } else {
+            format!("{base_rel}.{attempt}")
+        };
+        let file_name = rel.rsplit('/').next().expect("non-empty backup filename");
+        let candidate = parent.join(file_name);
+        match open_opts.open(&candidate) {
+            Ok(mut file) => {
+                let write_res = (|| -> io::Result<()> {
+                    file.write_all(&src.bytes)?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(source) = write_res {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(FsGuardError::Io {
+                        path: candidate,
+                        source,
+                    });
+                }
+                sync_parent_dir(&parent);
+                return Ok(rel);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                attempt = attempt
+                    .checked_add(1)
+                    .expect("backup collision counter cannot overflow u64");
+            }
+            Err(source) => {
+                return Err(FsGuardError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
@@ -577,5 +641,64 @@ mod tests {
         }
         assert!(b.exists());
         assert!(a.exists());
+    }
+
+    #[test]
+    fn create_exclusive_backup_handles_collisions_and_preserves_existing_backups() {
+        let dir = tempdir().unwrap();
+        let wf_dir = dir.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        let target = wf_dir.join("secondchair.yml");
+        fs::write(&target, b"v1-body\n").unwrap();
+
+        let src = read_verified_bounded(&target, 1024).unwrap();
+        let first = create_exclusive_backup(
+            dir.path(),
+            &target,
+            ".github/workflows/secondchair.yml",
+            &src,
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(first, ".github/workflows/secondchair.yml.bak.1700000000");
+        assert_eq!(fs::read(dir.path().join(&first)).unwrap(), b"v1-body\n");
+
+        // Second backup at the same timestamp must not overwrite the first.
+        let src2 = VerifiedFile {
+            bytes: b"v2-body\n".to_vec(),
+            #[cfg(unix)]
+            mode: 0o644,
+        };
+        let second = create_exclusive_backup(
+            dir.path(),
+            &target,
+            ".github/workflows/secondchair.yml",
+            &src2,
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(second, ".github/workflows/secondchair.yml.bak.1700000000.1");
+        assert_eq!(fs::read(dir.path().join(&first)).unwrap(), b"v1-body\n");
+        assert_eq!(fs::read(dir.path().join(&second)).unwrap(), b"v2-body\n");
+
+        // Pre-existing symlink at next collision slot is skipped without clobbering target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempdir().unwrap();
+            let victim = outside.path().join("victim.txt");
+            fs::write(&victim, b"untouched").unwrap();
+            symlink(&victim, wf_dir.join("secondchair.yml.bak.1700000000.2")).unwrap();
+            let third = create_exclusive_backup(
+                dir.path(),
+                &target,
+                ".github/workflows/secondchair.yml",
+                &src2,
+                1_700_000_000,
+            )
+            .unwrap();
+            assert_eq!(third, ".github/workflows/secondchair.yml.bak.1700000000.3");
+            assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        }
     }
 }

@@ -24,10 +24,8 @@
 //!   `force = true`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write as _};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -1367,54 +1365,8 @@ fn create_backup_file(
     src: &VerifiedFile,
     unix_ts: i64,
 ) -> Result<String, SyncError> {
-    let base_rel = format!("{target_rel}.bak.{unix_ts}");
-    let parent = target_abs
-        .parent()
-        .map_or_else(|| repo_root.to_path_buf(), Path::to_path_buf);
-    let mut open_opts = OpenOptions::new();
-    open_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    open_opts.mode(src.mode);
-    let mut attempt: u64 = 0;
-    loop {
-        let rel = if attempt == 0 {
-            base_rel.clone()
-        } else {
-            format!("{base_rel}.{attempt}")
-        };
-        let file_name = rel.rsplit('/').next().expect("non-empty backup filename");
-        let candidate = parent.join(file_name);
-        match open_opts.open(&candidate) {
-            Ok(mut file) => {
-                let write_res = (|| -> std::io::Result<()> {
-                    file.write_all(&src.bytes)?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                if let Err(source) = write_res {
-                    drop(file);
-                    let _ = fs::remove_file(&candidate);
-                    return Err(SyncError::Io {
-                        path: candidate,
-                        source,
-                    });
-                }
-                fs_guard::sync_parent_dir(&parent);
-                return Ok(rel);
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                attempt = attempt
-                    .checked_add(1)
-                    .expect("backup collision counter cannot overflow u64");
-            }
-            Err(source) => {
-                return Err(SyncError::Io {
-                    path: candidate,
-                    source,
-                });
-            }
-        }
-    }
+    fs_guard::create_exclusive_backup(repo_root, target_abs, target_rel, src, unix_ts)
+        .map_err(map_fs_guard_error)
 }
 
 #[cfg(test)]

@@ -12,6 +12,8 @@ use std::io::{self, Write};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
+use crate::cli::init::WORKFLOW_RELATIVE_PATH;
+use crate::cli::workflow::{WORKFLOW_TEMPLATE_VERSION, WorkflowLintFinding, WorkflowTriggerMode};
 use crate::compiler::{SyncCheckReport, SyncDryRunReport, SyncReport};
 use crate::config::detect::AutoReviewFinding;
 use crate::error::exit_code;
@@ -226,6 +228,15 @@ pub struct RemoteResetReport {
     pub cleared_pending: Vec<PendingReceipt>,
 }
 
+/// Execution mode recorded on [`InitReport`] (`schema_version = 1` additive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitMode {
+    Init,
+    UpgradeWorkflow,
+    CheckWorkflow,
+}
+
 /// Structured payload emitted by `secondchair init`.
 ///
 /// Intentionally omits `api_key_env` names and raw file contents.
@@ -242,6 +253,20 @@ pub struct InitReport {
     pub findings: Vec<AutoReviewFinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync: Option<SyncReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<InitMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_template_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_trigger_mode: Option<WorkflowTriggerMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_backup: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_lint: Vec<WorkflowLintFinding>,
 }
 
 /// Returns the [`JsonError`] describing a failing [`DispatchReport`] when
@@ -844,6 +869,59 @@ pub fn write_human_reconcile_batch<WO: Write, WE: Write>(
 
 /// Renders an [`InitReport`] as a concise human summary on `out`.
 pub fn write_human_init<W: Write>(out: &mut W, report: &InitReport) -> io::Result<()> {
+    let template_ver = report
+        .workflow_template_version
+        .unwrap_or(WORKFLOW_TEMPLATE_VERSION);
+    match report.mode {
+        Some(InitMode::CheckWorkflow) => {
+            writeln!(
+                out,
+                "workflow check: ok ({WORKFLOW_RELATIVE_PATH} is up to date, template v{template_ver})"
+            )?;
+            return out.flush();
+        }
+        Some(InitMode::UpgradeWorkflow) => {
+            if report.dry_run == Some(true) {
+                if let Some(ref diff) = report.workflow_diff
+                    && !diff.is_empty()
+                {
+                    out.write_all(diff.as_bytes())?;
+                    if !diff.ends_with('\n') {
+                        out.write_all(b"\n")?;
+                    }
+                } else {
+                    writeln!(out, "workflow upgrade dry-run: no changes")?;
+                }
+                return out.flush();
+            }
+            if report.files_written.is_empty() {
+                writeln!(
+                    out,
+                    "Workflow {WORKFLOW_RELATIVE_PATH} is already up to date (template v{template_ver})."
+                )?;
+                return out.flush();
+            }
+            let verb = if report.overwrote {
+                "Upgraded"
+            } else {
+                "Created"
+            };
+            writeln!(
+                out,
+                "{verb} secondchair workflow (template v{template_ver}) in {}:",
+                report.repo_root
+            )?;
+            for file in &report.files_written {
+                writeln!(out, "  {file}")?;
+            }
+            if let Some(ref backup) = report.workflow_backup {
+                writeln!(out, "  backup: {backup}")?;
+            }
+            return out.flush();
+        }
+        None | Some(InitMode::Init) => {}
+    }
+
     let verb = if report.overwrote {
         "Updated"
     } else {

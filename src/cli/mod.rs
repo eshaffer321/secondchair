@@ -7,6 +7,7 @@
 
 pub mod init;
 pub mod output;
+pub mod workflow;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -89,11 +90,11 @@ const GITHUB_WRITE_TOKEN_ENV: &str = "SECONDCHAIR_GITHUB_TOKEN";
 
 const EXIT_CODES_HELP: &str = "\
 Exit codes:
-  0    Success (including no-op, AlreadyCompleted, Unconfirmed, Waiting, sync --check clean, CI dispatch AllExhausted by default)
+  0    Success (including no-op, AlreadyCompleted, Unconfirmed, Waiting, sync --check / init --check-workflow clean, CI dispatch AllExhausted by default)
   1    Runtime, I/O, state conflict, or BudgetExceeded error
   2    Usage/validation error, unsupported backend, remote write outside CI, or local coderabbit-cli --gate failure
-  3    Overwrite or symlink refusal (run/init/sync)
-  4    Sync drift detected (sync --check)
+  3    Overwrite, symlink, unmanaged workflow, or unsafe fork-checkout refusal (run/init/sync)
+  4    Drift detected (sync --check or init --check-workflow)
   5    Authentication or missing token error
   6    All profiles/providers exhausted (run, or dispatch --fail-on-exhausted)
   7    All attempted providers failed (run; FailedTransient or FailedConfig)
@@ -412,6 +413,21 @@ pub enum CliError {
     #[error("refusing to traverse or overwrite symlink path: {}", path.display())]
     SymlinkRefused { path: PathBuf },
 
+    #[error(
+        "refusing to manage customized or unparseable workflow {}: {reason}",
+        path.display()
+    )]
+    UnmanagedWorkflow { path: PathBuf, reason: &'static str },
+
+    #[error("{message}")]
+    UnsafeWorkflow { path: PathBuf, message: String },
+
+    #[error(
+        "workflow drift detected in {}: {reason} (run `secondchair init --upgrade-workflow --dry-run` to preview or `--upgrade-workflow` to apply)",
+        path.display()
+    )]
+    WorkflowDrift { path: PathBuf, reason: &'static str },
+
     #[error("failed to write initialized file {}: {source}", path.display())]
     InitIo {
         path: PathBuf,
@@ -460,9 +476,11 @@ impl CliError {
             Self::Engine(err) => err.exit_code(),
             Self::Sync(err) => err.exit_code(),
             Self::MissingAuthToken { .. } => exit_code::AUTH,
-            Self::OverwriteRefused { .. } | Self::SymlinkRefused { .. } => {
-                exit_code::OVERWRITE_OR_SYMLINK
-            }
+            Self::OverwriteRefused { .. }
+            | Self::SymlinkRefused { .. }
+            | Self::UnmanagedWorkflow { .. }
+            | Self::UnsafeWorkflow { .. } => exit_code::OVERWRITE_OR_SYMLINK,
+            Self::WorkflowDrift { .. } => exit_code::SYNC_DRIFT,
             Self::InitIo { .. }
             | Self::InitRollbackFailed { .. }
             | Self::InitPartialFailure { .. } => exit_code::RUNTIME,
@@ -503,6 +521,9 @@ impl CliError {
             Self::MissingAuthToken { .. } => "auth_error",
             Self::OverwriteRefused { .. } => "overwrite_refused",
             Self::SymlinkRefused { .. } => "symlink_refused",
+            Self::UnmanagedWorkflow { .. } => "unmanaged_workflow",
+            Self::UnsafeWorkflow { .. } => "unsafe_workflow",
+            Self::WorkflowDrift { .. } => "workflow_drift",
             Self::InitIo { .. }
             | Self::InitRollbackFailed { .. }
             | Self::InitPartialFailure { .. } => "io_error",
@@ -846,7 +867,8 @@ where
                 && command == Some("reset"))
             || (matches!(bytes, b"--repo" | b"--pr" | b"--event-action")
                 && command == Some("dispatch"))
-            || (matches!(bytes, b"--repo" | b"--pr" | b"--sha") && command == Some("reconcile"));
+            || (matches!(bytes, b"--repo" | b"--pr" | b"--sha") && command == Some("reconcile"))
+            || (matches!(bytes, b"--action-repo" | b"--action-ref") && command == Some("init"));
         if takes_value {
             skip_next = true;
             continue;
@@ -2942,6 +2964,34 @@ mod tests {
             (true, "init")
         );
         assert_eq!(
+            infer_json_and_command(to_os(&[
+                "secondchair",
+                "init",
+                "--action-repo",
+                "owner/repo",
+                "--action-ref",
+                "v0.2.3",
+                "--upgrade-workflow",
+                "--dry-run",
+                "--json"
+            ])),
+            (true, "init")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&[
+                "secondchair",
+                "init",
+                "--check-workflow",
+                "--json",
+                "--bogus"
+            ])),
+            (true, "init")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "init", "--action-repo", "--json"])),
+            (true, "init")
+        );
+        assert_eq!(
             infer_json_and_command(to_os(&["secondchair", "sync", "--json", "--bogus"])),
             (true, "sync")
         );
@@ -3212,12 +3262,7 @@ mod tests {
         let remote_status_cmd = Commands::Status(StatusArgs {
             repo: Some(repo.clone()),
         });
-        let init_cmd = Commands::Init(InitArgs {
-            force: false,
-            no_workflow: false,
-            action_repo: None,
-            action_ref: None,
-        });
+        let init_cmd = Commands::Init(InitArgs::default());
         let reset_cmd = Commands::Reset(ResetArgs {
             bucket: None,
             clear_reservations: false,

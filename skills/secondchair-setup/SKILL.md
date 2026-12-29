@@ -40,7 +40,14 @@ Walk the user through setup step by step. Run `secondchair <cmd> --help` if unsu
    ```bash
    secondchair init
    ```
-   Defaults the workflow `uses:` line to `eshaffer321/secondchair@v<cli-version>`; override with `--action-repo <owner/repo>` and/or `--action-ref <tag-or-sha>`. When `sync.enabled = true` in `.secondchair.toml`, `init` automatically pre-flights and runs `sync` (rolling back `.secondchair.toml` and the workflow on failure). Use `--no-workflow` for local-only repos. Never pass `--force` without asking.
+   Defaults the workflow `uses:` line to `eshaffer321/secondchair@v<cli-version>` (template `v2`, off-minute cron `"7,22,37,52 * * * *"`); override with `--action-repo <owner/repo>` and/or `--action-ref <tag-or-sha>`. When `sync.enabled = true` in `.secondchair.toml`, `init` automatically pre-flights and runs `sync` (rolling back `.secondchair.toml` and the workflow on failure). Use `--no-workflow` for local-only repos. Never pass `--force` without asking.
+   - To upgrade or check an existing `.github/workflows/secondchair.yml` without touching `.secondchair.toml`, pinned full-SHA `uses:` refs, or `pull_request`/`pull_request_target` trigger mode:
+     ```bash
+     secondchair init --check-workflow                  # read-only: 0 current, 4 drift, 3 symlink/unmanaged/unsafe
+     secondchair init --upgrade-workflow --dry-run      # preview unified diff with zero writes
+     secondchair init --upgrade-workflow                # writes .bak.<unix> backup and updates atomically
+     ```
+     Fails closed (exit `3`) if the workflow has unrecognized jobs, custom `run:` steps, edits outside managed anchors, or an unsafe `pull_request_target` + PR-head checkout (`head.sha`/`head.ref`).
 2. **Check/compile vendor configs** (if using unified config sync):
    ```bash
    secondchair sync --dry-run --json

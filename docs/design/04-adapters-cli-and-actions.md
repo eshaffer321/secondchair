@@ -130,10 +130,10 @@ Global flags: `--config <path>`, `--user-config <path>`, `--state-file <path>`, 
 | `dispatch` | `--repo <owner/repo> --pr <number> [--event-action ...] [--dry-run] [--fail-on-exhausted]` | M1B | CI-only for writes (`--dry-run` works locally). Manual (no `--event-action`) retries cleared `attempted_providers`. |
 | `reconcile` | `--repo <owner/repo> (--pr <number> \| --sha <sha> \| --all-pending) [--dry-run]` | M1B | CI-only for writes (`--dry-run` works locally). |
 | `reset` | `--repo <owner/repo> [--provider <name>] [--clear-pending]` | M1B | CI-only (run via `workflow_dispatch`). `--clear-pending` updates `cleared_before_attempt` **only** for cleared provider(s); without `--clear-pending`, markers are untouched. |
-| `init` | `[--force] [--no-workflow] [--action-repo <owner/repo>] [--action-ref <ref>]` | M1B | Writes `.secondchair.toml` + `.github/workflows/secondchair.yml` (rendering `state.variable_name` and bot allowlists from config; defaults to `eshaffer321/secondchair@v<cli-version>`). Runs `sync` when `sync.enabled = true` (pre-flight + rollback on failure) and warns on active native auto-review. |
+| `init` | `[--force] [--no-workflow] [--upgrade-workflow [--dry-run]] [--check-workflow] [--action-repo <owner/repo>] [--action-ref <ref>]` | M1B | Writes `.secondchair.toml` + `.github/workflows/secondchair.yml` (`# secondchair-workflow-template: v2`, off-minute cron `"7,22,37,52 * * * *"`, rendering `state.variable_name` and bot allowlists from config; defaults to `eshaffer321/secondchair@v<cli-version>`). Runs `sync` when `sync.enabled = true` (pre-flight + rollback on failure) and warns on active native auto-review or fork-trigger mismatches. `--upgrade-workflow` upgrades `.github/workflows/secondchair.yml` non-destructively (preserving full-SHA `uses:` pins and `pull_request` vs `pull_request_target`, writing exclusive `create_new` `.bak.<unix>` backups, `--dry-run` unified diff via `similar`); `--check-workflow` is read-only (exits `0` current, `4` drift, `3` symlink/unmanaged/unsafe fork checkout). |
 | `sync` | `[--check [--fail-on-obsolete]] [--dry-run] [--force] [--backup] [--prune]` | M3 | Compiles vendor configs and updates `.secondchair/sync.lock`. `--check` reports stale lockfile entries in `obsolete_kept` (exit `0` by default; exit `4` with `--fail-on-obsolete`, zero writes). |
 
-**Exit codes:** `0` success (including no-op, `AlreadyCompleted`, `Unconfirmed`, `Waiting`, `sync --check` clean, CI `dispatch` `AllExhausted` by default) · `1` runtime/conflict/`BudgetExceeded` · `2` usage/validation/unsupported backend/remote-write-outside-CI/local `GateFailed` · `3` overwrite or symlink refusal · `4` `sync --check` drift · `5` auth/permission (or all providers failed auth) · `6` all providers exhausted (`run`, or `dispatch --fail-on-exhausted`) · `7` all attempted providers failed (`run`; `FailedTransient` or `FailedConfig`) · `130`/`143` interrupted (`SIGINT`/`SIGTERM`).
+**Exit codes:** `0` success (including no-op, `AlreadyCompleted`, `Unconfirmed`, `Waiting`, `sync --check` / `init --check-workflow` clean, CI `dispatch` `AllExhausted` by default) · `1` runtime/conflict/`BudgetExceeded` · `2` usage/validation/unsupported backend/remote-write-outside-CI/local `GateFailed` · `3` overwrite, symlink, unmanaged workflow, or unsafe fork-checkout refusal · `4` `sync --check` or `init --check-workflow` drift · `5` auth/permission (or all providers failed auth) · `6` all providers exhausted (`run`, or `dispatch --fail-on-exhausted`) · `7` all attempted providers failed (`run`; `FailedTransient` or `FailedConfig`) · `130`/`143` interrupted (`SIGINT`/`SIGTERM`).
 
 **`--json` envelope:** `stdout` is strictly a single JSON object `{ schema_version: 1, command, ok, timestamp, data, warnings, error }` (`data` serializes `DispatchReport` / `ReconcileOutcome` / `ReconcileBatchReport` / `LocalRunReport` / `StatusReport` / `ResetReport` / `SyncReport`); all `tracing` logs go to `stderr`. Under `schema_version = 1`, `LocalAttemptOutcome::FailedTransient` retains `has_partial_stdout` and adds optional `partial_stdout`, `partial_stdout_truncated`, `stderr`, and `stderr_truncated` fields (omitted when `None`/`false`); `RateLimited` never carries snippet fields, and human `stderr` renders indented snippet blocks (with `(truncated)` labels) only on `AllExhausted`/`AllFailed`.
 
@@ -142,6 +142,7 @@ Global flags: `--config <path>`, `--user-config <path>`, `--state-file <path>`, 
 `secondchair init` renders `state.variable_name` (here `SECONDCHAIR_STATE`) and the bot `login`/`app.slug` allowlists directly from `.secondchair.toml`.
 
 ```yaml
+# secondchair-workflow-template: v2
 name: secondchair
 
 on:
@@ -160,8 +161,9 @@ on:
   check_run:
     types: [completed]
   schedule:
-    # Auto-disabled after 60 days of inactivity on public repos; may be delayed under load.
-    - cron: "*/15 * * * *"
+    # Auto-disabled after 60 days of inactivity on public repos; off-minute schedule
+    # avoids top-of-quarter-hour contention, though GitHub `schedule` offers no hard SLA.
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       mode:

@@ -12,6 +12,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use secondchair::cli::init::{render_starter_repo_config, render_workflow};
+use secondchair::cli::workflow::{
+    DEFAULT_WORKFLOW_CRON, WORKFLOW_TEMPLATE_HEADER, WORKFLOW_TEMPLATE_VERSION,
+    lint_workflow_and_config, scan_workflow, validate_managed_workflow,
+};
 use secondchair::config::RepoConfig;
 
 fn repo_root() -> PathBuf {
@@ -915,14 +919,28 @@ fn action_yml_structure_and_init_input_contract() {
         );
     }
 
-    // Verify both `init` and the dogfood workflow listen to `issue_comment` `edited`
-    // with bot-self-edit and active-pending-dispatch guards.
+    // Verify both `init` and the dogfood workflow carry template v2 header, off-minute cron,
+    // `issue_comment` `edited` with bot-self-edit and active-pending-dispatch guards, and
+    // pass managed-anchor validation + fork-safety lint cleanly.
     let dogfood_wf =
         fs::read_to_string(repo_root().join(".github/workflows/secondchair.yml")).unwrap();
-    for (label, wf) in [
-        ("init(starter)", &starter_wf),
-        ("secondchair.yml", &dogfood_wf),
+    let dogfood_cfg = RepoConfig::load(repo_root().join(".secondchair.toml")).unwrap();
+    for (label, wf, cfg) in [
+        ("init(starter)", &starter_wf, &starter),
+        ("secondchair.yml", &dogfood_wf, &dogfood_cfg),
     ] {
+        assert!(
+            wf.starts_with(&format!("{WORKFLOW_TEMPLATE_HEADER}\nname: secondchair\n")),
+            "{label}: missing `{WORKFLOW_TEMPLATE_HEADER}` header"
+        );
+        assert!(
+            wf.contains(&format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\"\n")),
+            "{label}: missing off-minute cron `{DEFAULT_WORKFLOW_CRON}`"
+        );
+        assert!(
+            !wf.contains("*/15 * * * *"),
+            "{label}: must not retain legacy `*/15 * * * *` cron"
+        );
         assert!(
             wf.contains("  issue_comment:\n    types: [created, edited]\n"),
             "{label}: missing `issue_comment: types: [created, edited]`"
@@ -938,6 +956,15 @@ fn action_yml_structure_and_init_input_contract() {
                 .count(),
             2,
             "{label}: expected pending_dispatches skip-gate on both `issue_comment` `edited` and `schedule`"
+        );
+        let scanned = scan_workflow(wf)
+            .unwrap_or_else(|e| panic!("{label}: scan_workflow failed: {}", e.reason()));
+        assert_eq!(scanned.template_version, Some(WORKFLOW_TEMPLATE_VERSION));
+        validate_managed_workflow(&scanned, cfg)
+            .unwrap_or_else(|e| panic!("{label}: validate_managed_workflow failed: {e}"));
+        assert!(
+            lint_workflow_and_config(&scanned, cfg).is_empty(),
+            "{label}: unexpected fork-safety lint findings"
         );
     }
 

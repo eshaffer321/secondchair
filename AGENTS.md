@@ -73,7 +73,8 @@ src/
   cli/
     mod.rs                  # clap CLI (`run` incl. `--raw-stdout`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`, `sync` incl. `--fail-on-obsolete`, `after_long_help` exit-code table), backend/CI matrix guards, default `--base` resolution, `#[cfg(any(test, feature = "test-support"))]` loopback override entrypoint
     output.rs               # Uniform `--json` envelope (schema_version = 1) & human formatters for local/remote/init/sync reports
-    init.rs                 # (1B.5/3.2) `secondchair init` starter `.secondchair.toml` (or preserved `--config`), rendered `.github/workflows/secondchair.yml` (defaults to `eshaffer321/secondchair@v<pkg-version>`, overridable via `--action-repo`/`--action-ref`), and `sync` hook when `sync.enabled` (staged 0644, pre-flight + backup/rollback, symlink/overwrite refusal exit `3`)
+    init.rs                 # (1B.5/3.2/#46) `secondchair init` starter `.secondchair.toml` (or preserved `--config`), rendered v2 `.github/workflows/secondchair.yml` (`7,22,37,52 * * * *`), `--upgrade-workflow`/`--check-workflow`/`--dry-run` non-destructive lifecycle, and `sync` hook
+    workflow.rs             # (#46) Fail-closed linear workflow scanner, managed-anchor validator, and shared fork-safety lint (reused by `init` and `doctor`)
 tests/
   common/
     mod.rs                  # Shared test helpers (e.g. executable stub helpers on Unix)
