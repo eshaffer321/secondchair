@@ -1080,6 +1080,9 @@ pub(crate) enum LockProbeOutcome {
     NotCreated,
     Available,
     Contended,
+    /// The existing lock file could only be opened read-only and the OS/mount
+    /// (e.g., read-only NFS) rejected exclusive `try_lock()` on a read-only fd.
+    Unavailable,
 }
 
 fn is_reservation_orphan(
@@ -1117,19 +1120,20 @@ fn probe_lock_file_nonblocking(lock_path: &Path) -> Result<LockProbeOutcome, Sta
                 }
                 // Open existing lock file read+write (without create/truncate)
                 // so exclusive `flock` works on Linux NFS mounts, falling back
-                // to read-only only if the file itself denies write access.
-                let opened = match OpenOptions::new().read(true).write(true).open(lock_path) {
-                    Ok(file) => Ok(file),
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-                        ) =>
-                    {
-                        File::open(lock_path)
-                    }
-                    Err(err) => Err(err),
-                };
+                // to read-only only if the file or mount denies write access.
+                let (opened, readonly_fallback) =
+                    match OpenOptions::new().read(true).write(true).open(lock_path) {
+                        Ok(file) => (Ok(file), false),
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                            ) =>
+                        {
+                            (File::open(lock_path), true)
+                        }
+                        Err(err) => (Err(err), false),
+                    };
                 match opened {
                     Ok(file) => match verify_opened_regular_file(&file, lock_path)? {
                         IdentityCheck::Match => match file.try_lock() {
@@ -1139,6 +1143,12 @@ fn probe_lock_file_nonblocking(lock_path: &Path) -> Result<LockProbeOutcome, Sta
                             }
                             Err(std::fs::TryLockError::WouldBlock) => {
                                 return Ok(LockProbeOutcome::Contended);
+                            }
+                            Err(std::fs::TryLockError::Error(_)) if readonly_fallback => {
+                                // On read-only NFS mounts, exclusive `flock` on a read-only
+                                // descriptor fails with EBADF/EACCES rather than reporting
+                                // contention; surface this as unavailable instead of failing.
+                                return Ok(LockProbeOutcome::Unavailable);
                             }
                             Err(std::fs::TryLockError::Error(source)) => {
                                 return Err(StateError::Lock {

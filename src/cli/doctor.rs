@@ -159,6 +159,7 @@ pub enum LockContentionStatus {
     Available,
     Contended,
     NotCreated,
+    Unavailable,
     SymlinkRefused,
     Error,
 }
@@ -1514,6 +1515,22 @@ async fn inspect_local_state(
             });
             LockContentionStatus::Contended
         }
+        Ok(LockProbeOutcome::Unavailable) => {
+            checks.push(DoctorCheck {
+                id: "local.state_lock",
+                section: DoctorSection::Local,
+                status: DoctorStatus::Warn,
+                message: format!(
+                    "local state lock probe unavailable on read-only lock file or filesystem `{}`",
+                    store.lock_path().display()
+                ),
+                hint: Some(
+                    "ensure the state directory and `.lock` file are writable before running `secondchair run`"
+                        .to_owned(),
+                ),
+            });
+            LockContentionStatus::Unavailable
+        }
         Err(StateError::SymlinkRefused { .. }) => {
             checks.push(DoctorCheck {
                 id: "local.state_lock",
@@ -2600,7 +2617,7 @@ async fn inspect_remote(
                             Ok(info) => {
                                 discovered_pr = Some(info);
                                 let detail = format!(
-                                    "`Pull requests: read` verified on `{repo}` PR #{pr_num}"
+                                    "PR read endpoint reachable on `{repo}` PR #{pr_num} (note: public repositories allow unauthenticated reads and do not prove explicit `Pull requests: read` token scope)"
                                 );
                                 checks.push(DoctorCheck {
                                     id: "remote.pr_read",
@@ -2636,7 +2653,7 @@ async fn inspect_remote(
                                 let pr_num = info.number;
                                 discovered_pr = Some(info);
                                 let detail = format!(
-                                    "`Pull requests: read` verified on `{repo}` (sampled PR #{pr_num})"
+                                    "PR read endpoint reachable on `{repo}` (sampled PR #{pr_num}; note: public repositories allow unauthenticated reads and do not prove explicit `Pull requests: read` token scope)"
                                 );
                                 checks.push(DoctorCheck {
                                     id: "remote.pr_read",
@@ -2653,7 +2670,7 @@ async fn inspect_remote(
                             }
                             Ok(None) => {
                                 let detail = format!(
-                                    "`Pull requests: read` verified on `{repo}` (no pull requests found yet)"
+                                    "PR read endpoint reachable on `{repo}` (no pull requests found yet; note: public repositories allow unauthenticated reads and do not prove explicit `Pull requests: read` token scope)"
                                 );
                                 checks.push(DoctorCheck {
                                     id: "remote.pr_read",
@@ -2690,7 +2707,7 @@ async fn inspect_remote(
                         match client.list_check_runs(repo, &info.head_sha, None).await {
                             Ok(_) => {
                                 let detail = format!(
-                                    "`Checks: read` verified on `{repo}` PR #{}",
+                                    "Checks API read endpoint reachable on `{repo}` PR #{} (note: public repositories allow read access without proving private `Checks: read` scope)",
                                     info.number
                                 );
                                 checks.push(DoctorCheck {
@@ -3460,11 +3477,16 @@ mod tests {
             None
         );
 
-        // `Eq` and `Ord` consistency (even with leading zeros in numeric parts).
+        // `Eq` and `Ord` consistency (even with leading zeros and values > u64::MAX).
         let leading_zero = parse_semver_tag("v01.0.0-01").unwrap();
         let canonical = parse_semver_tag("v1.0.0-1").unwrap();
         assert_eq!(leading_zero.cmp(&canonical), std::cmp::Ordering::Equal);
         assert_eq!(leading_zero, canonical);
+
+        let huge_a = parse_semver_tag("v99999999999999999999999999.0.0").unwrap();
+        let huge_b = parse_semver_tag("v100000000000000000000000000.0.0").unwrap();
+        assert!(huge_a < huge_b);
+        assert!(is_valid_action_ref("v99999999999999999999999999.0.0"));
     }
 
     #[test]

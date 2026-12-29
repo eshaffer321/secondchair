@@ -985,9 +985,11 @@ impl GitHubReadHttpClient {
     }
 
     /// Strictly read-only, single-page probe fetching at most 1 pull request
-    /// (`GET /repos/{owner}/{repo}/pulls?state=all&per_page=1`) to verify
-    /// `Pull requests: read` access and discover a commit SHA for optional
-    /// `Checks: read` probing without requiring `--pr`.
+    /// (`GET /repos/{owner}/{repo}/pulls?state=all&per_page=1`) to check PR
+    /// read endpoint reachability (surfacing `403` `Pull requests: read` hints
+    /// on private repos, though public repos allow unauthenticated reads) and
+    /// discover a commit SHA for optional Checks API read probing without
+    /// requiring `--pr`.
     pub(crate) async fn probe_latest_pull_request(
         &self,
         repo: &RepoSlug,

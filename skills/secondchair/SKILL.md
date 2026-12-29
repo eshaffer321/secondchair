@@ -28,7 +28,7 @@ Use `secondchair` with `--json` for structured output (logs stay on `stderr`; st
   secondchair doctor --skip-versions --json
   secondchair doctor --repo <owner/repo> --pr <N> --json
   ```
-  Strictly read-only (zero writes; `--skip-versions` spawns zero subprocesses). Verifies user config permissions (`0600` recommended; symlinked dotfiles allowed), profile executables on `PATH`, boolean `api_key_env_set`, local state & non-blocking `try_lock` health, `.secondchair.toml`, `sync --check` (incl. obsolete entries), native auto-review findings, workflow pins/template/fork-safety lint, and optional `GET`-only GitHub scope + `SECONDCHAIR_STATE` budget-tier checks. Exits `0` when clean or warnings-only, `1` if any check fails.
+  Read-only (`secondchair doctor` itself performs zero writes; default `--version` probes invoke trusted configured executables, so pass `--skip-versions` to spawn zero subprocesses). Verifies user config permissions (`0600` recommended; symlinked dotfiles allowed), profile executables on `PATH`, `api_key_env_set` (`true`/`false` when `api_key_env` is configured, omitted otherwise), local state & non-blocking `try_lock` health, `.secondchair.toml`, `sync --check` (incl. obsolete entries), native auto-review findings, workflow pins/template/fork-safety lint, and optional `GET`-only GitHub endpoint/scope hints + `SECONDCHAIR_STATE` budget-tier checks. Exits `0` when clean or warnings-only, `1` if any check fails.
 - **Check vendor config drift (no writes):**
   ```bash
   secondchair sync --check --json

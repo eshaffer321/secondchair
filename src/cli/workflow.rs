@@ -257,12 +257,12 @@ pub fn is_commit_sha(raw: &str) -> bool {
 }
 
 /// Parsed `vX.Y.Z[-prerelease]` tag supporting SemVer 2.0.0 comparison without
-/// external crates.
+/// external crates or fixed-width integer limits (matching `action.yml`'s `tag_re`).
 #[derive(Debug, Clone)]
 pub(crate) struct SemVerTag {
-    pub(crate) major: u64,
-    pub(crate) minor: u64,
-    pub(crate) patch: u64,
+    pub(crate) major: String,
+    pub(crate) minor: String,
+    pub(crate) patch: String,
     pub(crate) prerelease: Option<String>,
     pub(crate) raw: String,
 }
@@ -275,13 +275,22 @@ impl PartialEq for SemVerTag {
 
 impl Eq for SemVerTag {}
 
+/// Compares two non-empty ASCII digit strings numerically without fixed-width limits.
+fn compare_ascii_uint(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_norm = a.trim_start_matches('0');
+    let b_norm = b.trim_start_matches('0');
+    a_norm
+        .len()
+        .cmp(&b_norm.len())
+        .then_with(|| a_norm.cmp(b_norm))
+}
+
 impl Ord for SemVerTag {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        self.major
-            .cmp(&other.major)
-            .then_with(|| self.minor.cmp(&other.minor))
-            .then_with(|| self.patch.cmp(&other.patch))
+        compare_ascii_uint(&self.major, &other.major)
+            .then_with(|| compare_ascii_uint(&self.minor, &other.minor))
+            .then_with(|| compare_ascii_uint(&self.patch, &other.patch))
             .then_with(|| match (&self.prerelease, &other.prerelease) {
                 (None, None) => Ordering::Equal,
                 (None, Some(_)) => Ordering::Greater,
@@ -307,11 +316,13 @@ fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(ai), Some(bi)) => {
-                let ord = match (ai.parse::<u64>(), bi.parse::<u64>()) {
-                    (Ok(an), Ok(bn)) => an.cmp(&bn),
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    (Err(_), Err(_)) => ai.cmp(bi),
+                let a_num = !ai.is_empty() && ai.bytes().all(|b| b.is_ascii_digit());
+                let b_num = !bi.is_empty() && bi.bytes().all(|b| b.is_ascii_digit());
+                let ord = match (a_num, b_num) {
+                    (true, true) => compare_ascii_uint(ai, bi),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => ai.cmp(bi),
                 };
                 if ord != Ordering::Equal {
                     return ord;
@@ -341,9 +352,6 @@ pub(crate) fn parse_semver_tag(raw: &str) -> Option<SemVerTag> {
     {
         return None;
     }
-    let major = major_s.parse::<u64>().ok()?;
-    let minor = minor_s.parse::<u64>().ok()?;
-    let patch = patch_s.parse::<u64>().ok()?;
     if let Some(prerelease) = pre
         && !prerelease.split('.').all(|ident| {
             !ident.is_empty()
@@ -355,9 +363,9 @@ pub(crate) fn parse_semver_tag(raw: &str) -> Option<SemVerTag> {
         return None;
     }
     Some(SemVerTag {
-        major,
-        minor,
-        patch,
+        major: major_s.to_owned(),
+        minor: minor_s.to_owned(),
+        patch: patch_s.to_owned(),
         prerelease: pre.map(str::to_owned),
         raw: raw.to_owned(),
     })
