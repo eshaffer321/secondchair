@@ -869,20 +869,31 @@ async fn billing_required_fixture_sets_billing_cycle_cooldown_and_skips_repeat_r
         );
     }
 
-    let generic_billing_script = write_script(
-        dir.path(),
-        "gp-billing-generic",
-        "echo 'error: Billing required: Update payment method.' >&2\nexit 1",
-    );
-    let generic_adapter = GreptileCliAdapter::new(
-        pid.clone(),
-        greptile_profile("greptile-cli", vec![generic_billing_script]),
-        clock.clone(),
-    );
-    assert!(matches!(
-        generic_adapter.run(&rt, Duration::from_secs(10)).await,
-        LocalOutcome::FailedTransient { .. }
-    ));
+    for (idx, msg) in [
+        "error: Billing required: Update payment method.",
+        "error: Billing required: Update your credit card.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let generic_billing_script = write_script(
+            dir.path(),
+            &format!("gp-billing-generic-{idx}"),
+            &format!("echo '{msg}' >&2\nexit 1"),
+        );
+        let generic_adapter = GreptileCliAdapter::new(
+            pid.clone(),
+            greptile_profile("greptile-cli", vec![generic_billing_script]),
+            clock.clone(),
+        );
+        assert!(
+            matches!(
+                generic_adapter.run(&rt, Duration::from_secs(10)).await,
+                LocalOutcome::FailedTransient { .. }
+            ),
+            "msg={msg}"
+        );
+    }
 
     // End-to-end two-run cascade:
     // Run 1: greptile-cli hits billing_required fixture -> cascades to fallback & sets

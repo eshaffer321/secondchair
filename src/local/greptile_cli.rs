@@ -509,7 +509,6 @@ fn matches_billing_exhausted(lower: &str) -> bool {
         "add credits in billing settings",
     ];
     TEMPLATES.iter().any(|tpl| lower.contains(tpl))
-        || (lower.contains("billing required") && lower.contains("credit"))
         || (lower.contains("you've used all ") && lower.contains(" trial review"))
 }
 
