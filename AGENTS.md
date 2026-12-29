@@ -71,16 +71,18 @@ src/
     agy_cli.rs              # Dedicated Google Antigravity CLI (`agy`) adapter: `usage --json` preflight, per-pool headroom floors, tool permissions, `--instructions` (256 KiB UTF-8, excludes `.coderabbit.yaml`), `stream-json` review
     command.rs              # Generic exit-code `command` adapter
   cli/
-    mod.rs                  # clap CLI (`run` incl. `--raw-stdout`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`, `sync` incl. `--fail-on-obsolete`, `after_long_help` exit-code table), backend/CI matrix guards, default `--base` resolution, `#[cfg(any(test, feature = "test-support"))]` loopback override entrypoint
+    mod.rs                  # clap CLI (`run` incl. `--raw-stdout`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`, `sync` incl. `--fail-on-obsolete`, `doctor`, `after_long_help` exit-code table), backend/CI matrix guards, default `--base` resolution, `#[cfg(any(test, feature = "test-support"))]` loopback override entrypoint
     output.rs               # Uniform `--json` envelope (schema_version = 1) & human formatters for local/remote/init/sync reports
     init.rs                 # (1B.5/3.2/#46) `secondchair init` starter `.secondchair.toml` (or preserved `--config`), rendered v2 `.github/workflows/secondchair.yml` (`7,22,37,52 * * * *`), `--upgrade-workflow`/`--check-workflow`/`--dry-run` non-destructive lifecycle, and `sync` hook
-    workflow.rs             # (#46) Fail-closed linear workflow scanner, managed-anchor validator, and shared fork-safety lint (used by `init`)
+    workflow.rs             # (#46/#45) Fail-closed linear workflow scanner, managed-anchor validator, SemVer tag helpers, and shared fork-safety lint (used by `init` and `doctor`)
+    doctor.rs               # (#45) Strictly read-only `secondchair doctor` health check (local config/PATH/`--version`/state/lock, repo config/`sync`/`detect`/workflow, opt-in `--repo [--pr]` GitHub `GET` probes & budget tier)
 tests/
   common/
     mod.rs                  # Shared test helpers (e.g. executable stub helpers on Unix)
   local_state.rs            # Multi-process locking, unlocked sleep, and dead-PID orphan sweep tests
   local_adapters.rs         # Subprocess allowlist, placeholders, git_diff, NDJSON, 10 MiB cap, timeout/cancel killpg, run_local, consolidated 1B.2 manifest contract test
   cli.rs                    # Binary integration tests: exit codes, `--json` envelope, CI/backend & exclusive-CI-writer guards, `--base`, `status`, `reset`, `init`, `sync`, SIGTERM
+  doctor.rs                 # (#45) Integration & wiremock tests for `secondchair doctor` (permissions, symlinks, `try_lock`, corrupt state/config, stale pins, `--skip-versions`, `403` scope hints, budget tiers, secret redaction)
   greptile_cli.rs           # Dedicated `greptile-cli` adapter: inline `--instructions`, `.coderabbit.yaml` exclusion, UTF-16/BOM/control-char/read-cap boundaries, v4.1.0 classification, cascades
   agy_cli.rs                # Dedicated `agy-cli` adapter: `usage --json` preflight, headroom floors, tool permissions, `--instructions` prompt injection, denied-action fail-closed tests
   pr_cli.rs                 # (1B.5) wiremock integration tests for `status --repo`, `dispatch`, `reconcile`, `reset --repo`, and sentinel token redaction

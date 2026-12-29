@@ -62,6 +62,7 @@ Run in any git checkout (no `.secondchair.toml` or GitHub token required):
 secondchair run --dry-run                   # preview readiness; no subprocess or state write
 secondchair run --base main                 # review diff (default --base: origin/HEAD, main, master)
 secondchair status                          # inspect local quota buckets and cooldowns
+secondchair doctor                          # read-only local + repo health check (add --repo for GitHub checks)
 secondchair reset --bucket coderabbit-cli   # clear cooldowns (add --clear-reservations for active ones)
 ```
 
@@ -205,13 +206,14 @@ Global: `--config <PATH>` · `--user-config <PATH>` · `--state-file <PATH>` · 
 | `reconcile` | `--repo <OWNER/REPO> (--pr <NUMBER> \| --sha <SHA> \| --all-pending) [--dry-run]` |
 | `init` | `[--force] [--no-workflow] [--upgrade-workflow [--dry-run]] [--check-workflow] [--action-repo <OWNER/REPO>] [--action-ref <REF>]` |
 | `sync` | `[--check [--fail-on-obsolete]] [--dry-run] [--force [--backup]] [--prune]` |
+| `doctor` | `[--repo <OWNER/REPO> [--pr <NUMBER>]] [--skip-versions]` |
 
 ### Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | Success (incl. `review_skipped`, `AlreadyCompleted`, `Unconfirmed`, `Waiting`, clean `sync --check` / `init --check-workflow`, default CI `dispatch` exhaustion) |
-| `1` | Runtime, I/O, state conflict, `BudgetExceeded`, or symlinked `local-state.json`/`.lock` |
+| `0` | Success (incl. `review_skipped`, `AlreadyCompleted`, `Unconfirmed`, `Waiting`, clean `sync --check` / `init --check-workflow`, clean/warning-only `doctor`, default CI `dispatch` exhaustion) |
+| `1` | Runtime, I/O, state conflict, `BudgetExceeded`, symlinked `local-state.json`/`.lock`, or failing `doctor` checks |
 | `2` | Usage/config error (incl. symlinked `.secondchair.toml`), remote write outside `GITHUB_ACTIONS=true`, or local `GateFailed` |
 | `3` | Overwrite, symlink, unmanaged workflow, or unsafe fork-checkout refusal in `init`, `sync`, or `run --instructions`/`.coderabbit.yaml` |
 | `4` | Drift detected (`sync --check`, incl. `--fail-on-obsolete`, or `init --check-workflow`) |

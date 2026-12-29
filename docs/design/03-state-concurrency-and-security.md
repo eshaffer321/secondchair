@@ -16,6 +16,8 @@ Local CLI state and remote PR routing state are **completely separate schemas an
 | `reconcile --repo <r>` | `--dry-run` only (read-only); otherwise `RemoteWriteRequiresCi` (exit `2`). | `GithubActionsVarStore` (read/write). |
 | `reset --repo <r>` | `RemoteWriteRequiresCi` (exit `2`, run via `workflow_dispatch`). | `GithubActionsVarStore` (read/write). |
 | `init` / `sync` | Repository files only (no state store required). | Repository files only (no state store required). |
+| `doctor` (no `--repo`) | `FileLocalStore` (**read-only**) + repo checks. `--state-backend github_actions_var` rejected (exit `2`). | `FileLocalStore` (**read-only**) + repo checks. |
+| `doctor --repo <r>` | `FileLocalStore` + `GithubActionsVarStore` (**read-only** `GET`) + repo checks. `--state-backend file` rejected (exit `2`). | `FileLocalStore` + `GithubActionsVarStore` (**read-only** `GET`) + repo checks. |
 
 ## 2. Local State (`src/local/state.rs` — M1A)
 

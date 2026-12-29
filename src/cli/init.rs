@@ -45,8 +45,9 @@ use crate::cli::workflow::{
     DEFAULT_ACTION_TAG_COMMENT, DEFAULT_CHECKOUT_ACTION, DEFAULT_CHECKOUT_REF,
     DEFAULT_CHECKOUT_TAG_COMMENT, DEFAULT_WORKFLOW_CRON, ManagedWorkflowState,
     WORKFLOW_TEMPLATE_HEADER, WORKFLOW_TEMPLATE_VERSION, WorkflowLintSeverity, WorkflowTriggerMode,
-    is_commit_sha, lint_messages, lint_workflow_and_config, resolve_preserved_action_uses,
-    resolve_preserved_checkout_uses, scan_workflow, validate_managed_workflow,
+    is_commit_sha, is_valid_action_ref, lint_messages, lint_workflow_and_config,
+    resolve_preserved_action_uses, resolve_preserved_checkout_uses, scan_workflow,
+    validate_managed_workflow,
 };
 use crate::cli::{CliError, load_optional_user_config};
 use crate::clock::{Clock, SystemClock};
@@ -66,7 +67,7 @@ use crate::types::RepoSlug;
 pub const WORKFLOW_RELATIVE_PATH: &str = ".github/workflows/secondchair.yml";
 
 /// Upper bound on an existing file snapshotted for `--force` rollback (1 MiB).
-const MAX_INIT_SNAPSHOT_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_INIT_SNAPSHOT_BYTES: u64 = 1024 * 1024;
 
 /// Default GitHub repository referenced in generated `.github/workflows/secondchair.yml`.
 pub const DEFAULT_ACTION_REPO: &str = "eshaffer321/secondchair";
@@ -143,47 +144,6 @@ pub struct InitArgs {
     /// referenced by `uses:` in the generated workflow (defaults to `v<cli-version>`).
     #[arg(long, value_name = "REF")]
     pub action_ref: Option<String>,
-}
-
-/// Matches `action.yml`'s `sha_re` and `tag_re` contracts so `init` never emits
-/// a ref that `action.yml` refuses at runtime.
-fn is_valid_action_ref(raw: &str) -> bool {
-    if is_commit_sha(raw) {
-        return true;
-    }
-    let Some(rest) = raw.strip_prefix('v') else {
-        return false;
-    };
-    let (core, pre) = match rest.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (rest, None),
-    };
-    let mut parts = core.split('.');
-    let Some(major) = parts.next() else {
-        return false;
-    };
-    let Some(minor) = parts.next() else {
-        return false;
-    };
-    let Some(patch) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some()
-        || [major, minor, patch]
-            .iter()
-            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return false;
-    }
-    match pre {
-        None => true,
-        Some(prerelease) => prerelease.split('.').all(|ident| {
-            !ident.is_empty()
-                && ident
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        }),
-    }
 }
 
 fn validate_optional_action_overrides(

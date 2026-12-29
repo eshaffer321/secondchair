@@ -644,7 +644,10 @@ fn is_trivial_passthrough_value(value: &str) -> bool {
         .any(|trivial| value.eq_ignore_ascii_case(trivial))
 }
 
-fn collect_redaction_needles(profile: &LocalProfileConfig, env: &dyn EnvLookup) -> Vec<String> {
+pub(crate) fn collect_redaction_needles(
+    profile: &LocalProfileConfig,
+    env: &dyn EnvLookup,
+) -> Vec<String> {
     let mut needles = BTreeSet::new();
     if let Some(key) = profile.api_key_env()
         && let Some(value) = env.get(key)
@@ -746,7 +749,11 @@ fn tail_char_boundary(text: &str, max_bytes: usize) -> usize {
 /// spans into one `[REDACTED]` marker (so overlapping secrets leave no
 /// unmatched suffix), never re-scans inserted `[REDACTED]` markers, and keeps
 /// only the UTF-8-safe trailing `max_bytes` bytes in bounded memory.
-fn redact_and_tail_bounded(input: &str, needles: &[String], max_bytes: usize) -> (String, bool) {
+pub(crate) fn redact_and_tail_bounded(
+    input: &str,
+    needles: &[String],
+    max_bytes: usize,
+) -> (String, bool) {
     if input.is_empty() {
         return (String::new(), false);
     }

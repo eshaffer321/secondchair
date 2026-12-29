@@ -404,6 +404,25 @@ impl LocalState {
         changed
     }
 
+    /// Counts active reservations that would be swept as orphaned (past
+    /// `expires_at` / `max_timeout * 2`, or confirmed dead PID on Unix) without
+    /// mutating state.
+    #[must_use]
+    pub(crate) fn count_stale_reservations(
+        &self,
+        now: DateTime<Utc>,
+        max_timeout: Duration,
+    ) -> usize {
+        let now_sec = truncate_seconds(now);
+        let fallback_orphan_ttl = max_timeout
+            .checked_mul(2)
+            .and_then(|d| TimeDelta::from_std(d).ok());
+        self.active_reservations
+            .values()
+            .filter(|res| is_reservation_orphan(res, now_sec, fallback_orphan_ttl))
+            .count()
+    }
+
     /// Sweeps orphaned active reservations that are past their persisted
     /// `expires_at` (`now > expires_at`) — falling back to
     /// `now - created_at > max_timeout * 2` when `expires_at` is absent — or,
@@ -426,20 +445,8 @@ impl LocalState {
         let orphan_ids: Vec<String> = self
             .active_reservations
             .iter()
-            .filter_map(|(id, res)| {
-                let expired = match res.expires_at {
-                    Some(expires_at) => now_sec > truncate_seconds(expires_at),
-                    None => fallback_orphan_ttl.is_some_and(|ttl| {
-                        now_sec.signed_duration_since(truncate_seconds(res.created_at)) > ttl
-                    }),
-                };
-                let dead_pid = res.pid.is_some_and(is_pid_confirmed_dead);
-                if expired || dead_pid {
-                    Some(id.clone())
-                } else {
-                    None
-                }
-            })
+            .filter(|&(_, res)| is_reservation_orphan(res, now_sec, fallback_orphan_ttl))
+            .map(|(id, _)| id.clone())
             .collect();
 
         let mut swept = Vec::with_capacity(orphan_ids.len());
@@ -862,6 +869,26 @@ impl FileLocalStore {
         .map_err(|err| StateError::from_join_error(&err))?
     }
 
+    /// Non-blocking, strictly read-only contention check against `<state>.lock`.
+    ///
+    /// Never creates parent directories or a missing `.lock` file, refuses
+    /// symlinked or non-regular lock paths, and immediately unlocks after a
+    /// successful `File::try_lock()` probe.
+    pub(crate) async fn probe_lock_contention(&self) -> Result<LockProbeOutcome, StateError> {
+        let path = self.path.clone();
+        let lock_path = self.lock_path.clone();
+        let cancelled = Arc::clone(&self.cancelled);
+        tokio::task::spawn_blocking(move || {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(cancelled_error());
+            }
+            let _ = validate_state_path(&path)?;
+            probe_lock_file_nonblocking(&lock_path)
+        })
+        .await
+        .map_err(|err| StateError::from_join_error(&err))?
+    }
+
     /// Step 1 of the unlocked-execution lifecycle: acquires the exclusive
     /// sidecar lock, loads state, sweeps orphans, reserves the first ready
     /// candidate, atomically persists if changed, and releases the lock.
@@ -1046,6 +1073,93 @@ impl TryFrom<RawLocalState> for LocalState {
 }
 
 // --- Filesystem, locking, and OS helpers ---
+
+/// Outcome of a read-only, non-blocking sidecar lock probe (`secondchair doctor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockProbeOutcome {
+    NotCreated,
+    Available,
+    Contended,
+}
+
+fn is_reservation_orphan(
+    res: &LocalReservation,
+    now_sec: DateTime<Utc>,
+    fallback_orphan_ttl: Option<TimeDelta>,
+) -> bool {
+    let expired = match res.expires_at {
+        Some(expires_at) => now_sec > truncate_seconds(expires_at),
+        None => fallback_orphan_ttl.is_some_and(|ttl| {
+            now_sec.signed_duration_since(truncate_seconds(res.created_at)) > ttl
+        }),
+    };
+    let dead_pid = res.pid.is_some_and(is_pid_confirmed_dead);
+    expired || dead_pid
+}
+
+fn probe_lock_file_nonblocking(lock_path: &Path) -> Result<LockProbeOutcome, StateError> {
+    for _ in 0..MAX_OPEN_RETRIES {
+        match fs::symlink_metadata(lock_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StateError::SymlinkRefused {
+                        path: lock_path.to_path_buf(),
+                    });
+                }
+                if !meta.file_type().is_file() {
+                    return Err(StateError::Lock {
+                        path: lock_path.to_path_buf(),
+                        source: io::Error::new(
+                            ErrorKind::InvalidInput,
+                            "lock path is not a regular file",
+                        ),
+                    });
+                }
+                match File::open(lock_path) {
+                    Ok(file) => match verify_opened_regular_file(&file, lock_path)? {
+                        IdentityCheck::Match => match file.try_lock() {
+                            Ok(()) => {
+                                let _ = file.unlock();
+                                return Ok(LockProbeOutcome::Available);
+                            }
+                            Err(std::fs::TryLockError::WouldBlock) => {
+                                return Ok(LockProbeOutcome::Contended);
+                            }
+                            Err(std::fs::TryLockError::Error(source)) => {
+                                return Err(StateError::Lock {
+                                    path: lock_path.to_path_buf(),
+                                    source,
+                                });
+                            }
+                        },
+                        IdentityCheck::Replaced => continue,
+                    },
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(source) => {
+                        return Err(StateError::Lock {
+                            path: lock_path.to_path_buf(),
+                            source,
+                        });
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(LockProbeOutcome::NotCreated);
+            }
+            Err(source) => {
+                return Err(StateError::Lock {
+                    path: lock_path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+
+    Err(StateError::Lock {
+        path: lock_path.to_path_buf(),
+        source: io::Error::other("lock file changed concurrently during probe"),
+    })
+}
 
 fn validate_state_path(path: &Path) -> Result<&Path, StateError> {
     if !is_valid_state_file_name(path) {

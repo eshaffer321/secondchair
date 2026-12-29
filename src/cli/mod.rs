@@ -2,9 +2,10 @@
 //!
 //! Exposes local commands (`run`, `status`, `reset`), remote PR routing
 //! commands (`status --repo`, `dispatch`, `reconcile`, `reset --repo`),
-//! `init`, and `sync` per `docs/design/04-adapters-cli-and-actions.md` (§4),
-//! enforcing the command/backend/CI matrix (`03 §1`).
+//! `init`, `sync`, and `doctor` per `docs/design/04-adapters-cli-and-actions.md`
+//! (§4), enforcing the command/backend/CI matrix (`03 §1`).
 
+pub mod doctor;
 pub mod init;
 pub mod output;
 pub mod workflow;
@@ -22,6 +23,9 @@ use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 use tracing::debug;
 
+use crate::cli::doctor::{
+    DoctorArgs, DoctorReport, doctor_report_error, execute_doctor, write_human_doctor,
+};
 use crate::cli::init::{InitArgs, check_config_not_sync_target, run_init_with_context};
 use crate::cli::output::{
     BucketStatusEntry, InitReport, JsonEnvelope, JsonError, RemoteProviderStatusEntry,
@@ -85,13 +89,13 @@ use crate::types::{BucketId, CommitSha, PrNumber, ProviderKind, ProviderName, Re
 
 const FILE_BACKEND_NAME: &str = "file";
 const GITHUB_VAR_BACKEND_NAME: &str = "github_actions_var";
-const GITHUB_READ_TOKEN_ENV: &str = "GITHUB_TOKEN";
-const GITHUB_WRITE_TOKEN_ENV: &str = "SECONDCHAIR_GITHUB_TOKEN";
+pub(crate) const GITHUB_READ_TOKEN_ENV: &str = "GITHUB_TOKEN";
+pub(crate) const GITHUB_WRITE_TOKEN_ENV: &str = "SECONDCHAIR_GITHUB_TOKEN";
 
 const EXIT_CODES_HELP: &str = "\
 Exit codes:
-  0    Success (including no-op, AlreadyCompleted, Unconfirmed, Waiting, sync --check / init --check-workflow clean, CI dispatch AllExhausted by default)
-  1    Runtime, I/O, state conflict, or BudgetExceeded error
+  0    Success (including no-op, AlreadyCompleted, Unconfirmed, Waiting, sync --check / init --check-workflow clean, doctor clean/warnings-only, CI dispatch AllExhausted by default)
+  1    Runtime, I/O, state conflict, BudgetExceeded, or doctor check failure
   2    Usage/validation error, unsupported backend, remote write outside CI, or local coderabbit-cli --gate failure
   3    Overwrite, symlink, unmanaged workflow, or unsafe fork-checkout refusal (run/init/sync)
   4    Drift detected (sync --check or init --check-workflow)
@@ -209,6 +213,8 @@ pub enum Commands {
     Init(InitArgs),
     /// Compile `.secondchair.toml` into native vendor config files and update `.secondchair/sync.lock`.
     Sync(SyncArgs),
+    /// Run read-only local, repository, and opt-in remote (`--repo`) health checks.
+    Doctor(DoctorArgs),
 }
 
 impl Commands {
@@ -223,6 +229,7 @@ impl Commands {
             Self::Reconcile(_) => "reconcile",
             Self::Init(_) => "init",
             Self::Sync(_) => "sync",
+            Self::Doctor(_) => "doctor",
         }
     }
 }
@@ -559,6 +566,7 @@ pub enum CommandReport {
     Sync(SyncReport),
     SyncDryRun(SyncDryRunReport),
     SyncCheck(SyncCheckReport),
+    Doctor(Box<DoctorReport>),
 }
 
 /// Output bundle returned by [`execute`] before rendering to `stdout`/`stderr`.
@@ -582,6 +590,9 @@ impl CommandExecution {
                 .map_or(exit_code::SUCCESS, |err| err.exit_code),
             CommandReport::ReconcileBatch(report) => {
                 reconcile_batch_error(report).map_or(exit_code::SUCCESS, |err| err.exit_code)
+            }
+            CommandReport::Doctor(report) => {
+                doctor_report_error(report).map_or(exit_code::SUCCESS, |err| err.exit_code)
             }
             CommandReport::Status(_)
             | CommandReport::RemoteStatus(_)
@@ -736,6 +747,17 @@ pub fn render_outcome<WO: Write, WE: Write>(
                         );
                         write_json_envelope(out, &envelope)?;
                     }
+                    CommandReport::Doctor(report) => {
+                        let json_err = doctor_report_error(&report);
+                        let envelope = JsonEnvelope::with_data(
+                            exec.command,
+                            timestamp,
+                            *report,
+                            exec.warnings,
+                            json_err,
+                        );
+                        write_json_envelope(out, &envelope)?;
+                    }
                 }
             } else {
                 match exec.report {
@@ -788,6 +810,9 @@ pub fn render_outcome<WO: Write, WE: Write>(
                     CommandReport::SyncCheck(report) => {
                         emit_human_warnings(err, &exec.warnings, cli.quiet)?;
                         write_human_sync_check(out, &report)?;
+                    }
+                    CommandReport::Doctor(report) => {
+                        write_human_doctor(out, &report)?;
                     }
                 }
             }
@@ -868,7 +893,8 @@ where
             || (matches!(bytes, b"--repo" | b"--pr" | b"--event-action")
                 && command == Some("dispatch"))
             || (matches!(bytes, b"--repo" | b"--pr" | b"--sha") && command == Some("reconcile"))
-            || (matches!(bytes, b"--action-repo" | b"--action-ref") && command == Some("init"));
+            || (matches!(bytes, b"--action-repo" | b"--action-ref") && command == Some("init"))
+            || (matches!(bytes, b"--repo" | b"--pr") && command == Some("doctor"));
         if takes_value {
             skip_next = true;
             continue;
@@ -883,6 +909,7 @@ where
                 b"reconcile" => Some("reconcile"),
                 b"init" => Some("init"),
                 b"sync" => Some("sync"),
+                b"doctor" => Some("doctor"),
                 _ => None,
             };
         }
@@ -931,6 +958,24 @@ pub fn check_backend_and_ci(
             }
         }
         Commands::Init(_) | Commands::Sync(_) => {}
+        Commands::Doctor(args) if args.repo.is_none() => {
+            if backend == StateBackendArg::GithubActionsVar {
+                return Err(ValidationError::UnsupportedBackendForCommand {
+                    command: "doctor",
+                    backend: backend.as_str(),
+                    detail: "local `doctor` requires file state (`auto` or `file`); pass `--repo <owner/repo>` to include remote GitHub Actions variable checks",
+                });
+            }
+        }
+        Commands::Doctor(_) => {
+            if backend == StateBackendArg::File {
+                return Err(ValidationError::UnsupportedBackendForCommand {
+                    command: "doctor",
+                    backend: backend.as_str(),
+                    detail: "`doctor --repo` checks GitHub Actions variable state (`auto` or `github_actions_var`)",
+                });
+            }
+        }
         Commands::Reset(args) if args.repo.is_none() => {
             if backend == StateBackendArg::GithubActionsVar {
                 return Err(ValidationError::UnsupportedBackendForCommand {
@@ -999,10 +1044,10 @@ pub fn check_backend_and_ci(
     Ok(())
 }
 
-struct ResolvedPathFlags {
-    config: Option<PathBuf>,
-    user_config: Option<PathBuf>,
-    state_file: Option<PathBuf>,
+pub(crate) struct ResolvedPathFlags {
+    pub(crate) config: Option<PathBuf>,
+    pub(crate) user_config: Option<PathBuf>,
+    pub(crate) state_file: Option<PathBuf>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1173,6 +1218,19 @@ async fn execute_inner(
         }
         Commands::Init(args) => execute_init(&paths, args, cwd, env.as_ref(), clock.as_ref()).await,
         Commands::Sync(args) => execute_sync(&paths, args, cwd, env.as_ref(), clock.as_ref()).await,
+        Commands::Doctor(args) => {
+            execute_doctor(
+                &paths,
+                args,
+                cwd,
+                env,
+                clock,
+                cancelled,
+                #[cfg(any(test, feature = "test-support"))]
+                overrides,
+            )
+            .await
+        }
     }
 }
 
@@ -2188,7 +2246,7 @@ fn load_optional_repo_config(
     }
 }
 
-fn build_remote_github_config(
+pub(crate) fn build_remote_github_config(
     repo_cfg: Option<&RepoConfig>,
     clock: Arc<dyn Clock>,
     #[cfg(any(test, feature = "test-support"))] overrides: Option<&TestEndpointOverrides>,
@@ -2263,7 +2321,10 @@ fn build_remote_runtime_and_store(
     Ok((store, rt))
 }
 
-fn read_github_token(env: &dyn EnvLookup, var_name: &'static str) -> Result<String, CliError> {
+pub(crate) fn read_github_token(
+    env: &dyn EnvLookup,
+    var_name: &'static str,
+) -> Result<String, CliError> {
     let Some(value) = env.get(var_name) else {
         return Err(CliError::MissingAuthToken { env_var: var_name });
     };
@@ -2482,7 +2543,7 @@ pub(crate) fn load_optional_user_config(
     }
 }
 
-fn resolve_state_file_path(
+pub(crate) fn resolve_state_file_path(
     cli_override: Option<&Path>,
     user_cfg_override: Option<&Path>,
     env: &dyn EnvLookup,

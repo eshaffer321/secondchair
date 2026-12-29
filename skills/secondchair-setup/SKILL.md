@@ -30,9 +30,11 @@ Walk the user through setup step by step. Run `secondchair <cmd> --help` if unsu
      ```
 4. **Verify:**
    ```bash
+   secondchair doctor --json
    secondchair run --dry-run --json
    secondchair status --json
    ```
+   `doctor` is strictly read-only (use `--skip-versions` to avoid spawning CLI `--version` probes; add `--repo <owner/repo> [--pr <N>]` once GitHub tokens are exported to verify `Pull requests: read`, `Checks: read`, `Actions variables`, and `SECONDCHAIR_STATE` budget tier).
 
 ## 2. Repo Setup (once per repository, optional for local-only use)
 
