@@ -341,19 +341,19 @@ impl GreptileCliAdapter {
                     };
                 }
 
-                if matches_billing_exhausted(&lower) {
-                    return LocalOutcome::RateLimited {
-                        retry_after: None,
-                        scope: LimitScope::BillingCycle,
-                        reason: "greptile-cli credits or quota exhausted".to_owned(),
-                    };
-                }
-
                 if matches_config_or_auth_error(&lower) {
                     return LocalOutcome::FailedConfig {
                         reason:
                             "greptile-cli authentication, billing, or repository configuration error"
                                 .to_owned(),
+                    };
+                }
+
+                if matches_billing_exhausted(&lower) {
+                    return LocalOutcome::RateLimited {
+                        retry_after: None,
+                        scope: LimitScope::BillingCycle,
+                        reason: "greptile-cli credits or quota exhausted".to_owned(),
                     };
                 }
 
@@ -506,10 +506,10 @@ fn matches_billing_exhausted(lower: &str) -> bool {
         "your organization has insufficient credits for this review",
         "monthly flex usage limit",
         "your trial review limit",
-        "billing required",
         "add credits in billing settings",
     ];
     TEMPLATES.iter().any(|tpl| lower.contains(tpl))
+        || (lower.contains("billing required") && lower.contains("credit"))
         || (lower.contains("you've used all ") && lower.contains(" trial review"))
 }
 

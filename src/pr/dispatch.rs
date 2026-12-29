@@ -827,13 +827,14 @@ async fn persist_exhausted_notified_if_retained(
 /// Returns `true` when at least one provider failed with non-billing
 /// `auth_rejected` and every other skipped provider was either `Disabled` or
 /// unavailable for the rest of its billing cycle (`BillingCycleExhausted`,
-/// `ConfigError { billing_inactive: true }`, or `BillingCycle` `QuotaDenied`)
-/// (`04 §4`, `05 §2` fork 15).
+/// `MonthlyCapExceeded`, `ConfigError { billing_inactive: true }`, or
+/// `BillingCycle` `QuotaDenied`) (`04 §4`, `05 §2` fork 15).
 ///
-/// WHY: When the only other enabled provider(s) are already billing-exhausted,
-/// silently exiting `0` (`AllExhausted`) masks a broken `SECONDCHAIR_GITHUB_TOKEN`
-/// or vendor API key across every subsequent PR, while temporary rate-limit
-/// cooldowns (`Cooldown`) and prior attempts (`AlreadyAttempted`, including
+/// WHY: When the only other enabled provider(s) are already billing-exhausted
+/// for the month, silently exiting `0` (`AllExhausted`) masks a broken
+/// `SECONDCHAIR_GITHUB_TOKEN` or vendor API key across every subsequent PR,
+/// while temporary rolling-window skips (`Cooldown`, `HourlyCapExceeded`,
+/// `Rolling7dCapExceeded`) and prior attempts (`AlreadyAttempted`, including
 /// `reconcile` cascades) still stay `AllExhausted`.
 fn is_all_auth_failed(skipped: &[SkippedProvider]) -> bool {
     let mut saw_auth_failure = false;
@@ -841,6 +842,7 @@ fn is_all_auth_failed(skipped: &[SkippedProvider]) -> bool {
         match &entry.reason {
             PrSkipReason::Disabled
             | PrSkipReason::BillingCycleExhausted { .. }
+            | PrSkipReason::MonthlyCapExceeded { .. }
             | PrSkipReason::Rejected {
                 disposition:
                     AttemptDisposition::ConfigError {

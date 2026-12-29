@@ -5867,4 +5867,82 @@ async fn dispatch_returns_auth_failed_when_non_billing_exhausted_providers_all_f
     .await
     .unwrap();
     assert!(matches!(rep5, DispatchReport::AllExhausted { .. }));
+
+    // 6. MonthlyCapExceeded + auth_rejected -> AuthFailed (exit 5), while
+    //    HourlyCapExceeded + auth_rejected stays AllExhausted.
+    for (is_monthly, pr_num) in [(true, 1689u64), (false, 1690u64)] {
+        let srv = MockServer::start().await;
+        let mut s = PrState::empty_for_repo(REPO_ID, t0);
+        s.revision = 1;
+        let mut gp_state = PrProviderState::default();
+        if is_monthly {
+            gp_state.monthly_window_start =
+                Some(Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap());
+            gp_state.monthly_count = 1;
+        } else {
+            gp_state
+                .dispatch_timestamps
+                .push(t0 - TimeDelta::minutes(5));
+        }
+        s.providers.insert(pname("greptile"), gp_state);
+        VarBackend::new(Some(&s)).mount(&srv).await;
+        mount_open_pr(&srv, pr_num, &head, "octocat").await;
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/repos/acme/secondchair/issues/{pr_num}/comments"
+            )))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let mut gp_pol = policy("greptile", ProviderKind::Greptile, TriggerMode::Api);
+        if is_monthly {
+            gp_pol.limits.monthly_cap = Some(std::num::NonZeroU32::new(1).unwrap());
+        } else {
+            gp_pol.limits.hourly_cap = Some(std::num::NonZeroU32::new(1).unwrap());
+        }
+        let gp_stub = Arc::new(StubAdapter::new(
+            "greptile",
+            ProviderKind::Greptile,
+            TriggerMode::Api,
+            no_req.clone(),
+        ));
+        let cfg = PrEngineConfig::new(
+            PrEngineRoutingConfig {
+                comment_marker_idempotency: false,
+                ..Default::default()
+            },
+            PrDispatchTriggerConfig::default(),
+            CompactionConfig::default(),
+            vec![
+                coderabbit_provider("coderabbit"),
+                ConfiguredPrProvider::new(gp_pol, Arc::clone(&gp_stub) as _).unwrap(),
+            ],
+        )
+        .unwrap();
+        let (rt, store) = build_harness(&srv.uri(), &clock);
+        let res = dispatch_pr(
+            &repo(),
+            pr(pr_num),
+            &cfg,
+            &store,
+            &rt,
+            &clock,
+            DispatchOptions::default(),
+        )
+        .await;
+        assert_eq!(gp_stub.triggers(), 0);
+        if is_monthly {
+            assert!(
+                matches!(res, Err(EngineError::AuthFailed)),
+                "MonthlyCapExceeded + auth_rejected must return AuthFailed"
+            );
+        } else {
+            assert!(
+                matches!(res, Ok(DispatchReport::AllExhausted { .. })),
+                "HourlyCapExceeded + auth_rejected must stay AllExhausted"
+            );
+        }
+    }
 }

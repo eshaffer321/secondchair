@@ -839,6 +839,51 @@ async fn billing_required_fixture_sets_billing_cycle_cooldown_and_skips_repeat_r
         }
     ));
 
+    // Negative cases: `Billing required:` prefixing plan/access/pause errors must stay
+    // FailedConfig (never shadowed into a month-long BillingCycle cooldown), and generic
+    // non-credit `Billing required:` must not install a BillingCycle cooldown.
+    for (idx, msg) in [
+        "error: Billing required: CLI reviews require a paid plan.",
+        "error: Billing required: Reviews are paused because billing access is restricted.",
+        "error: Billing required: The free plan includes PR reviews only.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let script = write_script(
+            dir.path(),
+            &format!("gp-billing-cfg-{idx}"),
+            &format!("echo \"{msg}\" >&2\nexit 1"),
+        );
+        let adapter = GreptileCliAdapter::new(
+            pid.clone(),
+            greptile_profile("greptile-cli", vec![script]),
+            clock.clone(),
+        );
+        assert!(
+            matches!(
+                adapter.run(&rt, Duration::from_secs(10)).await,
+                LocalOutcome::FailedConfig { .. }
+            ),
+            "msg={msg}"
+        );
+    }
+
+    let generic_billing_script = write_script(
+        dir.path(),
+        "gp-billing-generic",
+        "echo 'error: Billing required: Update payment method.' >&2\nexit 1",
+    );
+    let generic_adapter = GreptileCliAdapter::new(
+        pid.clone(),
+        greptile_profile("greptile-cli", vec![generic_billing_script]),
+        clock.clone(),
+    );
+    assert!(matches!(
+        generic_adapter.run(&rt, Duration::from_secs(10)).await,
+        LocalOutcome::FailedTransient { .. }
+    ));
+
     // End-to-end two-run cascade:
     // Run 1: greptile-cli hits billing_required fixture -> cascades to fallback & sets
     //        BillingCycleExhausted until 2027-01-01T00:00:00Z (reset_day = 1).
