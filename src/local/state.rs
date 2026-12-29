@@ -1120,7 +1120,14 @@ fn probe_lock_file_nonblocking(lock_path: &Path) -> Result<LockProbeOutcome, Sta
                 // to read-only only if the file itself denies write access.
                 let opened = match OpenOptions::new().read(true).write(true).open(lock_path) {
                     Ok(file) => Ok(file),
-                    Err(err) if err.kind() == ErrorKind::PermissionDenied => File::open(lock_path),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                        ) =>
+                    {
+                        File::open(lock_path)
+                    }
                     Err(err) => Err(err),
                 };
                 match opened {

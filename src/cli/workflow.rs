@@ -258,7 +258,7 @@ pub fn is_commit_sha(raw: &str) -> bool {
 
 /// Parsed `vX.Y.Z[-prerelease]` tag supporting SemVer 2.0.0 comparison without
 /// external crates.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct SemVerTag {
     pub(crate) major: u64,
     pub(crate) minor: u64,
@@ -266,6 +266,14 @@ pub(crate) struct SemVerTag {
     pub(crate) prerelease: Option<String>,
     pub(crate) raw: String,
 }
+
+impl PartialEq for SemVerTag {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for SemVerTag {}
 
 impl Ord for SemVerTag {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {

@@ -45,7 +45,7 @@ use crate::cli::workflow::{
     DEFAULT_CHECKOUT_ACTION, LEGACY_PLACEHOLDER_ACTION_REPO, ScannedUses, ScannedWorkflow,
     WORKFLOW_TEMPLATE_VERSION, WorkflowLintFinding, WorkflowLintSeverity, WorkflowTriggerMode,
     extract_semver_tag_from_comment, is_checkout_action, is_safe_checkout_ref, is_valid_action_ref,
-    lint_messages, lint_workflow_and_config, lint_workflow_fork_checkout, parse_semver_tag,
+    lint_workflow_and_config, lint_workflow_fork_checkout, parse_semver_tag,
     resolve_preserved_action_uses, resolve_preserved_checkout_uses, scan_workflow,
     validate_managed_workflow,
 };
@@ -590,7 +590,9 @@ pub(crate) async fn execute_doctor(
         push_warning(w);
     }
     for check in workflow_checks {
-        if check.status == DoctorStatus::Warn {
+        // `repo.workflow_pins` already emits its individual pin warnings via
+        // `workflow_warnings`; skip duplicating the concatenated `"; "` summary.
+        if check.status == DoctorStatus::Warn && check.id != "repo.workflow_pins" {
             push_warning(check.message.clone());
         }
         checks.push(check);
@@ -1386,6 +1388,19 @@ async fn inspect_local_state(
                     message: format!("local state `{path_display}` not yet created"),
                     hint: None,
                 }
+            } else if broad_perms && stale_res > 0 {
+                let mode = mode_octal.as_deref().unwrap_or("broad");
+                DoctorCheck {
+                    id: "local.state_file",
+                    section: DoctorSection::Local,
+                    status: DoctorStatus::Warn,
+                    message: format!(
+                        "local state `{path_display}` has permissions `{mode}` (tighten to `0600`) and {stale_res} stale reservation(s) ({active_res} active, {buckets} bucket(s))"
+                    ),
+                    hint: Some(format!(
+                        "run `chmod 600 {path_display}`; stale reservations sweep automatically on next `secondchair run`, or run `secondchair reset --clear-reservations`"
+                    )),
+                }
             } else if broad_perms {
                 let mode = mode_octal.as_deref().unwrap_or("broad");
                 DoctorCheck {
@@ -2111,7 +2126,11 @@ fn inspect_workflow(
         Some(cfg) => lint_workflow_and_config(&scanned, cfg),
         None => lint_workflow_fork_checkout(&scanned).into_iter().collect(),
     };
-    let mut warnings = lint_messages(&lint);
+    let mut warnings: Vec<String> = lint
+        .iter()
+        .filter(|f| f.severity == WorkflowLintSeverity::Warning)
+        .map(|f| f.message.clone())
+        .collect();
     let mut checks = Vec::with_capacity(3);
 
     // 1. Fork-safety lint check (Non-Goal #8 errors fail; mismatches warn).
@@ -2410,22 +2429,26 @@ fn inspect_workflow(
                 check,
             )
         }
-        None => (
-            None,
-            None,
-            false,
-            None,
-            false,
-            DoctorCheck {
-                id: "repo.workflow_pins",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Warn,
-                message: format!(
-                    "could not locate a `secondchair` action `uses:` step in `{WORKFLOW_RELATIVE_PATH}`"
-                ),
-                hint: None,
-            },
-        ),
+        None => {
+            let msg = format!(
+                "could not locate a `secondchair` action `uses:` step in `{WORKFLOW_RELATIVE_PATH}`"
+            );
+            warnings.push(msg.clone());
+            (
+                None,
+                None,
+                false,
+                None,
+                false,
+                DoctorCheck {
+                    id: "repo.workflow_pins",
+                    section: DoctorSection::Repo,
+                    status: DoctorStatus::Warn,
+                    message: msg,
+                    hint: None,
+                },
+            )
+        }
     };
     checks.push(pin_check);
 
@@ -3436,6 +3459,12 @@ mod tests {
             extract_semver_tag_from_comment("pin to full commit SHA in production"),
             None
         );
+
+        // `Eq` and `Ord` consistency (even with leading zeros in numeric parts).
+        let leading_zero = parse_semver_tag("v01.0.0-01").unwrap();
+        let canonical = parse_semver_tag("v1.0.0-1").unwrap();
+        assert_eq!(leading_zero.cmp(&canonical), std::cmp::Ordering::Equal);
+        assert_eq!(leading_zero, canonical);
     }
 
     #[test]

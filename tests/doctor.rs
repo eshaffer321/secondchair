@@ -782,6 +782,17 @@ enabled = true
             .unwrap()
             .contains("v0.2.0")
     );
+    // Top-level JSON `warnings` should emit each pin issue individually without a
+    // duplicate concatenated `"; "` summary string.
+    assert!(
+        !json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("; replace `")),
+        "duplicate concatenated pin warning in JSON warnings: {:#}",
+        json["warnings"]
+    );
 
     // Also verify SHA-pinned workflow annotated with `# v0.2.0` detects staleness.
     let sha_stale_wf = render_workflow(&parsed_repo)
@@ -858,6 +869,16 @@ enabled = true
     assert_eq!(
         json["data"]["repo"]["workflow"]["lint"][0]["kind"],
         "pull_request_target_checks_out_pr_head"
+    );
+    // Error-severity fork-checkout lint must NOT appear in top-level JSON `warnings`.
+    assert!(
+        !json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("UNSAFE FORK CHECKOUT")),
+        "error lint leaked into top-level warnings: {:#}",
+        json["warnings"]
     );
 }
 
