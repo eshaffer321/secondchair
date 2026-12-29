@@ -15,12 +15,17 @@
 //! `DEFAULT_CUBIC_CHECK_NAME` (`"cubic · AI code reviewer"`), the normal
 //! `completed`/`success` check run (`"AI review completed"`), and the
 //! `COMMENTED` pull-request review payload (`tests/fixtures/cubic/`).
-//! The anchored rate-limit / benign-noop prefixes below remain `UNVERIFIED`
-//! pending live `M0.8` rate-limit and benign-noop fixtures. All provisional
-//! quota templates currently emit [`LimitScope::RollingWindow`] with reason
-//! `"review_rate_limited"` to avoid risking a multi-week false
-//! [`LimitScope::BillingCycle`] lockout before exact monthly-limit wording is
-//! captured in `M0.8`.
+//! Live PR #84 (`0a12cfa`) and PR #85 (`3aac7a9`) verified that cubic declines
+//! manual mentions when the trial review limit is reached with zero check runs
+//! and a single `issue_comment` quoting the trigger comment followed by
+//! `@<handle> cubic can't start this review because you've reached your trial's
+//! review limit.` (`tests/fixtures/cubic/pr84_0a12cfa_issue_comments.json`).
+//! Because that payload has no reset timestamp and offers an immediate upgrade
+//! link, this adapter emits [`LimitScope::RollingWindow`] with
+//! `retry_after: None` (fallback cooldown) and allowlisted reason
+//! `"review_rate_limited"` rather than a multi-week [`LimitScope::BillingCycle`]
+//! lockout. Other paid/rolling rate-limit and benign-noop prefixes below remain
+//! `UNVERIFIED` pending live `M0.8` fixtures.
 
 use std::fmt;
 
@@ -32,13 +37,13 @@ use crate::pr::probe_helpers::{
     RankedSignal, SignalSource, comment_signal_timestamp, issue_comment_matched_first_line,
     matches_issue_comment, matches_pull_review, review_signal_timestamp, select_winning_verdict,
 };
-use crate::pr::state::PendingReceipt;
+use crate::pr::state::{MAX_AUTHOR_LEN, PendingReceipt};
 use crate::pr::{
     AttemptDisposition, EvidenceRequirements, PrAdapter, PrDispatchContext, PrEvidence, PrRuntime,
     ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, remaining_retry_after,
     trigger_mention_comment, validate_single_line_field,
 };
-use crate::types::{ProviderKind, ProviderName, TriggerMode};
+use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
 
 /// Default cubic manual-review mention command (`02 §4`, `04 §3.3`).
 pub const DEFAULT_CUBIC_MENTION_COMMAND: &str = "@cubic-dev-ai review this PR";
@@ -88,6 +93,92 @@ const PROVISIONAL_RATE_LIMIT_COMMENT_PREFIXES: &[&str] = &[
     "Quota exceeded",
     "Too many reviews",
 ];
+
+/// Verified anchored reply sentence emitted by `cubic-dev-ai[bot]` when the
+/// account's trial review limit is reached (PR #84 `0a12cfa`, PR #85 `3aac7a9`, `M0.8`).
+const CUBIC_TRIAL_REVIEW_LIMIT_PREFIX: &str =
+    "cubic can't start this review because you've reached your trial's review limit.";
+
+/// Returns the first non-empty reply line after at most one contiguous leading
+/// Markdown blockquote block (`>...`) and surrounding blank lines.
+///
+/// Never scans past normal (non-blockquote) prose, and rejects disconnected
+/// leading blockquote blocks separated by blank lines so review prose echoing a
+/// quota phrase later in the comment cannot spoof a cooldown.
+fn first_reply_line_after_leading_blockquote(text: &str) -> Option<&str> {
+    let mut saw_blockquote = false;
+    let mut saw_blank_after_blockquote = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if saw_blockquote {
+                saw_blank_after_blockquote = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with('>') {
+            if saw_blank_after_blockquote {
+                return None;
+            }
+            saw_blockquote = true;
+            continue;
+        }
+        return Some(trimmed);
+    }
+    None
+}
+
+/// Validates a GitHub user, EMU, or `[bot]` handle (`1..=MAX_AUTHOR_LEN` ASCII
+/// bytes; base handle begins and ends with ASCII alphanumeric and contains only
+/// ASCII alphanumerics, `-`, or `_`).
+fn is_valid_github_handle(handle: &str) -> bool {
+    let base = handle.strip_suffix("[bot]").unwrap_or(handle);
+    let bytes = base.as_bytes();
+    if bytes.is_empty() || handle.len() > MAX_AUTHOR_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Strips a single leading `@<github-handle> ` mention prefix from `line`.
+fn strip_leading_github_mention(line: &str) -> Option<&str> {
+    let after_at = line.strip_prefix('@')?;
+    let (handle, rest) = after_at.split_once(' ')?;
+    if !is_valid_github_handle(handle) {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Linear, regex-free ASCII matcher for cubic's verified trial-review-limit
+/// reply comment (`PR #84`, `PR #85`, `M0.8`): optional single contiguous
+/// leading blockquote followed by `@<github-handle> cubic can't start this
+/// review because you've reached your trial's review limit.` on the first
+/// reply line.
+fn matches_trial_review_limit_comment(body: &str) -> bool {
+    let Some(line) = first_reply_line_after_leading_blockquote(body) else {
+        return false;
+    };
+    let Some(rest) = strip_leading_github_mention(line) else {
+        return false;
+    };
+    let prefix = CUBIC_TRIAL_REVIEW_LIMIT_PREFIX;
+    let Some(head) = rest.get(..prefix.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    rest.as_bytes()
+        .get(prefix.len())
+        .is_none_or(u8::is_ascii_whitespace)
+}
 
 /// Struct-driven configuration for [`CubicAdapter`] (`02 §4`, `04 §3.3`).
 ///
@@ -252,6 +343,24 @@ impl PrAdapter for CubicAdapter {
                             "review_rate_limited",
                         )),
                     });
+                } else if matches_trial_review_limit_comment(&comment.body) {
+                    // WHY: Cubic's trial-limit reply carries no reset timestamp and links
+                    // directly to billing upgrade, so we emit `RollingWindow` with fallback
+                    // cooldown (`retry_after: None`) instead of a multi-week `BillingCycle`
+                    // lockout. Reusing the allowlisted `"review_rate_limited"` reason (matching
+                    // CodeRabbit PR #17) preserves `SECONDCHAIR_STATE` readability for older
+                    // pinned binaries.
+                    let comment_ts = comment_signal_timestamp(comment);
+                    signals.push(RankedSignal {
+                        source: SignalSource::IssueComment,
+                        id: comment.id,
+                        timestamp: Some(comment_ts),
+                        verdict: ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                            retry_after: None,
+                            scope: LimitScope::RollingWindow,
+                            reason: "review_rate_limited".to_owned(),
+                        }),
+                    });
                 }
             }
         }
@@ -298,7 +407,7 @@ mod tests {
     };
     use crate::pr::state::format_attempt_id;
     use crate::pr::{PagedResult, RemotePollState};
-    use crate::types::{AttemptStatus, CommitSha, LimitScope, PrNumber, RepoSlug};
+    use crate::types::{AttemptStatus, CommitSha, PrNumber, RepoSlug};
 
     fn utc(h: u32, m: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 18, h, m, s).unwrap()
@@ -1012,5 +1121,145 @@ mod tests {
                 billable_credits: None,
             })
         );
+    }
+
+    #[test]
+    fn trial_review_limit_matcher_handles_valid_replies_and_rejects_malformed_or_prose() {
+        let valid_cases = [
+            // Exact live PR #84 / PR #85 reply structure.
+            "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=0a12cfa697c3a5cceee3cd3265f000481c995740 attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit. Trial plans have lower review limits than paid plans.",
+            // CRLF line endings and leading blank line.
+            "\r\n> @cubic-dev-ai review this PR\r\n>\r\n> <!-- secondchair:v1 provider=cubic sha=0a12cfa697c3a5cceee3cd3265f000481c995740 attempt=1 -->\r\n\r\n@alice-dev cubic can't start this review because you've reached your trial's review limit.\r\n",
+            // Direct reply without leading blockquote; EMU & bot handles; exact EOL; case-insensitive.
+            "@alice_corp cubic can't start this review because you've reached your trial's review limit.",
+            "@secondchair[bot] Cubic can't start this review because you've reached your trial's review limit. Upgrade now.",
+            "@a cubic can't start this review because you've reached your trial's review limit.",
+        ];
+        for body in valid_cases {
+            assert!(
+                matches_trial_review_limit_comment(body),
+                "expected match for:\n{body}"
+            );
+        }
+
+        let long_handle = format!("@{} {CUBIC_TRIAL_REVIEW_LIMIT_PREFIX}", "a".repeat(129));
+        let invalid_cases = [
+            // Normal PR #68 acknowledgement reply.
+            "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=4d4ca8e54d98f53baffd8a3d5e7d1f7bcfb8e11c attempt=1 -->\n\n@octocat I have started the AI code review. It will take a few minutes to complete.",
+            // Embedded in normal review prose after non-blockquote content.
+            "Review summary: looks good.\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
+            // Non-blockquote prose before blockquote.
+            "Summary\n> @cubic-dev-ai review this PR\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
+            // Non-blockquote line between blockquote and trial-limit line.
+            "> @cubic-dev-ai review this PR\n\nNote:\n@octocat cubic can't start this review because you've reached your trial's review limit.",
+            // Only quoted content (echoed inside blockquote).
+            "> @octocat cubic can't start this review because you've reached your trial's review limit.",
+            // Disconnected second blockquote block separated by blank line.
+            "> quote 1\n\n> quote 2\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
+            // Missing `@<handle> ` prefix or malformed handle / extra tokens / double spaces.
+            "> @cubic-dev-ai review this PR\n\ncubic can't start this review because you've reached your trial's review limit.",
+            "@ cubic can't start this review because you've reached your trial's review limit.",
+            "@@octocat cubic can't start this review because you've reached your trial's review limit.",
+            "@octocat  cubic can't start this review because you've reached your trial's review limit.",
+            "@-octocat cubic can't start this review because you've reached your trial's review limit.",
+            "@octocat- cubic can't start this review because you've reached your trial's review limit.",
+            "@<user> cubic can't start this review because you've reached your trial's review limit.",
+            "@octocat, cubic can't start this review because you've reached your trial's review limit.",
+            "@foo[bot][bot] cubic can't start this review because you've reached your trial's review limit.",
+            "@octocat @other cubic can't start this review because you've reached your trial's review limit.",
+            "Note: @octocat cubic can't start this review because you've reached your trial's review limit.",
+            // Trailing non-whitespace attached to period.
+            "@octocat cubic can't start this review because you've reached your trial's review limit.extra",
+            // Empty / whitespace only.
+            "",
+            "   \n\n",
+            &long_handle,
+        ];
+        for body in invalid_cases {
+            assert!(
+                !matches_trial_review_limit_comment(body),
+                "expected rejection for:\n{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_trial_review_limit_enforces_authenticity_time_trigger_id_and_ignores_prose_durations()
+    {
+        let adapter = CubicAdapter::with_defaults(pname("cubic"));
+        let t0 = utc(12, 0, 0);
+        let t1 = utc(12, 0, 5);
+        let receipt = sample_receipt(t0);
+        let trial_body = "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit. Retry in 24 hours.";
+
+        // Valid bot comment at t1: emits RollingWindow QuotaDenied with retry_after = None
+        // (ignores any duration prose in trailing sentences).
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(GhIssueComment {
+                id: 301,
+                body: trial_body.to_owned(),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(bot_actor(DEFAULT_CUBIC_BOT_LOGIN)),
+                performed_via_github_app: None,
+            });
+        assert_eq!(
+            adapter.probe(&receipt, &ev),
+            ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                retry_after: None,
+                scope: LimitScope::RollingWindow,
+                reason: "review_rate_limited".to_owned(),
+            })
+        );
+
+        // Human user (not Bot), wrong bot login, pre-dispatch created_at (even if updated later),
+        // and trigger_comment_id match must all stay Waiting.
+        let rejected_comments = [
+            GhIssueComment {
+                id: 302,
+                body: trial_body.to_owned(),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(GhActor {
+                    id: 9,
+                    login: DEFAULT_CUBIC_BOT_LOGIN.to_owned(),
+                    user_type: "User".to_owned(),
+                }),
+                performed_via_github_app: None,
+            },
+            GhIssueComment {
+                id: 303,
+                body: trial_body.to_owned(),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(bot_actor("other-bot[bot]")),
+                performed_via_github_app: None,
+            },
+            GhIssueComment {
+                id: 304,
+                body: trial_body.to_owned(),
+                created_at: utc(11, 59, 59),
+                updated_at: t1,
+                user: Some(bot_actor(DEFAULT_CUBIC_BOT_LOGIN)),
+                performed_via_github_app: None,
+            },
+            GhIssueComment {
+                id: 100, // equals receipt.trigger_comment_id
+                body: trial_body.to_owned(),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(bot_actor(DEFAULT_CUBIC_BOT_LOGIN)),
+                performed_via_github_app: None,
+            },
+        ];
+        for comment in rejected_comments {
+            let mut ev_bad = empty_evidence(receipt.sha.clone(), t1);
+            ev_bad.issue_comments.as_mut().unwrap().items.push(comment);
+            assert_eq!(adapter.probe(&receipt, &ev_bad), ProbeVerdict::Waiting);
+        }
     }
 }

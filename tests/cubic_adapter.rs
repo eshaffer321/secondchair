@@ -1,9 +1,10 @@
 //! Integration tests for Slice 2.1:
 //! - `cubic` comment-only PR adapter (`src/pr/cubic.rs`) using `wiremock`
 //! - Sanitized PR #67 `M0.8` check-run (`"cubic · AI code reviewer"`) and
-//!   `COMMENTED` pull-review fixture replays alongside provisional/synthetic
-//!   rate-limit and benign-noop payloads (remaining `M0.8` calibration tracked
-//!   in `docs/design/05-adrs-and-open-questions.md` §3)
+//!   `COMMENTED` pull-review fixture replays, sanitized PR #84 `M0.8` quoted
+//!   trial-review-limit issue-comment fixture replay, alongside provisional/synthetic
+//!   paid/rolling rate-limit and benign-noop payloads (remaining `M0.8` calibration
+//!   tracked in `docs/design/05-adrs-and-open-questions.md` §3)
 //! - Declared evidence fetching (`issue_comments`, `pull_reviews`, `check_runs`
 //!   with `check_name_filter`, never `commit_statuses` or `remote_poll`)
 //! - Trigger comment + marker formatting, `dispatched_at_override`, and
@@ -42,8 +43,8 @@ use secondchair::pr::{
     PrRuntime, ProbeVerdict, ReconcileSettlement, TriggerResult,
 };
 use secondchair::types::{
-    AttemptStatus, CommitSha, LimitScope, PrNumber, ProviderKind, ProviderName, RepoSlug,
-    TriggerMode,
+    AttemptStatus, CommitSha, CooldownKind, LimitScope, PrNumber, ProviderKind, ProviderName,
+    RepoSlug, TriggerMode,
 };
 
 const READ_TOKEN: &str = "ghs_sentinel_read_token_2_1_a1b2c3d4";
@@ -1436,4 +1437,349 @@ enabled = true
         assert!(report.cascade.is_none());
         assert!(vars.state().unwrap().pending_dispatches.is_empty());
     }
+}
+
+#[test]
+fn cubic_probe_classifies_pr84_trial_review_limit_fixture_and_rejects_non_reply_prose() {
+    const PR84_COMMENTS_FIXTURE: &str =
+        include_str!("fixtures/cubic/pr84_0a12cfa_issue_comments.json");
+
+    let head: CommitSha = "0a12cfa697c3a5cceee3cd3265f000481c995740".parse().unwrap();
+    let comments: Vec<secondchair::github::GhIssueComment> =
+        serde_json::from_str(PR84_COMMENTS_FIXTURE).unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(
+        comments[0].user.as_ref().map(|u| u.login.as_str()),
+        Some(DEFAULT_CUBIC_BOT_LOGIN)
+    );
+
+    let dispatched_at = Utc.with_ymd_and_hms(2026, 12, 29, 15, 16, 41).unwrap();
+    let captured_at = Utc.with_ymd_and_hms(2026, 12, 29, 15, 16, 48).unwrap();
+    let receipt = secondchair::pr::state::PendingReceipt {
+        attempt_id: format_attempt_id(pr(84), &head, 1),
+        pr_number: pr(84),
+        sha: head.clone(),
+        provider: pname("cubic"),
+        provider_kind: ProviderKind::Cubic,
+        trigger_mode: TriggerMode::Comment,
+        attempt: 1,
+        status: AttemptStatus::Pending,
+        pr_author: "octocat".to_owned(),
+        dispatched_at,
+        first_in_progress_at: None,
+        trigger_comment_id: Some(8_190_146_650),
+        baseline_check_run_id: None,
+        baseline_status_id: None,
+        baseline_review_id: None,
+        remote_review_id: None,
+        charged_window_start: None,
+        charged_credits: 0,
+        reservation_settled: false,
+    };
+
+    let make_ev = |items: Vec<secondchair::github::GhIssueComment>| secondchair::pr::PrEvidence {
+        repo: repo(),
+        pr_number: pr(84),
+        head_sha: head.clone(),
+        captured_at,
+        issue_comments: Some(secondchair::pr::PagedResult {
+            items,
+            truncated: false,
+        }),
+        reviews: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        check_runs: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        commit_statuses: None,
+        remote_poll: secondchair::pr::RemotePollState::NotRequested,
+    };
+
+    let adapter = CubicAdapter::with_defaults(pname("cubic"));
+
+    // Positive: exact sanitized PR #84 reply with zero check runs and zero reviews.
+    assert_eq!(
+        adapter.probe(&receipt, &make_ev(comments.clone())),
+        ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+            retry_after: None,
+            scope: LimitScope::RollingWindow,
+            reason: "review_rate_limited".to_owned(),
+        })
+    );
+
+    // Negative: same sentence after normal review prose, echoed inside a blockquote,
+    // missing `@<handle> `, authored by a human/wrong bot, or PR #68 acknowledgement reply.
+    let base = comments[0].clone();
+    let negative_comments = [
+        secondchair::github::GhIssueComment {
+            body: format!("Here is my review summary.\n\n{}", base.body),
+            ..base.clone()
+        },
+        secondchair::github::GhIssueComment {
+            body: "> @octocat cubic can't start this review because you've reached your trial's review limit.".to_owned(),
+            ..base.clone()
+        },
+        secondchair::github::GhIssueComment {
+            body: "> @cubic-dev-ai review this PR\n\ncubic can't start this review because you've reached your trial's review limit.".to_owned(),
+            ..base.clone()
+        },
+        secondchair::github::GhIssueComment {
+            body: "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=0a12cfa697c3a5cceee3cd3265f000481c995740 attempt=1 -->\n\n@octocat I have started the AI code review. It will take a few minutes to complete.".to_owned(),
+            ..base.clone()
+        },
+        secondchair::github::GhIssueComment {
+            user: Some(secondchair::github::GhActor {
+                id: 99,
+                login: "octocat".to_owned(),
+                user_type: "User".to_owned(),
+            }),
+            ..base.clone()
+        },
+        secondchair::github::GhIssueComment {
+            user: Some(secondchair::github::GhActor {
+                id: 100,
+                login: "other-reviewer[bot]".to_owned(),
+                user_type: "Bot".to_owned(),
+            }),
+            ..base
+        },
+    ];
+    for negative in negative_comments {
+        assert_eq!(
+            adapter.probe(&receipt, &make_ev(vec![negative.clone()])),
+            ProbeVerdict::Waiting,
+            "negative comment unexpectedly triggered verdict: {negative:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cubic_pr84_trial_limit_fixture_records_cooldown_and_cascades_immediately() {
+    const PR84_COMMENTS_FIXTURE: &str =
+        include_str!("fixtures/cubic/pr84_0a12cfa_issue_comments.json");
+
+    let head: CommitSha = "0a12cfa697c3a5cceee3cd3265f000481c995740".parse().unwrap();
+    let fixture_comments: Vec<Value> = serde_json::from_str(PR84_COMMENTS_FIXTURE).unwrap();
+    assert_eq!(fixture_comments.len(), 1);
+
+    let dispatched_at = Utc.with_ymd_and_hms(2026, 12, 29, 15, 16, 41).unwrap();
+    let gh = MockServer::start().await;
+    let clock = StepClock::new(dispatched_at);
+    let vars = VarBackend::new(None);
+    vars.mount(&gh).await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/84"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(84, &head, "octocat")))
+        .mount(&gh)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1,
+            "login": "secondchair-bot",
+            "type": "User"
+        })))
+        .mount(&gh)
+        .await;
+
+    // Undeclared endpoint for both comment-only adapters: must never be fetched.
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head}/statuses"
+        )))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&gh)
+        .await;
+
+    let comments = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let next_comment_id = Arc::new(Mutex::new(8_190_146_650u64));
+    let comments_get = Arc::clone(&comments);
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/issues/84/comments"))
+        .respond_with(move |_req: &Request| {
+            ResponseTemplate::new(200).set_body_json(comments_get.lock().unwrap().clone())
+        })
+        .mount(&gh)
+        .await;
+
+    let comments_post = Arc::clone(&comments);
+    let id_post = Arc::clone(&next_comment_id);
+    let clock_post = clock.clone();
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/secondchair/issues/84/comments"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let text = body["body"].as_str().unwrap().to_owned();
+            let mut id_guard = id_post.lock().unwrap();
+            let id = *id_guard;
+            *id_guard += 1;
+            let c = comment_json(id, &text, clock_post.now(), "secondchair-bot", "User");
+            comments_post.lock().unwrap().push(c.clone());
+            ResponseTemplate::new(201).set_body_json(c)
+        })
+        .expect(2)
+        .mount(&gh)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/84/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&gh)
+        .await;
+
+    // Zero cubic check runs — matching live PR #84 / PR #85 behavior.
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head}/check-runs"
+        )))
+        .and(query_param("filter", "all"))
+        .and(query_param("check_name", DEFAULT_CUBIC_CHECK_NAME))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": [] })))
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    // Baseline check-runs query during immediate cascade to CodeRabbit.
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head}/check-runs"
+        )))
+        .and(query_param("filter", "all"))
+        .and(query_param("check_name", "CodeRabbit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": [] })))
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    let repo_cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+
+[[providers]]
+name = "cubic"
+kind = "cubic"
+enabled = true
+monthly_cap = 20
+reset_day = 1
+cooldown_minutes_fallback = 60
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+enabled = true
+breaker_scope = "provider+author"
+cooldown_minutes_fallback = 60
+"#,
+    )
+    .unwrap();
+    let engine_cfg = repo_cfg
+        .build_pr_engine_config_with_loopback_for_tests(None, Arc::new(clock.clone()))
+        .unwrap();
+    let (rt, store) = build_harness(&gh.uri(), &clock, TestEnv::empty());
+    let log_buf = SharedLogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log_buf.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // 1. Dispatch selects cubic first and reserves 1 credit.
+    let d_report = dispatch_pr(
+        &repo(),
+        pr(84),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        d_report,
+        DispatchReport::Dispatched { ref receipt, .. }
+            if receipt.provider == pname("cubic") && receipt.provider_kind == ProviderKind::Cubic
+    ));
+    assert_eq!(
+        vars.state().unwrap().providers[&pname("cubic")].monthly_count,
+        1
+    );
+
+    // 2. cubic replies 5s later with the sanitized PR #84 trial-limit comment and zero check runs.
+    clock.advance_secs(7); // 15:16:48Z
+    let reconcile_now = clock.now();
+    comments.lock().unwrap().push(fixture_comments[0].clone());
+
+    let r_report = reconcile_pr(
+        &repo(),
+        pr(84),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        r_report.settlement,
+        ReconcileSettlement::Resolved {
+            ref provider,
+            disposition: AttemptDisposition::QuotaDenied {
+                retry_after: None,
+                scope: LimitScope::RollingWindow,
+                ref reason,
+            },
+            ..
+        } if provider == &pname("cubic") && reason == "review_rate_limited"
+    ));
+    assert!(matches!(
+        r_report.cascade,
+        Some(DispatchReport::Dispatched { ref receipt, .. })
+            if receipt.provider == pname("coderabbit")
+                && receipt.provider_kind == ProviderKind::CodeRabbit
+                && receipt.attempt == 2
+    ));
+
+    // Verify cubic reservation was refunded, fallback 60m RollingWindow cooldown recorded,
+    // no BillingCycle exhaustion installed, and CodeRabbit trigger comment posted.
+    let state = vars.state().unwrap();
+    state.validate().unwrap();
+    let cubic_state = &state.providers[&pname("cubic")];
+    assert_eq!(cubic_state.monthly_count, 0);
+    assert_eq!(
+        cubic_state.cooldown_until,
+        Some(reconcile_now + TimeDelta::minutes(60))
+    );
+    assert_eq!(cubic_state.cooldown_kind, Some(CooldownKind::RateLimit));
+    assert_eq!(
+        cubic_state.cooldown_reason.as_deref(),
+        Some("review_rate_limited")
+    );
+    assert!(cubic_state.exhausted_until.is_none());
+    assert!(cubic_state.exhausted_reason.is_none());
+    assert_eq!(
+        state.pending_dispatches[&pr(84)].provider,
+        pname("coderabbit")
+    );
+
+    let posted_comments = comments.lock().unwrap().clone();
+    assert_eq!(posted_comments.len(), 3);
+    assert_eq!(
+        posted_comments[2]["body"].as_str().unwrap(),
+        format!(
+            "@coderabbitai review\n<!-- secondchair:v1 provider=coderabbit sha={head} attempt=2 -->"
+        )
+    );
+
+    assert_no_sentinels(&serde_json::to_string(&d_report).unwrap(), "dispatch json");
+    assert_no_sentinels(&serde_json::to_string(&r_report).unwrap(), "reconcile json");
+    assert_no_sentinels(&vars.raw_json().unwrap(), "persisted PrState");
+    assert_no_sentinels(&log_buf.contents(), "tracing logs");
 }

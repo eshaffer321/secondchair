@@ -111,6 +111,7 @@ tests/
     cubic/
       pr67_5e4c135_check_runs.json          # (M0.8) Sanitized PR #67 `cubic · AI code reviewer` check-runs fixture
       pr67_5e4c135_pull_reviews.json        # (M0.8) Sanitized PR #67 `cubic-dev-ai[bot]` pull-reviews fixture
+      pr84_0a12cfa_issue_comments.json      # (M0.8) Sanitized PR #84 `cubic-dev-ai[bot]` quoted trial-review-limit reply fixture
     greptile/
       cli_billing_required.stderr           # Sanitized `greptile review` exit-1 billing-required stderr fixture
     sourcery/

@@ -1,0 +1,17 @@
+[
+  {
+    "id": 8190149461,
+    "body": "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=0a12cfa697c3a5cceee3cd3265f000481c995740 attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit. Trial plans have lower review limits than paid plans. [Upgrade now](https://www.cubic.dev/settings?tab=billing) to resume reviews.\n\nTo help optimise your usage, you can tune cubic to get the most out of your usage limits:\n\n- Stop reviewing [test files](https://www.cubic.dev/ai-review?tab=setup&card=ai-review-card-ignore-patterns)\n- Turn off [incremental reviews](https://www.cubic.dev/ai-review?tab=setup&card=ai-review-card-incremental-reviews)\n- Use the [cubic CLI](https://docs.cubic.dev/ide/cli-review) locally\n- Upgrade to a [pro plan](https://www.cubic.dev/settings?tab=billing)\n\n[Learn more →](https://docs.cubic.dev/account/ai-review-usage#tips-to-reduce-usage)",
+    "created_at": "2026-12-29T15:16:46Z",
+    "updated_at": "2026-12-29T15:16:46Z",
+    "user": {
+      "id": 191113872,
+      "login": "cubic-dev-ai[bot]",
+      "type": "Bot"
+    },
+    "performed_via_github_app": {
+      "id": 1082092,
+      "slug": "cubic-dev-ai"
+    }
+  }
+]
