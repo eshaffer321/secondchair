@@ -1511,10 +1511,15 @@ async fn inspect_local_state(
             LockContentionStatus::Contended
         }
         Ok(LockProbeOutcome::Unavailable) => {
-            checks.push(DoctorCheck::warn_hint("local.state_lock", DoctorSection::Local, format!(
+            checks.push(DoctorCheck::warn_hint(
+                "local.state_lock",
+                DoctorSection::Local,
+                format!(
                     "local state lock probe unavailable on read-only lock file or filesystem `{}`",
                     store.lock_path().display()
-                ), "ensure the state directory and `.lock` file are writable before running `secondchair run`"));
+                ),
+                "ensure the state directory and `.lock` file are writable before running `secondchair run`",
+            ));
             LockContentionStatus::Unavailable
         }
         Err(StateError::SymlinkRefused { .. }) => {
@@ -2646,10 +2651,16 @@ async fn inspect_remote(
                     "`{GITHUB_READ_TOKEN_ENV}` is not set; skipped read-only PR and Checks API scope probes"
                 )
             };
-            checks.push(DoctorCheck::new("remote.read_token", DoctorSection::Remote, status, msg.clone(), Some(
+            checks.push(DoctorCheck::new(
+                "remote.read_token",
+                DoctorSection::Remote,
+                status,
+                msg.clone(),
+                Some(
                     "export `GITHUB_TOKEN` (built-in Actions token or classic token with repo/checks read) to verify `Pull requests: read` and `Checks: read`"
                         .to_owned(),
-                )));
+                ),
+            ));
             (
                 DoctorTokenProbe {
                     present: false,
