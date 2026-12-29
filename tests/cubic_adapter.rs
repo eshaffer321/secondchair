@@ -1554,6 +1554,31 @@ fn cubic_probe_classifies_pr84_trial_review_limit_fixture_and_rejects_non_reply_
             "negative comment unexpectedly triggered verdict: {negative:?}"
         );
     }
+
+    // Delayed reply quoting an earlier SHA or earlier attempt (even when created after the
+    // current dispatch) must not settle or refund the current attempt.
+    let newer_sha = sha('b');
+    let newer_sha_receipt = secondchair::pr::state::PendingReceipt {
+        attempt_id: format_attempt_id(pr(84), &newer_sha, 1),
+        sha: newer_sha.clone(),
+        ..receipt.clone()
+    };
+    let mut newer_sha_ev = make_ev(comments.clone());
+    newer_sha_ev.head_sha = newer_sha;
+    assert_eq!(
+        adapter.probe(&newer_sha_receipt, &newer_sha_ev),
+        ProbeVerdict::Waiting
+    );
+
+    let newer_attempt_receipt = secondchair::pr::state::PendingReceipt {
+        attempt_id: format_attempt_id(pr(84), &head, 2),
+        attempt: 2,
+        ..receipt
+    };
+    assert_eq!(
+        adapter.probe(&newer_attempt_receipt, &make_ev(comments)),
+        ProbeVerdict::Waiting
+    );
 }
 
 #[tokio::test]

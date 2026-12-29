@@ -33,6 +33,7 @@ use async_trait::async_trait;
 
 use crate::duration::parse_human_duration;
 use crate::error::ValidationError;
+use crate::github::parse_marker;
 use crate::pr::probe_helpers::{
     RankedSignal, SignalSource, comment_signal_timestamp, issue_comment_matched_first_line,
     matches_issue_comment, matches_pull_review, review_signal_timestamp, select_winning_verdict,
@@ -100,12 +101,14 @@ const CUBIC_TRIAL_REVIEW_LIMIT_PREFIX: &str =
     "cubic can't start this review because you've reached your trial's review limit.";
 
 /// Returns the first non-empty reply line after at most one contiguous leading
-/// Markdown blockquote block (`>...`) and surrounding blank lines.
+/// Markdown blockquote block (`>...`) and surrounding blank lines, rejecting
+/// the comment if any quoted `secondchair:v1` marker in that leading blockquote
+/// targets a different `(provider, sha, attempt)` than `receipt`.
 ///
 /// Never scans past normal (non-blockquote) prose, and rejects disconnected
 /// leading blockquote blocks separated by blank lines so review prose echoing a
 /// quota phrase later in the comment cannot spoof a cooldown.
-fn first_reply_line_after_leading_blockquote(text: &str) -> Option<&str> {
+fn first_reply_line_for_receipt<'a>(text: &'a str, receipt: &PendingReceipt) -> Option<&'a str> {
     let mut saw_blockquote = false;
     let mut saw_blank_after_blockquote = false;
 
@@ -117,8 +120,15 @@ fn first_reply_line_after_leading_blockquote(text: &str) -> Option<&str> {
             }
             continue;
         }
-        if trimmed.starts_with('>') {
+        if let Some(quoted) = trimmed.strip_prefix('>') {
             if saw_blank_after_blockquote {
+                return None;
+            }
+            if let Some(marker) = parse_marker(quoted)
+                && (marker.provider.as_ref() != Some(&receipt.provider)
+                    || marker.sha != receipt.sha
+                    || marker.attempt != receipt.attempt)
+            {
                 return None;
             }
             saw_blockquote = true;
@@ -158,11 +168,12 @@ fn strip_leading_github_mention(line: &str) -> Option<&str> {
 
 /// Linear, regex-free ASCII matcher for cubic's verified trial-review-limit
 /// reply comment (`PR #84`, `PR #85`, `M0.8`): optional single contiguous
-/// leading blockquote followed by `@<github-handle> cubic can't start this
-/// review because you've reached your trial's review limit.` on the first
-/// reply line.
-fn matches_trial_review_limit_comment(body: &str) -> bool {
-    let Some(line) = first_reply_line_after_leading_blockquote(body) else {
+/// leading blockquote (rejecting any quoted `secondchair:v1` marker that
+/// mismatches `receipt`'s `(provider, sha, attempt)`) followed by
+/// `@<github-handle> cubic can't start this review because you've reached your
+/// trial's review limit.` on the first reply line.
+fn matches_trial_review_limit_comment(body: &str, receipt: &PendingReceipt) -> bool {
+    let Some(line) = first_reply_line_for_receipt(body, receipt) else {
         return false;
     };
     let Some(rest) = strip_leading_github_mention(line) else {
@@ -343,7 +354,7 @@ impl PrAdapter for CubicAdapter {
                             "review_rate_limited",
                         )),
                     });
-                } else if matches_trial_review_limit_comment(&comment.body) {
+                } else if matches_trial_review_limit_comment(&comment.body, receipt) {
                     // WHY: Cubic's trial-limit reply carries no reset timestamp and links
                     // directly to billing upgrade, so we emit `RollingWindow` with fallback
                     // cooldown (`retry_after: None`) instead of a multi-week `BillingCycle`
@@ -1125,11 +1136,14 @@ mod tests {
 
     #[test]
     fn trial_review_limit_matcher_handles_valid_replies_and_rejects_malformed_or_prose() {
+        let receipt = sample_receipt(utc(12, 0, 0));
         let valid_cases = [
-            // Exact live PR #84 / PR #85 reply structure.
-            "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=0a12cfa697c3a5cceee3cd3265f000481c995740 attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit. Trial plans have lower review limits than paid plans.",
+            // Exact live PR #84 / PR #85 reply structure matching receipt's `(provider, sha, attempt)`.
+            "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit. Trial plans have lower review limits than paid plans.",
             // CRLF line endings and leading blank line.
-            "\r\n> @cubic-dev-ai review this PR\r\n>\r\n> <!-- secondchair:v1 provider=cubic sha=0a12cfa697c3a5cceee3cd3265f000481c995740 attempt=1 -->\r\n\r\n@alice-dev cubic can't start this review because you've reached your trial's review limit.\r\n",
+            "\r\n> @cubic-dev-ai review this PR\r\n>\r\n> <!-- secondchair:v1 provider=cubic sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=1 -->\r\n\r\n@alice-dev cubic can't start this review because you've reached your trial's review limit.\r\n",
+            // Quoted trigger line without a quoted marker still matches.
+            "> @cubic-dev-ai review this PR\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
             // Direct reply without leading blockquote; EMU & bot handles; exact EOL; case-insensitive.
             "@alice_corp cubic can't start this review because you've reached your trial's review limit.",
             "@secondchair[bot] Cubic can't start this review because you've reached your trial's review limit. Upgrade now.",
@@ -1137,7 +1151,7 @@ mod tests {
         ];
         for body in valid_cases {
             assert!(
-                matches_trial_review_limit_comment(body),
+                matches_trial_review_limit_comment(body, &receipt),
                 "expected match for:\n{body}"
             );
         }
@@ -1145,7 +1159,12 @@ mod tests {
         let long_handle = format!("@{} {CUBIC_TRIAL_REVIEW_LIMIT_PREFIX}", "a".repeat(129));
         let invalid_cases = [
             // Normal PR #68 acknowledgement reply.
-            "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=4d4ca8e54d98f53baffd8a3d5e7d1f7bcfb8e11c attempt=1 -->\n\n@octocat I have started the AI code review. It will take a few minutes to complete.",
+            "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=1 -->\n\n@octocat I have started the AI code review. It will take a few minutes to complete.",
+            // Delayed reply quoting an earlier SHA, earlier attempt, or different provider.
+            "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
+            "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=2 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
+            "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=other sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
+            "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=none sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
             // Embedded in normal review prose after non-blockquote content.
             "Review summary: looks good.\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
             // Non-blockquote prose before blockquote.
@@ -1159,6 +1178,8 @@ mod tests {
             // Missing `@<handle> ` prefix or malformed handle / extra tokens / double spaces.
             "> @cubic-dev-ai review this PR\n\ncubic can't start this review because you've reached your trial's review limit.",
             "@ cubic can't start this review because you've reached your trial's review limit.",
+            "@[bot] cubic can't start this review because you've reached your trial's review limit.",
+            "@octocat",
             "@@octocat cubic can't start this review because you've reached your trial's review limit.",
             "@octocat  cubic can't start this review because you've reached your trial's review limit.",
             "@-octocat cubic can't start this review because you've reached your trial's review limit.",
@@ -1177,7 +1198,7 @@ mod tests {
         ];
         for body in invalid_cases {
             assert!(
-                !matches_trial_review_limit_comment(body),
+                !matches_trial_review_limit_comment(body, &receipt),
                 "expected rejection for:\n{body}"
             );
         }
