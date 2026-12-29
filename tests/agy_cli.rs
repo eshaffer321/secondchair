@@ -3,6 +3,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -83,28 +85,7 @@ fn write_script(dir: &Path, name: &str, body: &str) -> String {
 }
 
 fn init_git_repo(dir: &Path, add_change: bool) {
-    let run_git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-
-    run_git(&["init", "-b", "main"]);
-    fs::write(dir.join("lib.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
-    run_git(&["add", "lib.rs"]);
-    run_git(&["commit", "-m", "initial"]);
+    common::init_git_repo(dir, "main", "lib.rs", "pub fn alpha() -> i32 { 1 }\n");
 
     if add_change {
         fs::write(
@@ -1082,22 +1063,16 @@ async fn linked_git_worktree_mounts_git_common_dir_and_preserves_literal_base_pl
     fs::create_dir(&main_repo).unwrap();
     init_git_repo(&main_repo, false);
 
-    let wt_out = Command::new("git")
-        .args([
+    common::run_git(
+        &main_repo,
+        &[
             "worktree",
             "add",
             "-b",
             "feature",
             wt_dir.to_str().unwrap(),
             "main",
-        ])
-        .current_dir(&main_repo)
-        .output()
-        .unwrap();
-    assert!(
-        wt_out.status.success(),
-        "git worktree add failed: {}",
-        String::from_utf8_lossy(&wt_out.stderr)
+        ],
     );
     fs::write(
         wt_dir.join("lib.rs"),
@@ -1172,22 +1147,16 @@ async fn linked_git_worktree_with_glob_metacharacters_omits_common_dir_rule() {
     fs::create_dir(&main_repo).unwrap();
     init_git_repo(&main_repo, false);
 
-    let wt_out = Command::new("git")
-        .args([
+    common::run_git(
+        &main_repo,
+        &[
             "worktree",
             "add",
             "-b",
             "feature-glob",
             wt_dir.to_str().unwrap(),
             "main",
-        ])
-        .current_dir(&main_repo)
-        .output()
-        .unwrap();
-    assert!(
-        wt_out.status.success(),
-        "git worktree add failed: {}",
-        String::from_utf8_lossy(&wt_out.stderr)
+        ],
     );
     fs::write(
         wt_dir.join("lib.rs"),
@@ -1393,23 +1362,8 @@ async fn nine_single_line_golden_json_fixtures_auto_omitted_without_repo_config(
         let old_json = format!(r#"{{"fixture":{i},"payload":"{}"}}"#, "a".repeat(130_000));
         fs::write(fixtures_dir.join(format!("case_{i}.json")), old_json).unwrap();
     }
-    let run_git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-    };
-    run_git(&["add", "tests/golden"]);
-    run_git(&["commit", "-m", "add golden fixtures"]);
+    common::run_git(&repo, &["add", "tests/golden"]);
+    common::run_git(&repo, &["commit", "-m", "add golden fixtures"]);
 
     for i in 0..9 {
         let new_json = format!(r#"{{"fixture":{i},"payload":"{}"}}"#, "b".repeat(130_000));
@@ -1497,22 +1451,6 @@ async fn review_ignore_and_all_excluded_skip_with_warning_and_release_quota() {
     fs::create_dir(&repo).unwrap();
     init_git_repo(&repo, false);
 
-    let run_git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-    };
-
     fs::create_dir_all(repo.join("ignored")).unwrap();
     fs::create_dir_all(repo.join("tests/fixtures")).unwrap();
     fs::create_dir_all(repo.join("generated")).unwrap();
@@ -1521,13 +1459,16 @@ async fn review_ignore_and_all_excluded_skip_with_warning_and_release_quota() {
     fs::write(repo.join("Cargo.lock"), "lock = 1\n").unwrap();
     fs::write(repo.join("tests/fixtures/huge.json"), "{}\n").unwrap();
     fs::write(repo.join("generated/data.json"), "{}\n").unwrap();
-    run_git(&["add", "."]);
-    run_git(&["commit", "-m", "seed"]);
+    common::run_git(&repo, &["add", "."]);
+    common::run_git(&repo, &["commit", "-m", "seed"]);
 
     // Rename ignored -> non-ignored (MUST be reviewed), rename non-ignored -> ignored,
     // modify Cargo.lock, generated/data.json, and huge ignored fixture, and edit lib.rs.
-    run_git(&["mv", "ignored/from_ignored.rs", "kept_renamed.rs"]);
-    run_git(&["mv", "old_source.rs", "tests/fixtures/moved_out.rs"]);
+    common::run_git(&repo, &["mv", "ignored/from_ignored.rs", "kept_renamed.rs"]);
+    common::run_git(
+        &repo,
+        &["mv", "old_source.rs", "tests/fixtures/moved_out.rs"],
+    );
     fs::write(repo.join("Cargo.lock"), "lock = 2\n").unwrap();
     fs::write(repo.join("generated/data.json"), "{\"gen\":true}\n").unwrap();
     fs::write(
@@ -1724,24 +1665,9 @@ async fn cascade_deduplicates_identical_diff_filter_warnings_across_attempts() {
     let repo = dir.path().join("repo");
     fs::create_dir(&repo).unwrap();
     init_git_repo(&repo, true);
-    let run_git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-    };
     fs::write(repo.join("fixture.json"), "{}\n").unwrap();
-    run_git(&["add", "fixture.json"]);
-    run_git(&["commit", "-m", "fixture"]);
+    common::run_git(&repo, &["add", "fixture.json"]);
+    common::run_git(&repo, &["commit", "-m", "fixture"]);
     fs::write(
         repo.join("fixture.json"),
         format!(r#"{{"d":"{}"}}"#, "m".repeat(30_000)),
@@ -1813,25 +1739,10 @@ async fn user_gitconfig_mnemonic_and_noprefix_do_not_corrupt_omitted_paths() {
     fs::create_dir(&fake_home).unwrap();
     init_git_repo(&repo, false);
 
-    let run_git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-    };
     fs::create_dir_all(repo.join("b")).unwrap();
     fs::write(repo.join("b/min.json"), "{}\n").unwrap();
-    run_git(&["add", "b/min.json"]);
-    run_git(&["commit", "-m", "add b/min.json"]);
+    common::run_git(&repo, &["add", "b/min.json"]);
+    common::run_git(&repo, &["commit", "-m", "add b/min.json"]);
     fs::write(
         repo.join("b/min.json"),
         format!(r#"{{"p":"{}"}}"#, "m".repeat(30_000)),

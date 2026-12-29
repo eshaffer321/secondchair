@@ -99,46 +99,8 @@ fn system_path() -> String {
 }
 
 #[cfg(unix)]
-fn run_git(dir: &Path, home: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env_clear()
-        .env("PATH", system_path())
-        .env("HOME", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
-#[cfg(unix)]
-fn init_git_repo(dir: &Path, home: &Path, initial_branch: &str) -> String {
-    run_git(dir, home, &["init", "-q", "-b", initial_branch]);
-    fs::write(dir.join("file.txt"), "hello\n").unwrap();
-    run_git(dir, home, &["add", "file.txt"]);
-    run_git(
-        dir,
-        home,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "-m",
-            "initial",
-        ],
-    );
-    run_git(dir, home, &["rev-parse", "HEAD"])
+fn init_git_repo(dir: &Path, initial_branch: &str) -> String {
+    common::init_git_repo(dir, initial_branch, "file.txt", "hello\n")
 }
 
 #[cfg(unix)]
@@ -930,7 +892,7 @@ fn default_base_resolution_follows_origin_head_main_master_and_strips_git_env() 
     // 1. Only `develop` -> exit 2.
     let repo_dev = dir.path().join("repo-dev");
     fs::create_dir(&repo_dev).unwrap();
-    init_git_repo(&repo_dev, &home, "develop");
+    init_git_repo(&repo_dev, "develop");
     let out = run_in(&repo_dev, &[]);
     assert_eq!(exit_status_code(&out), 2);
     assert_eq!(parse_envelope(&out)["error"]["code"], "validation_error");
@@ -943,21 +905,20 @@ fn default_base_resolution_follows_origin_head_main_master_and_strips_git_env() 
     // 2. Only `master` -> resolves to `master`.
     let repo_master = dir.path().join("repo-master");
     fs::create_dir(&repo_master).unwrap();
-    init_git_repo(&repo_master, &home, "master");
+    init_git_repo(&repo_master, "master");
     let out = run_in(&repo_master, &[]);
     assert_eq!(exit_status_code(&out), 0);
     assert_eq!(parse_envelope(&out)["data"]["stdout"], "master");
 
     // 3. Both `main` and `master` -> resolves to `main`.
-    run_git(&repo_master, &home, &["branch", "main"]);
+    common::run_git(&repo_master, &["branch", "main"]);
     let out = run_in(&repo_master, &[]);
     assert_eq!(exit_status_code(&out), 0);
     assert_eq!(parse_envelope(&out)["data"]["stdout"], "main");
 
     // 4. Dangling `origin/HEAD` falls through to `main`.
-    run_git(
+    common::run_git(
         &repo_master,
-        &home,
         &[
             "symbolic-ref",
             "refs/remotes/origin/HEAD",
@@ -969,15 +930,13 @@ fn default_base_resolution_follows_origin_head_main_master_and_strips_git_env() 
     assert_eq!(parse_envelope(&out)["data"]["stdout"], "main");
 
     // 5. Valid `origin/HEAD` -> `origin/trunk` wins over `main` and `master`.
-    let head_sha = run_git(&repo_master, &home, &["rev-parse", "HEAD"]);
-    run_git(
+    let head_sha = common::run_git(&repo_master, &["rev-parse", "HEAD"]);
+    common::run_git(
         &repo_master,
-        &home,
         &["update-ref", "refs/remotes/origin/trunk", &head_sha],
     );
-    run_git(
+    common::run_git(
         &repo_master,
-        &home,
         &[
             "symbolic-ref",
             "refs/remotes/origin/HEAD",
@@ -1808,12 +1767,8 @@ fn symlinks_direct_origin_head_flag_symref_and_head_sha_behave_as_specified() {
     // Detached/direct `refs/remotes/origin/HEAD` resolves to `origin/HEAD` and populates `{head_sha}`.
     let repo = dir.path().join("repo");
     fs::create_dir(&repo).unwrap();
-    let sha = init_git_repo(&repo, &home, "develop");
-    run_git(
-        &repo,
-        &home,
-        &["update-ref", "refs/remotes/origin/HEAD", &sha],
-    );
+    let sha = init_git_repo(&repo, "develop");
+    common::run_git(&repo, &["update-ref", "refs/remotes/origin/HEAD", &sha]);
     let out = bin()
         .current_dir(&repo)
         .env("HOME", &home)
@@ -1834,10 +1789,9 @@ fn symlinks_direct_origin_head_flag_symref_and_head_sha_behave_as_specified() {
     );
 
     // Flag-like symbolic target (`-weird`) falls back to literal `origin/HEAD` when valid.
-    run_git(&repo, &home, &["update-ref", "refs/heads/-weird", &sha]);
-    run_git(
+    common::run_git(&repo, &["update-ref", "refs/heads/-weird", &sha]);
+    common::run_git(
         &repo,
-        &home,
         &[
             "symbolic-ref",
             "refs/remotes/origin/HEAD",
@@ -3177,7 +3131,7 @@ fn run_fresh_and_instructions_forward_exact_argv_dedup_splice_and_subdir_root() 
     let argv_log = dir.path().join("argv.log");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&subdir).unwrap();
-    init_git_repo(&repo, &home, "main");
+    init_git_repo(&repo, "main");
 
     let instr_dir = repo.join(".coderabbit").join("instructions");
     fs::create_dir_all(&instr_dir).unwrap();
@@ -3454,7 +3408,7 @@ fn run_cascade_never_forwards_fresh_or_instructions_to_command_and_warns() {
     let cmd_argv_log = dir.path().join("cmd-argv.log");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    init_git_repo(&repo, &home, "main");
+    init_git_repo(&repo, "main");
     let instr_dir = repo.join(".coderabbit").join("instructions");
     fs::create_dir_all(&instr_dir).unwrap();
     fs::write(instr_dir.join("a.md"), "# A\n").unwrap();
@@ -3534,7 +3488,7 @@ fn run_multi_hop_fallback_warning_names_all_attempted_non_coderabbit_profiles() 
     let cmd2_argv_log = dir.path().join("cmd2-argv.log");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    init_git_repo(&repo, &home, "main");
+    init_git_repo(&repo, "main");
 
     let cr_stub = write_script(
         dir.path(),
@@ -3625,7 +3579,7 @@ fn run_instructions_validation_and_symlinks_fail_before_spawn_or_state_mutation(
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&outside).unwrap();
-    init_git_repo(&repo, &home, "main");
+    init_git_repo(&repo, "main");
 
     fs::write(outside.join("secret.md"), "outside\n").unwrap();
     fs::create_dir_all(repo.join("dir_target")).unwrap();
@@ -3928,7 +3882,7 @@ fn run_agy_cli_instructions_fresh_fallback_and_validation() {
     let cr_argv = dir.path().join("cr-argv.log");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    init_git_repo(&repo, &home, "main");
+    init_git_repo(&repo, "main");
     // Uncommitted change to tracked file so `agy-cli` does not skip empty diff.
     fs::write(repo.join("file.txt"), "hello\nupdated\n").unwrap();
     fs::write(repo.join(".coderabbit.yaml"), "CR_ONLY_YAML: true\n").unwrap();
@@ -4170,7 +4124,7 @@ fn run_json_strips_coderabbit_heartbeat_lines_unless_raw_stdout() {
     let repo = dir.path().join("repo");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    init_git_repo(&repo, &home, "main");
+    init_git_repo(&repo, "main");
 
     let cr_ok_stub = write_script(
         dir.path(),
@@ -4802,7 +4756,7 @@ fn run_filters_review_ignore_and_omits_minified_fixtures_for_agy_and_command_cli
     let repo = dir.path().join("repo");
     fs::create_dir(&home).unwrap();
     fs::create_dir(&repo).unwrap();
-    run_git(&repo, &home, &["init", "-q", "-b", "main"]);
+    common::run_git(&repo, &["init", "-q", "-b", "main"]);
     fs::create_dir_all(repo.join("tests/golden")).unwrap();
     fs::write(repo.join("src.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
     fs::write(repo.join("tests/golden/a.json"), "{}\n").unwrap();
@@ -4812,23 +4766,8 @@ fn run_filters_review_ignore_and_omits_minified_fixtures_for_agy_and_command_cli
         "schema_version = 1\n[review]\nignore = [\"tests/golden/**\"]\n",
     )
     .unwrap();
-    run_git(&repo, &home, &["add", "."]);
-    run_git(
-        &repo,
-        &home,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "-m",
-            "initial",
-        ],
-    );
+    common::run_git(&repo, &["add", "."]);
+    common::run_git(&repo, &["commit", "-q", "-m", "initial"]);
 
     // Modify real code, ignored golden fixture, and unignored minified fixture.
     fs::write(repo.join("src.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();

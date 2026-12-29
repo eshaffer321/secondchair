@@ -112,32 +112,6 @@ fn parse_envelope(out: &std::process::Output) -> Value {
     })
 }
 
-fn init_git_repo(dir: &Path, home: &Path, branch: &str) {
-    let run_git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("HOME", home)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-
-    run_git(&["init", "-b", branch]);
-    fs::write(dir.join("lib.rs"), "pub fn initial() -> i32 { 1 }\n").unwrap();
-    run_git(&["add", "lib.rs"]);
-    run_git(&["commit", "-m", "initial"]);
-}
-
 fn runtime_with_instructions(repo: &Path, instructions: Vec<String>) -> LocalRuntime {
     LocalRuntime {
         worktree_root: repo.to_path_buf(),
@@ -486,7 +460,7 @@ fn cli_greptile_only_accepts_instructions_ignores_symlinked_coderabbit_and_rejec
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&outside).unwrap();
-    init_git_repo(&repo, &home, "main");
+    common::init_git_repo(&repo, "main", "lib.rs", "pub fn initial() -> i32 { 1 }\n");
     fs::write(repo.join("rules.md"), "Focus on error handling.\n").unwrap();
     fs::write(outside.join("cr.yaml"), "version: 3\n").unwrap();
     symlink(outside.join("cr.yaml"), repo.join(".coderabbit.yaml")).unwrap();
@@ -610,7 +584,7 @@ fn cli_cascade_coderabbit_greptile_command_and_no_spurious_warning() {
     let repo = dir.path().join("repo");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    init_git_repo(&repo, &home, "main");
+    common::init_git_repo(&repo, "main", "lib.rs", "pub fn initial() -> i32 { 1 }\n");
     fs::write(repo.join("rules.md"), "Check boundary conditions.\n").unwrap();
     fs::write(repo.join("long.md"), "z".repeat(2_100)).unwrap();
 

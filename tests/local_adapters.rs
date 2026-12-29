@@ -145,41 +145,6 @@ fn coderabbit_profile(bucket: &str, argv: Vec<String>) -> CodeRabbitCliProfile {
 }
 
 #[cfg(unix)]
-fn init_git_repo(dir: &Path, home: &Path) {
-    let run_git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env_clear()
-            .env("PATH", system_path())
-            .env("HOME", home)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run_git(&["init", "-q", "-b", "main"]);
-    fs::write(dir.join("hello.txt"), "initial line\n").unwrap();
-    run_git(&["add", "hello.txt"]);
-    run_git(&[
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-q",
-        "-m",
-        "init",
-    ]);
-}
-
-#[cfg(unix)]
 fn assert_pid_dead_eventually(raw_pid: i32) {
     let pid = rustix::process::Pid::from_raw(raw_pid).expect("positive pid");
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -678,7 +643,7 @@ async fn git_diff_stdin_mode_pipes_diff_enforces_limit_and_handles_early_exit() 
     fs::create_dir_all(&repo_dir).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
     fs::create_dir_all(&bin_dir).unwrap();
-    init_git_repo(&repo_dir, &home_dir);
+    common::init_git_repo(&repo_dir, "main", "hello.txt", "initial line\n");
 
     fs::write(
         repo_dir.join("hello.txt"),
