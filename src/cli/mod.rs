@@ -812,7 +812,7 @@ pub fn render_outcome<WO: Write, WE: Write>(
                         write_human_sync_check(out, &report)?;
                     }
                     CommandReport::Doctor(report) => {
-                        write_human_doctor(out, &report)?;
+                        write_human_doctor(out, &report, cli.quiet)?;
                     }
                 }
             }

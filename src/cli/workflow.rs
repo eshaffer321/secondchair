@@ -373,6 +373,31 @@ pub(crate) fn is_valid_action_ref(raw: &str) -> bool {
     is_commit_sha(raw) || parse_semver_tag(raw).is_some()
 }
 
+/// Returns `true` when `raw` is a safe `actions/checkout` ref suitable for
+/// echoing in diagnostics (a full commit SHA, a SemVer tag `vX.Y.Z[-pre]`, or
+/// a major/minor tag like `v4` / `v6` / `v6.1`).
+#[must_use]
+pub(crate) fn is_safe_checkout_ref(raw: &str) -> bool {
+    if is_valid_action_ref(raw) {
+        return true;
+    }
+    let Some(rest) = raw.strip_prefix('v') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => true,
+        (Some(second), None) => !second.is_empty() && second.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
 /// Extracts all lint warning/error messages from `findings`.
 #[must_use]
 pub fn lint_messages(findings: &[WorkflowLintFinding]) -> Vec<String> {
@@ -2346,7 +2371,11 @@ fn parse_uses_value(raw_rhs: &str) -> Result<ScannedUses, WorkflowScanError> {
     let (val_part, raw_comment) = split_yaml_value_and_comment(raw_rhs);
     validate_yaml_value(val_part)?;
     let spec = unquote_yaml_scalar(val_part);
-    if spec.is_empty() || spec.chars().any(char::is_whitespace) {
+    if spec.is_empty()
+        || spec.chars().any(|ch| {
+            ch.is_whitespace() || ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')
+        })
+    {
         return Err(WorkflowScanError::UnsupportedYamlSyntax(
             "invalid `uses:` action specification",
         ));

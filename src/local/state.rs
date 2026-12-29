@@ -1115,7 +1115,15 @@ fn probe_lock_file_nonblocking(lock_path: &Path) -> Result<LockProbeOutcome, Sta
                         ),
                     });
                 }
-                match File::open(lock_path) {
+                // Open existing lock file read+write (without create/truncate)
+                // so exclusive `flock` works on Linux NFS mounts, falling back
+                // to read-only only if the file itself denies write access.
+                let opened = match OpenOptions::new().read(true).write(true).open(lock_path) {
+                    Ok(file) => Ok(file),
+                    Err(err) if err.kind() == ErrorKind::PermissionDenied => File::open(lock_path),
+                    Err(err) => Err(err),
+                };
+                match opened {
                     Ok(file) => match verify_opened_regular_file(&file, lock_path)? {
                         IdentityCheck::Match => match file.try_lock() {
                             Ok(()) => {

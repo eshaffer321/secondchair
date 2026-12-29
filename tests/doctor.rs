@@ -1148,7 +1148,7 @@ async fn remote_wiremock_403_scope_hints_budget_tiers_and_secret_non_leakage() {
         );
     }
 
-    // --- Scenario B: 403 on PR read ---
+    // --- Scenario B: 403 on PR read; 404 on variable + 200 on collection verifies access ---
     let server_pr403 = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/widgets/pulls/7"))
@@ -1160,6 +1160,15 @@ async fn remote_wiremock_403_scope_hints_budget_tiers_and_secret_non_leakage() {
             "/repos/acme/widgets/actions/variables/SECONDCHAIR_STATE",
         ))
         .respond_with(ResponseTemplate::new(404))
+        .mount(&server_pr403)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/actions/variables"))
+        .and(query_param("per_page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 0,
+            "variables": []
+        })))
         .mount(&server_pr403)
         .await;
     Mock::given(method("GET"))
@@ -1786,9 +1795,512 @@ fn compiled_binary_doctor_runs_cleanly_on_this_repository() {
         json["data"]["repo"]["workflow"]["action_pinned_to_sha"],
         true
     );
-    assert_eq!(json["data"]["repo"]["workflow"]["action_pin_stale"], false);
+    // Do NOT assert `action_pin_stale == false` against live `CARGO_MANIFEST_DIR`:
+    // during release version-bump PRs (AGENTS.md §Release Process step 1), `Cargo.toml`
+    // bumps before `.github/workflows/secondchair.yml` is updated post-release (step 5).
+    // `action_pin_stale == false` is verified hermetically in the workflow fixture tests.
     assert!(!state_path.exists());
     assert!(!lock_path_for(&state_path).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review_regressions_f1_to_f7_and_coderabbit_findings() {
+    use std::process::Command;
+
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let sub_dir = repo_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::create_dir(repo_dir.join(".git")).unwrap();
+
+    // F6: relative PATH directory `./local-bin` inside `repo/sub` resolves against `cwd`
+    // for both `stat` lookup AND `--version` probing (even though `worktree_root == repo`).
+    let rel_bin = sub_dir.join("local-bin");
+    fs::create_dir(&rel_bin).unwrap();
+    let env_dump = tmp.path().join("real-parent-env.dump");
+    write_tool(
+        &rel_bin,
+        "rel-tool",
+        &format!(
+            "#!/bin/sh\nexport -p > '{}'\necho rel-tool 3.2.1\n",
+            env_dump.display()
+        ),
+    );
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, minimal_user_config("rel-tool")).unwrap();
+    set_mode(&cfg_path, 0o600);
+    let state_path = tmp.path().join("local-state.json");
+
+    let env = TestEnv::with_pairs([
+        ("PATH", "./local-bin"),
+        (PROFILE_API_KEY_NAME, PROFILE_API_KEY_VALUE),
+    ]);
+    let (code, stdout, stderr) = run_doctor_cli(
+        &[
+            "secondchair",
+            "doctor",
+            "--user-config",
+            cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--json",
+        ],
+        &sub_dir,
+        env,
+        TestEndpointOverrides::default(),
+    )
+    .await;
+    assert_eq!(
+        code,
+        exit_code::SUCCESS,
+        "stderr:\n{stderr}\nstdout:\n{stdout}"
+    );
+    let json = parse_json_stdout(&stdout);
+    assert_eq!(
+        json["data"]["local"]["profiles"][0]["executable_found"],
+        true
+    );
+    assert_eq!(json["data"]["local"]["profiles"][0]["version_probe"], "ok");
+    assert_eq!(
+        json["data"]["local"]["profiles"][0]["version"],
+        "rel-tool 3.2.1"
+    );
+
+    // CodeRabbit #5: real OS parent environment isolation via compiled binary (`Command::env`).
+    let real_bin_out = Command::new(env!("CARGO_BIN_EXE_secondchair"))
+        .current_dir(&sub_dir)
+        .env("PATH", "./local-bin")
+        .env("UNRELATED_HOST_SECRET", UNRELATED_ENV_SENTINEL)
+        .env(PROFILE_API_KEY_NAME, PROFILE_API_KEY_VALUE)
+        .args([
+            "doctor",
+            "--user-config",
+            cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run compiled binary for real env_clear verification");
+    assert!(real_bin_out.status.success());
+    let real_stdout = String::from_utf8(real_bin_out.stdout).unwrap();
+    assert_no_sentinels(&real_stdout);
+    let dumped_parent_env = fs::read_to_string(&env_dump).unwrap();
+    assert!(!dumped_parent_env.contains("UNRELATED_HOST_SECRET"));
+    assert!(!dumped_parent_env.contains(UNRELATED_ENV_SENTINEL));
+    assert!(!dumped_parent_env.contains(PROFILE_API_KEY_NAME));
+    assert!(!dumped_parent_env.contains(PROFILE_API_KEY_VALUE));
+
+    // F1: corrupt `.secondchair.toml` + `--repo` must fail closed with ZERO HTTP calls.
+    let server_corrupt_cfg = MockServer::start().await;
+    fs::write(
+        repo_dir.join(".secondchair.toml"),
+        "schema_version = 1\n[broken\n",
+    )
+    .unwrap();
+    let env = TestEnv::with_pairs([
+        ("PATH", "./local-bin"),
+        (PROFILE_API_KEY_NAME, PROFILE_API_KEY_VALUE),
+        ("GITHUB_TOKEN", READ_TOKEN_SENTINEL),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+    ]);
+    let (code, stdout, _) = run_doctor_cli(
+        &[
+            "secondchair",
+            "doctor",
+            "--user-config",
+            cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--skip-versions",
+            "--repo",
+            "acme/widgets",
+            "--json",
+        ],
+        &sub_dir,
+        env,
+        TestEndpointOverrides {
+            github_api_base_url: Some(server_corrupt_cfg.uri()),
+            greptile_api_base_url: None,
+        },
+    )
+    .await;
+    assert_eq!(code, exit_code::RUNTIME);
+    assert!(
+        server_corrupt_cfg
+            .received_requests()
+            .await
+            .unwrap()
+            .is_empty(),
+        "corrupt .secondchair.toml must never send tokens to default API origin"
+    );
+    let json = parse_json_stdout(&stdout);
+    assert_eq!(find_check(&json, "repo.config")["status"], "fail");
+    assert_eq!(find_check(&json, "remote.probes")["status"], "skip");
+
+    // F7 + CodeRabbit #2: invalid token bytes keep `read_token_present == true` /
+    // `write_token_present == true`, and 404 on BOTH variable AND `/actions/variables`
+    // collection fails instead of reporting `empty`.
+    fs::remove_file(repo_dir.join(".secondchair.toml")).unwrap();
+    let server_404_private = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/private/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server_404_private)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/repos/acme/private/actions/variables/SECONDCHAIR_STATE",
+        ))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server_404_private)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/private/actions/variables"))
+        .and(query_param("per_page", "1"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server_404_private)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 7,
+            "login": "maintainer",
+            "type": "User"
+        })))
+        .mount(&server_404_private)
+        .await;
+
+    let env = TestEnv::with_pairs([
+        ("PATH", "./local-bin"),
+        (PROFILE_API_KEY_NAME, PROFILE_API_KEY_VALUE),
+        ("GITHUB_TOKEN", READ_TOKEN_SENTINEL),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+    ]);
+    let (code, stdout, _) = run_doctor_cli(
+        &[
+            "secondchair",
+            "doctor",
+            "--user-config",
+            cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--skip-versions",
+            "--repo",
+            "acme/private",
+            "--json",
+        ],
+        &sub_dir,
+        env,
+        TestEndpointOverrides {
+            github_api_base_url: Some(server_404_private.uri()),
+            greptile_api_base_url: None,
+        },
+    )
+    .await;
+    assert_eq!(code, exit_code::RUNTIME);
+    let json = parse_json_stdout(&stdout);
+    assert_eq!(json["data"]["remote"]["state"]["reachable"], false);
+    assert!(json["data"]["remote"]["state"].get("budget_tier").is_none());
+    assert_eq!(find_check(&json, "remote.state_variable")["status"], "fail");
+
+    // F7: invalid control byte in both tokens keeps `*_token_present == true`.
+    let env = TestEnv::with_pairs([
+        ("PATH", "./local-bin"),
+        (PROFILE_API_KEY_NAME, PROFILE_API_KEY_VALUE),
+        ("GITHUB_TOKEN", "ghp_bad\ntoken"),
+        ("SECONDCHAIR_GITHUB_TOKEN", "ghp_bad\rtoken"),
+    ]);
+    let (code, stdout, _) = run_doctor_cli(
+        &[
+            "secondchair",
+            "doctor",
+            "--user-config",
+            cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--skip-versions",
+            "--repo",
+            "acme/private",
+            "--json",
+        ],
+        &sub_dir,
+        env,
+        TestEndpointOverrides {
+            github_api_base_url: Some(server_404_private.uri()),
+            greptile_api_base_url: None,
+        },
+    )
+    .await;
+    assert_eq!(code, exit_code::RUNTIME);
+    let json = parse_json_stdout(&stdout);
+    assert_eq!(json["data"]["remote"]["read_token_present"], true);
+    assert_eq!(json["data"]["remote"]["pr_read_probe"]["present"], true);
+    assert_eq!(json["data"]["remote"]["write_token_present"], true);
+    assert_eq!(
+        json["data"]["remote"]["write_identity_probe"]["present"],
+        true
+    );
+
+    // F4 + F5/CodeRabbit #1:
+    // (a) Compiler warnings from `sync` (e.g. `emit_sourcery` or `emit_greptile` rebase without
+    //     incremental) appear in human `secondchair doctor` output (and are suppressed under `-q`).
+    // (b) Corrupt UserConfig or unknown `[local].profiles` skips `repo.sync` instead of emitting
+    //     false `obsolete_kept` / `sync --prune` warnings.
+    let sync_warn_repo_toml = r#"schema_version = 1
+
+[sync]
+enabled = true
+
+[triggers.vendor_native]
+auto_review = false
+incremental = false
+rebase = true
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+"#;
+    fs::write(repo_dir.join(".secondchair.toml"), sync_warn_repo_toml).unwrap();
+    let parsed_warn_repo = RepoConfig::from_toml_str(sync_warn_repo_toml).unwrap();
+    let warn_plan = plan_sync(&repo_dir, &parsed_warn_repo, &[]).unwrap();
+    assert!(
+        !warn_plan.warnings.is_empty(),
+        "expected greptile rebase sync warning"
+    );
+    apply_sync(
+        &repo_dir,
+        &warn_plan,
+        &parsed_warn_repo.sync,
+        SyncApplyOptions::default(),
+        &FixedClock(fixed_now()),
+    )
+    .unwrap();
+
+    let env = TestEnv::with_pairs([
+        ("PATH", "./local-bin"),
+        (PROFILE_API_KEY_NAME, PROFILE_API_KEY_VALUE),
+    ]);
+    let (code, human_out, _) = run_doctor_cli(
+        &[
+            "secondchair",
+            "doctor",
+            "--user-config",
+            cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--skip-versions",
+        ],
+        &sub_dir,
+        env,
+        TestEndpointOverrides::default(),
+    )
+    .await;
+    assert_eq!(code, exit_code::SUCCESS);
+    assert!(
+        human_out.contains("warning:") && human_out.contains("rebase"),
+        "expected compiler sync warning detail in human output:\n{human_out}"
+    );
+
+    // Under `-q`, detail warning lines are suppressed while check rows still render.
+    let env = TestEnv::with_pairs([
+        ("PATH", "./local-bin"),
+        (PROFILE_API_KEY_NAME, PROFILE_API_KEY_VALUE),
+    ]);
+    let (code, quiet_out, _) = run_doctor_cli(
+        &[
+            "secondchair",
+            "doctor",
+            "-q",
+            "--user-config",
+            cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--skip-versions",
+        ],
+        &sub_dir,
+        env,
+        TestEndpointOverrides::default(),
+    )
+    .await;
+    assert_eq!(code, exit_code::SUCCESS);
+    assert!(!quiet_out.contains("         warning:"));
+
+    // F4: with corrupt UserConfig, `repo.sync` MUST be `skipped` (never `clean_with_obsolete`).
+    let bad_user_cfg = tmp.path().join("bad-user.toml");
+    fs::write(&bad_user_cfg, "schema_version = 1\n[broken\n").unwrap();
+    set_mode(&bad_user_cfg, 0o600);
+    let (code, stdout, _) = run_doctor_cli(
+        &[
+            "secondchair",
+            "doctor",
+            "--user-config",
+            bad_user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--skip-versions",
+            "--json",
+        ],
+        &sub_dir,
+        TestEnv::default(),
+        TestEndpointOverrides::default(),
+    )
+    .await;
+    assert_eq!(code, exit_code::RUNTIME);
+    let json = parse_json_stdout(&stdout);
+    assert_eq!(json["data"]["repo"]["sync"]["status"], "skipped");
+    assert_eq!(find_check(&json, "repo.sync")["status"], "skip");
+
+    // F2 + F3 hermetic checks:
+    // (1) Unpinned subpath action must WARN (never false PASS).
+    // (2) Custom workflow without `actions/checkout` and SHA-pinned secondchair must PASS with no bogus `@v6` warning.
+    // (3) Unsanitized `checkout_ref` text must not be echoed verbatim.
+    // (4) Hermetic SHA-pinned workflow annotated with current `DEFAULT_ACTION_REF` reports `action_pin_stale == false`.
+    let wf_dir = repo_dir.join(".github").join("workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    let subpath_wf = format!(
+        r#"# secondchair-workflow-template: v2
+name: secondchair
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@{SHA_PIN} # v6.1.0
+      - uses: myorg/secondchair/subpath@{DEFAULT_ACTION_REF}
+        with:
+          github-read-token: ${{{{ github.token }}}}
+"#
+    );
+    fs::write(wf_dir.join("secondchair.yml"), &subpath_wf).unwrap();
+    let env = TestEnv::with_pairs([
+        ("PATH", "./local-bin"),
+        (PROFILE_API_KEY_NAME, PROFILE_API_KEY_VALUE),
+    ]);
+    let (_, stdout, _) = run_doctor_cli(
+        &[
+            "secondchair",
+            "doctor",
+            "--user-config",
+            cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--skip-versions",
+            "--json",
+        ],
+        &sub_dir,
+        env,
+        TestEndpointOverrides::default(),
+    )
+    .await;
+    let json = parse_json_stdout(&stdout);
+    assert_eq!(
+        json["data"]["repo"]["workflow"]["action_pinned_to_sha"],
+        false
+    );
+    assert_eq!(
+        find_check(&json, "repo.workflow_pins")["status"],
+        "warn",
+        "unpinned subpath action must never produce false PASS: {json:#}"
+    );
+
+    // (2) + (4): No `actions/checkout` + SHA-pinned secondchair matching `DEFAULT_ACTION_REF` -> PASS, `action_pin_stale == false`.
+    let no_checkout_wf = format!(
+        r#"# secondchair-workflow-template: v2
+name: secondchair
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: eshaffer321/secondchair@{SHA_PIN} # {DEFAULT_ACTION_REF}
+        with:
+          github-read-token: ${{{{ github.token }}}}
+"#
+    );
+    fs::write(wf_dir.join("secondchair.yml"), &no_checkout_wf).unwrap();
+    let env = TestEnv::with_pairs([
+        ("PATH", "./local-bin"),
+        (PROFILE_API_KEY_NAME, PROFILE_API_KEY_VALUE),
+    ]);
+    let (_, stdout, _) = run_doctor_cli(
+        &[
+            "secondchair",
+            "doctor",
+            "--user-config",
+            cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--skip-versions",
+            "--json",
+        ],
+        &sub_dir,
+        env,
+        TestEndpointOverrides::default(),
+    )
+    .await;
+    let json = parse_json_stdout(&stdout);
+    assert_eq!(json["data"]["repo"]["workflow"]["action_pin_stale"], false);
+    assert_eq!(find_check(&json, "repo.workflow_pins")["status"], "pass");
+    assert!(!stdout.contains("actions/checkout@v6"));
+
+    // (3): Weird/unvalidated `actions/checkout` ref must not be echoed verbatim.
+    let weird_checkout_sentinel = "RAW_BRANCH_SENTINEL_DO_NOT_ECHO";
+    let weird_checkout_wf = format!(
+        r#"# secondchair-workflow-template: v2
+name: secondchair
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@{weird_checkout_sentinel}
+      - uses: eshaffer321/secondchair@{SHA_PIN} # {DEFAULT_ACTION_REF}
+        with:
+          github-read-token: ${{{{ github.token }}}}
+"#
+    );
+    fs::write(wf_dir.join("secondchair.yml"), &weird_checkout_wf).unwrap();
+    let env = TestEnv::with_pairs([
+        ("PATH", "./local-bin"),
+        (PROFILE_API_KEY_NAME, PROFILE_API_KEY_VALUE),
+    ]);
+    let (_, stdout, _) = run_doctor_cli(
+        &[
+            "secondchair",
+            "doctor",
+            "--user-config",
+            cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--skip-versions",
+            "--json",
+        ],
+        &sub_dir,
+        env,
+        TestEndpointOverrides::default(),
+    )
+    .await;
+    assert!(
+        !stdout.contains(weird_checkout_sentinel),
+        "raw checkout ref leaked into doctor output:\n{stdout}"
+    );
+    let json = parse_json_stdout(&stdout);
+    assert_eq!(find_check(&json, "repo.workflow_pins")["status"], "warn");
 }
 
 #[test]

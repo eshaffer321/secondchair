@@ -1212,6 +1212,34 @@ impl GitHubWriteHttpClient {
             core: GitHubHttpCore::new(config, token)?,
         })
     }
+
+    /// Strictly read-only, single-page collection probe
+    /// (`GET /repos/{owner}/{repo}/actions/variables?per_page=1`) used to
+    /// distinguish an absent variable from missing repository or
+    /// `Actions variables` access when `GET .../variables/{name}` returns 404.
+    pub(crate) async fn probe_actions_variables_access(
+        &self,
+        repo: &RepoSlug,
+    ) -> Result<(), GitHubError> {
+        let url = self.core.endpoint_url(&[
+            "repos",
+            repo.owner(),
+            repo.name(),
+            "actions",
+            "variables",
+        ])?;
+        let query = [("per_page", "1")];
+        let (_wire, _, _) = self
+            .core
+            .get_json::<WireActionsVariableList>(
+                url,
+                &query,
+                HINT_FORBIDDEN_VARIABLES,
+                "probe_actions_variables_access",
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -1679,6 +1707,13 @@ fn parse_wire_sha(raw: &str) -> Result<CommitSha, GitHubError> {
 }
 
 // --- Private wire DTOs for GitHub REST JSON ---
+
+#[derive(Deserialize)]
+struct WireActionsVariableList {
+    #[serde(default)]
+    #[allow(dead_code)]
+    total_count: Option<u64>,
+}
 
 #[derive(Deserialize)]
 struct WireAuthenticatedUser {

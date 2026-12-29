@@ -38,14 +38,14 @@ use serde::Serialize;
 use crate::cli::TestEndpointOverrides;
 use crate::cli::init::{
     DEFAULT_ACTION_REF, DEFAULT_ACTION_REPO, MAX_INIT_SNAPSHOT_BYTES, WORKFLOW_RELATIVE_PATH,
-    WorkflowRenderOptions, render_workflow_with_options, workflow_pin_warning_for_pins,
+    WorkflowRenderOptions, render_workflow_with_options,
 };
 use crate::cli::output::JsonError;
 use crate::cli::workflow::{
-    DEFAULT_CHECKOUT_REF, LEGACY_PLACEHOLDER_ACTION_REPO, ScannedUses, ScannedWorkflow,
+    DEFAULT_CHECKOUT_ACTION, LEGACY_PLACEHOLDER_ACTION_REPO, ScannedUses, ScannedWorkflow,
     WORKFLOW_TEMPLATE_VERSION, WorkflowLintFinding, WorkflowLintSeverity, WorkflowTriggerMode,
-    extract_semver_tag_from_comment, is_checkout_action, is_valid_action_ref, lint_messages,
-    lint_workflow_and_config, lint_workflow_fork_checkout, parse_semver_tag,
+    extract_semver_tag_from_comment, is_checkout_action, is_safe_checkout_ref, is_valid_action_ref,
+    lint_messages, lint_workflow_and_config, lint_workflow_fork_checkout, parse_semver_tag,
     resolve_preserved_action_uses, resolve_preserved_checkout_uses, scan_workflow,
     validate_managed_workflow,
 };
@@ -242,6 +242,8 @@ pub struct DoctorSyncReport {
     pub drifted_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub obsolete_kept: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// `.github/workflows/secondchair.yml` template, pin, and fork-safety details.
@@ -446,6 +448,7 @@ pub(crate) async fn execute_doctor(
     // --- 1b. Trusted UserConfig check (symlinks allowed; 0644 warns vs 0600) ---
     let (user_cfg, user_cfg_report, user_cfg_check) =
         inspect_user_config(paths.user_config.as_deref(), env.as_ref());
+    let user_cfg_failed = user_cfg_check.status == DoctorStatus::Fail;
     if user_cfg_check.status == DoctorStatus::Warn {
         push_warning(user_cfg_check.message.clone());
     }
@@ -495,6 +498,7 @@ pub(crate) async fn execute_doctor(
     };
 
     // --- 2. Repository checks ---
+    let repo_cfg_failed = repo_cfg_check.status == DoctorStatus::Fail;
     if repo_cfg_check.status == DoctorStatus::Warn {
         push_warning(repo_cfg_check.message.clone());
     }
@@ -502,10 +506,12 @@ pub(crate) async fn execute_doctor(
 
     // Check `[local].profiles` against loaded `UserConfig` when both are valid.
     let mut resolved_local_profiles: Vec<(&ProviderName, &LocalProfileConfig)> = Vec::new();
+    let mut local_profiles_failed = false;
     if let (Some(user), Some(repo)) = (user_cfg.as_ref(), repo_cfg.as_ref()) {
         match resolve_local_profiles(user, Some(repo)) {
             Ok(resolved) => resolved_local_profiles = resolved,
             Err(err) => {
+                local_profiles_failed = true;
                 checks.push(DoctorCheck {
                     id: "repo.local_profiles",
                     section: DoctorSection::Repo,
@@ -553,8 +559,15 @@ pub(crate) async fn execute_doctor(
     }
 
     // 2b. Read-only `sync --check` (including obsolete lockfile entries).
-    let (sync_report, sync_check, sync_warnings) =
-        inspect_repo_sync(&repo_root, repo_cfg.as_ref(), &resolved_local_profiles);
+    // Skip when UserConfig or `[local].profiles` failed so `plan_sync` does not
+    // run with an artificially empty local-profile set and emit false `obsolete_kept`
+    // or `sync --prune` warnings.
+    let (sync_report, sync_check, sync_warnings) = inspect_repo_sync(
+        &repo_root,
+        repo_cfg.as_ref(),
+        &resolved_local_profiles,
+        user_cfg_failed || local_profiles_failed,
+    );
     for w in sync_warnings {
         push_warning(w);
     }
@@ -595,12 +608,26 @@ pub(crate) async fn execute_doctor(
     };
 
     // --- 3. Opt-in read-only remote GitHub checks (`--repo <owner/repo> [--pr <N>]`) ---
+    // Fail closed when repository config failed to load (corrupt, symlinked, or
+    // missing explicit `--config`) so tokens for a custom GitHub Enterprise origin
+    // are never sent to default `https://api.github.com`.
+    let remote_skip_reason = if repo_cfg_failed {
+        Some(
+            "skipped remote GitHub probes because repository config failed to load (refusing to fall back to default API origin)",
+        )
+    } else if !remote_trust_ok {
+        Some(
+            "skipped remote GitHub probes because custom API origin is not approved in user config",
+        )
+    } else {
+        None
+    };
     let remote_section = if let Some(ref repo_slug) = args.repo {
         let (remote, remote_checks) = inspect_remote(
             repo_slug,
             args.pr,
             repo_cfg.as_ref(),
-            remote_trust_ok,
+            remote_skip_reason,
             env.as_ref(),
             clock,
             #[cfg(any(test, feature = "test-support"))]
@@ -957,10 +984,15 @@ fn resolve_executable_on_path(program: &str, cwd: &Path, env: &dyn EnvLookup) ->
         if dir.as_os_str().is_empty() {
             continue;
         }
+        let resolved_dir = if dir.is_absolute() {
+            dir
+        } else {
+            cwd.join(&dir)
+        };
         #[cfg(windows)]
         {
             for ext in &exts {
-                let candidate = dir.join(format!("{program}{ext}"));
+                let candidate = resolved_dir.join(format!("{program}{ext}"));
                 match classify_exec_candidate(&candidate) {
                     ExecLookup::Found(found) => return ExecLookup::Found(found),
                     ExecLookup::NotExecutable => saw_non_executable = true,
@@ -970,7 +1002,7 @@ fn resolve_executable_on_path(program: &str, cwd: &Path, env: &dyn EnvLookup) ->
         }
         #[cfg(not(windows))]
         {
-            let candidate = dir.join(program);
+            let candidate = resolved_dir.join(program);
             match classify_exec_candidate(&candidate) {
                 ExecLookup::Found(found) => return ExecLookup::Found(found),
                 ExecLookup::NotExecutable => saw_non_executable = true,
@@ -1249,24 +1281,22 @@ async fn probe_executable_version(
 }
 
 fn extract_sanitized_version_line(raw: &str, needles: &[String]) -> Option<String> {
+    // Strip ANSI/control/bidi characters and redact the COMPLETE output BEFORE
+    // splitting lines so multiline secrets cannot evade matching via truncation.
     let cleaned = strip_terminal_and_control(raw);
-    let first_line = cleaned
+    let (redacted, _) = redact_and_tail_bounded(&cleaned, needles, usize::MAX);
+    let first_line = redacted
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())?;
-    let (redacted, _) = redact_and_tail_bounded(first_line, needles, first_line.len().max(256));
-    let trimmed = redacted.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.len() <= MAX_VERSION_LINE_BYTES {
-        return Some(trimmed.to_owned());
+    if first_line.len() <= MAX_VERSION_LINE_BYTES {
+        return Some(first_line.to_owned());
     }
     let mut end = MAX_VERSION_LINE_BYTES;
-    while end > 0 && !trimmed.is_char_boundary(end) {
+    while end > 0 && !first_line.is_char_boundary(end) {
         end -= 1;
     }
-    Some(format!("{}...", &trimmed[..end]))
+    Some(format!("{}...", &first_line[..end]))
 }
 
 async fn inspect_local_state(
@@ -1580,6 +1610,7 @@ fn inspect_repo_sync(
     repo_root: &Path,
     repo_cfg: Option<&RepoConfig>,
     local_profiles: &[(&ProviderName, &LocalProfileConfig)],
+    local_profiles_unavailable: bool,
 ) -> (DoctorSyncReport, DoctorCheck, Vec<String>) {
     let Some(cfg) = repo_cfg else {
         return (
@@ -1588,6 +1619,7 @@ fn inspect_repo_sync(
                 enabled: false,
                 drifted_paths: Vec::new(),
                 obsolete_kept: Vec::new(),
+                warnings: Vec::new(),
             },
             DoctorCheck {
                 id: "repo.sync",
@@ -1607,6 +1639,7 @@ fn inspect_repo_sync(
                 enabled: false,
                 drifted_paths: Vec::new(),
                 obsolete_kept: Vec::new(),
+                warnings: Vec::new(),
             },
             DoctorCheck {
                 id: "repo.sync",
@@ -1614,6 +1647,31 @@ fn inspect_repo_sync(
                 status: DoctorStatus::Pass,
                 message: "unified config sync is disabled (`sync.enabled = false`)".to_owned(),
                 hint: None,
+            },
+            Vec::new(),
+        );
+    }
+
+    if local_profiles_unavailable {
+        return (
+            DoctorSyncReport {
+                status: DoctorSyncStatus::Skipped,
+                enabled: true,
+                drifted_paths: Vec::new(),
+                obsolete_kept: Vec::new(),
+                warnings: Vec::new(),
+            },
+            DoctorCheck {
+                id: "repo.sync",
+                section: DoctorSection::Repo,
+                status: DoctorStatus::Skip,
+                message:
+                    "skipped `sync --check` because user config or `[local].profiles` failed to resolve"
+                        .to_owned(),
+                hint: Some(
+                    "fix user config or `[local].profiles` errors before checking compiled targets"
+                        .to_owned(),
+                ),
             },
             Vec::new(),
         );
@@ -1628,6 +1686,7 @@ fn inspect_repo_sync(
                     enabled: true,
                     drifted_paths: Vec::new(),
                     obsolete_kept: Vec::new(),
+                    warnings: Vec::new(),
                 },
                 DoctorCheck {
                     id: "repo.sync",
@@ -1652,6 +1711,7 @@ fn inspect_repo_sync(
                         enabled: true,
                         drifted_paths: Vec::new(),
                         obsolete_kept: report.obsolete_kept,
+                        warnings: sync_warnings.clone(),
                     },
                     DoctorCheck {
                         id: "repo.sync",
@@ -1674,6 +1734,7 @@ fn inspect_repo_sync(
                         enabled: true,
                         drifted_paths: Vec::new(),
                         obsolete_kept: Vec::new(),
+                        warnings: sync_warnings.clone(),
                     },
                     DoctorCheck {
                         id: "repo.sync",
@@ -1694,6 +1755,7 @@ fn inspect_repo_sync(
                         enabled: true,
                         drifted_paths: Vec::new(),
                         obsolete_kept: Vec::new(),
+                        warnings: Vec::new(),
                     },
                     DoctorCheck {
                         id: "repo.sync",
@@ -1716,6 +1778,7 @@ fn inspect_repo_sync(
                     enabled: true,
                     drifted_paths,
                     obsolete_kept: Vec::new(),
+                    warnings: Vec::new(),
                 },
                 DoctorCheck {
                     id: "repo.sync",
@@ -1736,6 +1799,7 @@ fn inspect_repo_sync(
                 enabled: true,
                 drifted_paths: Vec::new(),
                 obsolete_kept: Vec::new(),
+                warnings: Vec::new(),
             },
             DoctorCheck {
                 id: "repo.sync",
@@ -1752,6 +1816,7 @@ fn inspect_repo_sync(
                 enabled: true,
                 drifted_paths: Vec::new(),
                 obsolete_kept: Vec::new(),
+                warnings: Vec::new(),
             },
             DoctorCheck {
                 id: "repo.sync",
@@ -2206,7 +2271,6 @@ fn inspect_workflow(
     // 3. Action pin & stale version comparison against current binary version.
     let (checkout_uses, action_uses) = find_workflow_action_and_checkout(&scanned);
     let checkout_pinned_to_sha = checkout_uses.is_some_and(|u| u.is_full_sha);
-    let checkout_ref = checkout_uses.map_or(DEFAULT_CHECKOUT_REF, |u| u.git_ref.as_str());
 
     let (
         action_repo,
@@ -2277,27 +2341,47 @@ fn inspect_workflow(
                 ));
             }
 
-            if let (Some(repo_str), Some(ref_str)) = (&safe_repo, &safe_ref)
-                && let Some(unpinned_msg) =
-                    workflow_pin_warning_for_pins(checkout_ref, repo_str, ref_str)
+            if !uses.is_full_sha {
+                if let (Some(repo_str), Some(ref_str)) = (&safe_repo, &safe_ref) {
+                    pin_issues.push(format!(
+                        "replace `{repo_str}@{ref_str}` in `{WORKFLOW_RELATIVE_PATH}` with a full commit SHA before enabling in production"
+                    ));
+                } else if safe_ref.is_some() {
+                    pin_issues.push(format!(
+                        "pin the `secondchair` action in `{WORKFLOW_RELATIVE_PATH}` to a full commit SHA before enabling in production"
+                    ));
+                }
+            }
+            if let Some(co) = checkout_uses
+                && !co.is_full_sha
             {
-                pin_issues.push(unpinned_msg);
-            } else if !checkout_pinned_to_sha && checkout_uses.is_some() {
-                pin_issues.push(format!(
-                    "pin `actions/checkout` in `{WORKFLOW_RELATIVE_PATH}` to a full commit SHA before enabling in production"
-                ));
+                if is_safe_checkout_ref(&co.git_ref) {
+                    pin_issues.push(format!(
+                        "replace `{DEFAULT_CHECKOUT_ACTION}@{}` in `{WORKFLOW_RELATIVE_PATH}` with a full commit SHA before enabling in production",
+                        co.git_ref
+                    ));
+                } else {
+                    pin_issues.push(format!(
+                        "pin `{DEFAULT_CHECKOUT_ACTION}` in `{WORKFLOW_RELATIVE_PATH}` to a full commit SHA before enabling in production"
+                    ));
+                }
             }
 
             let check = if pin_issues.is_empty() {
                 let ver_suffix = annotated
                     .as_ref()
                     .map_or_else(String::new, |v| format!(" ({})", v.raw));
+                let target_desc = if checkout_uses.is_some() {
+                    format!("`{DEFAULT_CHECKOUT_ACTION}` and `secondchair`{ver_suffix}")
+                } else {
+                    format!("`secondchair`{ver_suffix}")
+                };
                 DoctorCheck {
                     id: "repo.workflow_pins",
                     section: DoctorSection::Repo,
                     status: DoctorStatus::Pass,
                     message: format!(
-                        "`{WORKFLOW_RELATIVE_PATH}` pins `actions/checkout` and `secondchair`{ver_suffix} to full commit SHAs"
+                        "`{WORKFLOW_RELATIVE_PATH}` pins {target_desc} to full commit SHAs"
                     ),
                     hint: None,
                 }
@@ -2381,7 +2465,7 @@ async fn inspect_remote(
     repo: &RepoSlug,
     pr: Option<PrNumber>,
     repo_cfg: Option<&RepoConfig>,
-    remote_trust_ok: bool,
+    remote_skip_reason: Option<&'static str>,
     env: &dyn EnvLookup,
     clock: Arc<dyn Clock>,
     #[cfg(any(test, feature = "test-support"))] overrides: Option<&TestEndpointOverrides>,
@@ -2414,11 +2498,11 @@ async fn inspect_remote(
         ledger_entries: 0,
     };
 
-    if !remote_trust_ok {
+    if let Some(reason) = remote_skip_reason {
         let skipped = DoctorTokenProbe {
             present: false,
             status: DoctorStatus::Skip,
-            detail: Some("skipped due to unapproved custom API origin".to_owned()),
+            detail: Some(reason.to_owned()),
         };
         let section = DoctorRemoteSection {
             repo: repo.clone(),
@@ -2436,7 +2520,7 @@ async fn inspect_remote(
                 id: "remote.probes",
                 section: DoctorSection::Remote,
                 status: DoctorStatus::Skip,
-                message: "skipped remote GitHub probes because custom API origin is not approved in user config".to_owned(),
+                message: reason.to_owned(),
                 hint: None,
             }],
         );
@@ -2702,6 +2786,7 @@ async fn inspect_remote(
             )
         }
         Err(err) => {
+            read_token_present = true;
             let msg = format!("`{GITHUB_READ_TOKEN_ENV}` rejected: {err}");
             checks.push(DoctorCheck {
                 id: "remote.read_token",
@@ -2820,27 +2905,60 @@ async fn inspect_remote(
                             ));
                         }
                         Err(GitHubError::NotFound) => {
-                            state_report.reachable = true;
-                            state_report.exists = false;
-                            state_report.schema_valid = true;
-                            state_report.budget_tier = Some(StateBudgetTier::Empty);
-                            checks.push(DoctorCheck {
-                                id: "remote.state_variable",
-                                section: DoctorSection::Remote,
-                                status: DoctorStatus::Pass,
-                                message: format!(
-                                    "`{variable_name}` does not exist yet on `{repo}` (created automatically on first CI write)"
-                                ),
-                                hint: None,
-                            });
-                            checks.push(build_budget_tier_check(
-                                &variable_name,
-                                StateBudgetTier::Empty,
-                                0,
-                                max_bytes,
-                                reserve_limit_bytes,
-                                0,
-                            ));
+                            // GitHub returns 404 both when the variable does not exist yet
+                            // and when a token lacks access to a private repository or
+                            // `Actions variables`. Verify collection access read-only before
+                            // reporting the variable as absent and healthy.
+                            match client.probe_actions_variables_access(repo).await {
+                                Ok(()) => {
+                                    state_report.reachable = true;
+                                    state_report.exists = false;
+                                    state_report.schema_valid = true;
+                                    state_report.budget_tier = Some(StateBudgetTier::Empty);
+                                    checks.push(DoctorCheck {
+                                        id: "remote.state_variable",
+                                        section: DoctorSection::Remote,
+                                        status: DoctorStatus::Pass,
+                                        message: format!(
+                                            "`{variable_name}` does not exist yet on `{repo}` (`Actions variables` read access verified; created automatically on first CI write)"
+                                        ),
+                                        hint: None,
+                                    });
+                                    checks.push(build_budget_tier_check(
+                                        &variable_name,
+                                        StateBudgetTier::Empty,
+                                        0,
+                                        max_bytes,
+                                        reserve_limit_bytes,
+                                        0,
+                                    ));
+                                }
+                                Err(GitHubError::NotFound) => {
+                                    checks.push(DoctorCheck {
+                                        id: "remote.state_variable",
+                                        section: DoctorSection::Remote,
+                                        status: DoctorStatus::Fail,
+                                        message: format!(
+                                            "HTTP 404 accessing Actions variables on `{repo}`: repository not found or `{GITHUB_WRITE_TOKEN_ENV}` lacks repository / `Actions variables` access"
+                                        ),
+                                        hint: Some(
+                                            "verify `--repo` spelling and grant `Variables: read and write` on this repository to `SECONDCHAIR_GITHUB_TOKEN`"
+                                                .to_owned(),
+                                        ),
+                                    });
+                                }
+                                Err(err) => {
+                                    let (msg, hint) =
+                                        format_state_var_error(&variable_name, repo, &err);
+                                    checks.push(DoctorCheck {
+                                        id: "remote.state_variable",
+                                        section: DoctorSection::Remote,
+                                        status: DoctorStatus::Fail,
+                                        message: msg,
+                                        hint,
+                                    });
+                                }
+                            }
                         }
                         Err(err) => {
                             let (msg, hint) = format_state_var_error(&variable_name, repo, &err);
@@ -2997,6 +3115,7 @@ async fn inspect_remote(
             }
         }
         Err(err) => {
+            write_token_present = true;
             let msg = format!("`{GITHUB_WRITE_TOKEN_ENV}` rejected: {err}");
             checks.push(DoctorCheck {
                 id: "remote.write_token",
@@ -3174,7 +3293,11 @@ const fn status_tag(status: DoctorStatus) -> &'static str {
 }
 
 /// Renders a [`DoctorReport`] as a structured, secret-free human report on `out`.
-pub fn write_human_doctor<W: Write>(out: &mut W, report: &DoctorReport) -> io::Result<()> {
+pub fn write_human_doctor<W: Write>(
+    out: &mut W,
+    report: &DoctorReport,
+    quiet: bool,
+) -> io::Result<()> {
     writeln!(out, "secondchair doctor (v{})", report.version)?;
 
     for (section, header) in [
@@ -3209,17 +3332,27 @@ pub fn write_human_doctor<W: Write>(out: &mut W, report: &DoctorReport) -> io::R
                 check.id,
                 check.message
             )?;
-            if let Some(ref hint) = check.hint {
+            if !quiet && let Some(ref hint) = check.hint {
                 writeln!(out, "         hint: {hint}")?;
             }
-        }
-        if section == DoctorSection::Repo && !report.repo.native_auto_review_findings.is_empty() {
-            for finding in &report.repo.native_auto_review_findings {
-                writeln!(
-                    out,
-                    "         finding ({}): {}",
-                    finding.path, finding.message
-                )?;
+            if !quiet && check.id == "repo.sync" {
+                for warning in &report.repo.sync.warnings {
+                    writeln!(out, "         warning: {warning}")?;
+                }
+            }
+            if !quiet && check.id == "repo.native_auto_review" {
+                for finding in &report.repo.native_auto_review_findings {
+                    writeln!(
+                        out,
+                        "         finding ({}): {}",
+                        finding.path, finding.message
+                    )?;
+                }
+            }
+            if !quiet && check.id == "repo.workflow_lint" && report.repo.workflow.lint.len() > 1 {
+                for finding in report.repo.workflow.lint.iter().skip(1) {
+                    writeln!(out, "         lint: {}", finding.message)?;
+                }
             }
         }
     }
@@ -3307,10 +3440,20 @@ mod tests {
 
     #[test]
     fn version_line_sanitization_strips_ansi_and_redacts_secrets() {
-        let needles = vec!["super_secret_token_999".to_owned()];
+        let needles = vec![
+            "super_secret_token_999".to_owned(),
+            "multiline_part1\nmultiline_part2".to_owned(),
+        ];
         let raw = "\n\x1b[32mtool 1.2.3 key=super_secret_token_999\x1b[0m\nsecond line\n";
         let sanitized = extract_sanitized_version_line(raw, &needles).unwrap();
         assert_eq!(sanitized, "tool 1.2.3 key=[REDACTED]");
         assert!(!sanitized.contains("super_secret_token_999"));
+
+        // Multiline secret spanning line 1 -> line 2 must be redacted BEFORE splitting lines.
+        let multiline_raw = "tool 1.2.3 multiline_part1\nmultiline_part2 suffix\n";
+        let multiline_sanitized = extract_sanitized_version_line(multiline_raw, &needles).unwrap();
+        assert_eq!(multiline_sanitized, "tool 1.2.3 [REDACTED] suffix");
+        assert!(!multiline_sanitized.contains("multiline_part1"));
+        assert!(!multiline_sanitized.contains("multiline_part2"));
     }
 }
