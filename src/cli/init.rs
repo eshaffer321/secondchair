@@ -1320,29 +1320,18 @@ fn run_workflow_lifecycle(
         })?;
 
     // Write exclusive `create_new` backup `<workflow>.bak.<unix>` BEFORE
-    // atomically replacing the existing workflow — re-verifying tracked dirs
-    // and the target workflow's non-symlink identity first so a post-preflight
-    // symlink swap never writes an orphaned `.bak.<unix>` file.
+    // atomically replacing the existing workflow — re-verifying tracked dirs,
+    // non-symlink identity, and captured snapshot bytes first so a concurrent
+    // swap or edit never writes a stale/orphaned `.bak.<unix>` file.
     let existed = existing.is_some();
     let backup_rel = if let Some((existing_verified, _)) = existing.as_ref() {
-        for dir in &tracked_dirs {
-            fs_guard::verify_tracked_dir(dir).map_err(map_verify_dir_error)?;
-        }
-        let pre_backup_meta =
-            fs::symlink_metadata(&workflow_path).map_err(|_| CliError::SymlinkRefused {
-                path: workflow_path.clone(),
-            })?;
-        if pre_backup_meta.file_type().is_symlink() || !pre_backup_meta.file_type().is_file() {
-            return Err(CliError::SymlinkRefused {
-                path: workflow_path,
-            });
-        }
-        #[cfg(unix)]
-        if existing_file_id.is_some_and(|expected_id| file_id(&pre_backup_meta) != expected_id) {
-            return Err(CliError::SymlinkRefused {
-                path: workflow_path,
-            });
-        }
+        verify_workflow_snapshot_unchanged(
+            &workflow_path,
+            &existing_verified.bytes,
+            &tracked_dirs,
+            #[cfg(unix)]
+            existing_file_id,
+        )?;
         let unix_ts = clock.now().timestamp().max(0);
         let rel = fs_guard::create_exclusive_backup(
             repo_root,
@@ -1360,6 +1349,15 @@ fn run_workflow_lifecycle(
     #[cfg(test)]
     if let Some(hook) = before_workflow_persist_hook {
         hook();
+    }
+    if let Some((existing_verified, _)) = existing.as_ref() {
+        verify_workflow_snapshot_unchanged(
+            &workflow_path,
+            &existing_verified.bytes,
+            &tracked_dirs,
+            #[cfg(unix)]
+            existing_file_id,
+        )?;
     }
     let _ = persist_staged(&workflow_path, staged, existed, &tracked_dirs)?;
     dir_guard.commit();
@@ -1385,6 +1383,44 @@ fn run_workflow_lifecycle(
         },
         warnings,
     ))
+}
+
+fn verify_workflow_snapshot_unchanged(
+    workflow_path: &Path,
+    expected_bytes: &[u8],
+    tracked_dirs: &[TrackedDir],
+    #[cfg(unix)] expected_file_id: Option<FileId>,
+) -> Result<(), CliError> {
+    for dir in tracked_dirs {
+        fs_guard::verify_tracked_dir(dir).map_err(map_verify_dir_error)?;
+    }
+    let current = fs_guard::read_verified_bounded(workflow_path, MAX_INIT_SNAPSHOT_BYTES)
+        .map_err(map_workflow_read_error)?;
+    #[cfg(unix)]
+    if let Some(expected_id) = expected_file_id {
+        let post_meta =
+            fs::symlink_metadata(workflow_path).map_err(|_| CliError::SymlinkRefused {
+                path: workflow_path.to_path_buf(),
+            })?;
+        if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+            return Err(CliError::SymlinkRefused {
+                path: workflow_path.to_path_buf(),
+            });
+        }
+        if file_id(&post_meta) != expected_id && current.bytes == expected_bytes {
+            return Err(CliError::UnmanagedWorkflow {
+                path: workflow_path.to_path_buf(),
+                reason: "workflow file was replaced concurrently during upgrade",
+            });
+        }
+    }
+    if current.bytes != expected_bytes {
+        return Err(CliError::UnmanagedWorkflow {
+            path: workflow_path.to_path_buf(),
+            reason: "workflow changed concurrently during upgrade",
+        });
+    }
+    Ok(())
 }
 
 fn workflow_drift_reason(managed: Option<&ManagedWorkflowState>) -> &'static str {
@@ -3236,5 +3272,90 @@ app_slug = "my-cr"
         assert!(safe.contains(&format!(
             "      - uses: {DEFAULT_ACTION_REPO}@{sha} # v0.3.0\n"
         )));
+    }
+
+    #[test]
+    fn upgrade_workflow_aborts_without_clobbering_concurrent_edits() {
+        let starter = render_starter_repo_config();
+        let cfg = RepoConfig::from_toml_str(starter).unwrap();
+        let v1_wf = render_workflow(&cfg)
+            .strip_prefix("# secondchair-workflow-template: v2\n")
+            .unwrap()
+            .replace(
+                &format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\""),
+                "- cron: \"*/15 * * * *\"",
+            );
+        let concurrent_edit = format!("{v1_wf}\n# concurrent user edit\n");
+
+        // 1. Concurrent in-place edit after preflight aborts BEFORE writing any `.bak.<unix>`.
+        let dir1 = tempdir().unwrap();
+        fs::write(dir1.path().join(REPO_CONFIG_FILENAME), starter).unwrap();
+        let wf_dir1 = dir1.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir1).unwrap();
+        let wf_path1 = wf_dir1.join("secondchair.yml");
+        fs::write(&wf_path1, &v1_wf).unwrap();
+
+        let edit_before_backup = || {
+            fs::write(&wf_path1, &concurrent_edit).unwrap();
+        };
+        let err1 = run_init_inner(
+            dir1.path(),
+            None,
+            None,
+            &InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            &SystemClock,
+            Some(&edit_before_backup),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err1.exit_code(), 3);
+        assert!(matches!(err1, CliError::UnmanagedWorkflow { .. }));
+        assert_eq!(fs::read_to_string(&wf_path1).unwrap(), concurrent_edit);
+        let entries1: Vec<_> = fs::read_dir(&wf_dir1)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries1,
+            vec!["secondchair.yml"],
+            "expected no backup when workflow changed before backup, found {entries1:?}"
+        );
+
+        // 2. Concurrent in-place edit between backup and persist aborts BEFORE replacing workflow.
+        let dir2 = tempdir().unwrap();
+        fs::write(dir2.path().join(REPO_CONFIG_FILENAME), starter).unwrap();
+        let wf_dir2 = dir2.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir2).unwrap();
+        let wf_path2 = wf_dir2.join("secondchair.yml");
+        fs::write(&wf_path2, &v1_wf).unwrap();
+
+        let edit_before_persist = || {
+            fs::write(&wf_path2, &concurrent_edit).unwrap();
+        };
+        let err2 = run_init_inner(
+            dir2.path(),
+            None,
+            None,
+            &InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            &SystemClock,
+            None,
+            Some(&edit_before_persist),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err2.exit_code(), 3);
+        assert!(matches!(err2, CliError::UnmanagedWorkflow { .. }));
+        assert_eq!(
+            fs::read_to_string(&wf_path2).unwrap(),
+            concurrent_edit,
+            "concurrent edit must not be clobbered by upgrade"
+        );
     }
 }
