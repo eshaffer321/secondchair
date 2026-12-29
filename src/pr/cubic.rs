@@ -120,9 +120,12 @@ fn first_reply_line_for_receipt<'a>(text: &'a str, receipt: &PendingReceipt) -> 
             }
             continue;
         }
-        if let Some(quoted) = trimmed.strip_prefix('>') {
+        if let Some(mut quoted) = trimmed.strip_prefix('>') {
             if saw_blank_after_blockquote {
                 return None;
+            }
+            while let Some(rest) = quoted.trim_start().strip_prefix('>') {
+                quoted = rest;
             }
             if let Some(marker) = parse_marker(quoted)
                 && (marker.provider.as_ref() != Some(&receipt.provider)
@@ -1160,8 +1163,11 @@ mod tests {
         let invalid_cases = [
             // Normal PR #68 acknowledgement reply.
             "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=1 -->\n\n@octocat I have started the AI code review. It will take a few minutes to complete.",
-            // Delayed reply quoting an earlier SHA, earlier attempt, or different provider.
+            // Delayed reply quoting an earlier SHA, earlier attempt, or different provider
+            // (including nested `>>` / `> >` blockquotes).
             "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
+            ">> @cubic-dev-ai review this PR\n>> <!-- secondchair:v1 provider=cubic sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
+            "> > @cubic-dev-ai review this PR\n> > <!-- secondchair:v1 provider=cubic sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=2 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
             "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=cubic sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=2 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
             "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=other sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
             "> @cubic-dev-ai review this PR\n> <!-- secondchair:v1 provider=none sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attempt=1 -->\n\n@octocat cubic can't start this review because you've reached your trial's review limit.",
