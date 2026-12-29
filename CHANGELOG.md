@@ -10,6 +10,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 - Capture remaining live `M0.8` `cubic` (paid/rolling rate-limit and benign-noop) and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11; cubic identity, `"cubic · AI code reviewer"` check run, `COMMENTED` review, `cubic.yaml` `reviews.enabled: false`, and manual `@cubic-dev-ai review this PR` + marker dispatch/reconcile verified via PR #67 and PR #68; cubic quoted trial-review-limit reply comment with zero check runs verified via PR #84 and PR #85.)*
 - Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).
 
+## [0.6.1] - 2026-12-29
+
+### Fixed
+- **`cubic` trial-review-limit reply classification & PR #84 `M0.8` fixture (PR #88 / #86):**
+  - Adds a linear, regex-free ASCII matcher (`first_reply_line_for_receipt`, `strip_leading_github_mention`, `matches_trial_review_limit_comment`) strictly inside `CubicAdapter::probe` (`src/pr/cubic.rs`, keeping `probe_helpers::issue_comment_matched_first_line` unchanged) to classify `cubic-dev-ai[bot]`'s quoted trial-review-limit reply (`@<handle> cubic can't start this review because you've reached your trial's review limit.`, emitted with zero check runs on live PRs #84 and #85) as `AttemptDisposition::QuotaDenied { retry_after: None, scope: LimitScope::RollingWindow, reason: "review_rate_limited" }`.
+  - Correlates any quoted `secondchair:v1` marker inside the leading blockquote (including nested `>>` / `> >` quote prefixes) via `crate::github::parse_marker` so delayed replies from an earlier SHA, earlier attempt, or different provider cannot settle or refund the active receipt.
+  - Adds sanitized PR #84 fixture `tests/fixtures/cubic/pr84_0a12cfa_issue_comments.json` alongside probe, negative prompt-injection/stale-marker, and end-to-end wiremock `cubic → coderabbit` cascade tests in `tests/cubic_adapter.rs`.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
