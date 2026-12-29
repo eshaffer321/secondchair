@@ -90,8 +90,23 @@ const MANAGED_ON_EVENTS: &[&str] = &[
     "workflow_dispatch",
 ];
 
-/// Managed `workflow_dispatch.inputs` keys.
-const MANAGED_DISPATCH_INPUTS: &[&str] = &["mode", "pr", "provider", "clear_pending"];
+/// Managed `workflow_dispatch.inputs` definitions emitted by `render_workflow`.
+const MANAGED_DISPATCH_INPUT_SPECS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "mode",
+        &[
+            ("type", "choice"),
+            ("options", "reconcile-all,dispatch,status,reset"),
+            ("default", "reconcile-all"),
+        ],
+    ),
+    ("pr", &[("type", "string"), ("required", "false")]),
+    ("provider", &[("type", "string"), ("required", "false")]),
+    (
+        "clear_pending",
+        &[("type", "boolean"), ("default", "false")],
+    ),
+];
 
 /// Managed read-only workflow permissions (`ADR-003`).
 const MANAGED_PERMISSIONS: &[(&str, &str)] = &[
@@ -163,6 +178,7 @@ pub struct ScannedWorkflow {
     pub on_event_subkeys: BTreeMap<String, BTreeSet<String>>,
     pub on_event_types: BTreeMap<String, String>,
     pub workflow_dispatch_inputs: BTreeSet<String>,
+    pub workflow_dispatch_input_props: BTreeMap<String, BTreeMap<String, String>>,
     pub schedule_crons: Vec<String>,
     pub schedule_has_other_keys: bool,
     pub permissions_is_inline: bool,
@@ -309,10 +325,13 @@ fn workflow_has_pr_head_checkout(workflow: &ScannedWorkflow) -> bool {
             if !is_checkout_action(&uses.target) {
                 continue;
             }
-            if let Some(checkout_ref) = step.with.get("ref")
-                && is_pr_head_checkout_ref(checkout_ref)
-            {
-                return true;
+            for (key, value) in &step.with {
+                if (key.eq_ignore_ascii_case("ref") && is_pr_head_checkout_ref(value))
+                    || (key.eq_ignore_ascii_case("repository")
+                        && is_pr_head_checkout_repository(value))
+                {
+                    return true;
+                }
             }
         }
     }
@@ -330,25 +349,66 @@ fn is_checkout_action(target: &str) -> bool {
             })
 }
 
-/// Returns `true` when an `actions/checkout` `with.ref` expression references
-/// untrusted PR head code (`head.sha`, `head.ref`, `github.head_ref`,
-/// bracket-indexed `head['sha']`/`head["ref"]`, or `refs/pull/.../head|merge`).
-fn is_pr_head_checkout_ref(raw_ref: &str) -> bool {
-    let lower = raw_ref.to_ascii_lowercase();
-    if lower.contains("head.sha")
-        || lower.contains("head.ref")
-        || lower.contains("head['sha']")
-        || lower.contains("head[\"sha\"]")
-        || lower.contains("head['ref']")
-        || lower.contains("head[\"ref\"]")
-        || lower.contains("github.head_ref")
-    {
-        return true;
+fn normalize_actions_expr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        if ch == '"' {
+            out.push('\'');
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
     }
-    if let Some(after_refs) = lower.split("refs/pull/").nth(1)
+    out
+}
+
+/// Returns `true` when an `actions/checkout` `with.ref` expression references
+/// untrusted PR head or synthetic merge code (`head.sha`, `head.ref`,
+/// `github.head_ref`, `merge_commit_sha`, bracket/whitespace variants, or
+/// `refs/pull/.../head|merge`).
+fn is_pr_head_checkout_ref(raw_ref: &str) -> bool {
+    let norm = normalize_actions_expr(raw_ref);
+    for needle in [
+        "head.sha",
+        "head.ref",
+        "head['sha']",
+        "head['ref']",
+        "['head'].sha",
+        "['head'].ref",
+        "['head']['sha']",
+        "['head']['ref']",
+        "github.head_ref",
+        "github['head_ref']",
+        "merge_commit_sha",
+        "['merge_commit_sha']",
+    ] {
+        if norm.contains(needle) {
+            return true;
+        }
+    }
+    if let Some(after_refs) = norm.split("refs/pull/").nth(1)
         && (after_refs.contains("/head") || after_refs.contains("/merge"))
     {
         return true;
+    }
+    false
+}
+
+/// Returns `true` when an `actions/checkout` `with.repository` expression
+/// references the untrusted PR head fork repository (`head.repo`).
+fn is_pr_head_checkout_repository(raw_repo: &str) -> bool {
+    let norm = normalize_actions_expr(raw_repo);
+    for needle in [
+        "head.repo",
+        "head['repo']",
+        "['head'].repo",
+        "['head']['repo']",
+    ] {
+        if norm.contains(needle) {
+            return true;
+        }
     }
     false
 }
@@ -379,12 +439,13 @@ pub fn validate_managed_workflow(
             return Err("workflow contains custom top-level keys outside managed anchors");
         }
     }
-    if !workflow.top_level_keys.contains("on") || !workflow.top_level_keys.contains("jobs") {
-        return Err("workflow is missing required top-level `on` or `jobs` sections");
-    }
-    if let Some(ref name) = workflow.name
-        && name != "secondchair"
+    if !workflow.top_level_keys.contains("name")
+        || !workflow.top_level_keys.contains("on")
+        || !workflow.top_level_keys.contains("jobs")
     {
+        return Err("workflow is missing required top-level `name`, `on`, or `jobs` sections");
+    }
+    if workflow.name.as_deref() != Some("secondchair") {
         return Err("workflow `name` was customized outside managed anchors");
     }
 
@@ -448,48 +509,76 @@ pub fn validate_managed_workflow(
             );
         }
     }
-    if let Some(pr_types) = workflow
-        .on_event_types
-        .get("pull_request")
-        .or_else(|| workflow.on_event_types.get("pull_request_target"))
-        && normalize_flow_list(pr_types)
-            != ["opened", "synchronize", "reopened", "ready_for_review"]
-    {
+    let pr_event_key = match trigger_mode {
+        WorkflowTriggerMode::PullRequest => "pull_request",
+        WorkflowTriggerMode::PullRequestTarget => "pull_request_target",
+    };
+    let Some(pr_types) = workflow.on_event_types.get(pr_event_key) else {
+        return Err("workflow `pull_request`/`pull_request_target` is missing managed `types`");
+    };
+    if normalize_flow_list(pr_types) != ["opened", "synchronize", "reopened", "ready_for_review"] {
         return Err("workflow `pull_request`/`pull_request_target` `types` were customized");
     }
-    if let Some(ic_types) = workflow.on_event_types.get("issue_comment") {
-        let norm = normalize_flow_list(ic_types);
-        if norm != ["created"] && norm != ["created", "edited"] {
-            return Err("workflow `issue_comment.types` were customized");
-        }
+    let Some(ic_types) = workflow.on_event_types.get("issue_comment") else {
+        return Err("workflow `issue_comment` is missing managed `types`");
+    };
+    let ic_norm = normalize_flow_list(ic_types);
+    if ic_norm != ["created"] && ic_norm != ["created", "edited"] {
+        return Err("workflow `issue_comment.types` were customized");
     }
-    if let Some(prr_types) = workflow.on_event_types.get("pull_request_review")
-        && normalize_flow_list(prr_types) != ["submitted"]
-    {
+    let Some(prr_types) = workflow.on_event_types.get("pull_request_review") else {
+        return Err("workflow `pull_request_review` is missing managed `types`");
+    };
+    if normalize_flow_list(prr_types) != ["submitted"] {
         return Err("workflow `pull_request_review.types` were customized");
     }
-    if let Some(cr_types) = workflow.on_event_types.get("check_run")
-        && normalize_flow_list(cr_types) != ["completed"]
-    {
+    let Some(cr_types) = workflow.on_event_types.get("check_run") else {
+        return Err("workflow `check_run` is missing managed `types`");
+    };
+    if normalize_flow_list(cr_types) != ["completed"] {
         return Err("workflow `check_run.types` were customized");
     }
-    if workflow
-        .workflow_dispatch_inputs
-        .iter()
-        .any(|k| !MANAGED_DISPATCH_INPUTS.contains(&k.as_str()))
-    {
-        return Err("workflow contains custom `workflow_dispatch.inputs` outside managed anchors");
+
+    if workflow.workflow_dispatch_inputs.len() != MANAGED_DISPATCH_INPUT_SPECS.len() {
+        return Err("workflow `workflow_dispatch.inputs` differ from managed anchors");
     }
+    for &(input_name, expected_props) in MANAGED_DISPATCH_INPUT_SPECS {
+        if !workflow.workflow_dispatch_inputs.contains(input_name) {
+            return Err("workflow `workflow_dispatch.inputs` differ from managed anchors");
+        }
+        let Some(actual_props) = workflow.workflow_dispatch_input_props.get(input_name) else {
+            return Err("workflow `workflow_dispatch.inputs` definition was customized");
+        };
+        if actual_props.len() != expected_props.len() {
+            return Err("workflow `workflow_dispatch.inputs` definition was customized");
+        }
+        for &(prop_key, expected_val) in expected_props {
+            let Some(actual_val) = actual_props.get(prop_key) else {
+                return Err("workflow `workflow_dispatch.inputs` definition was customized");
+            };
+            let matches = if prop_key == "options" {
+                normalize_flow_list(actual_val).join(",") == expected_val
+            } else {
+                actual_val == expected_val
+            };
+            if !matches {
+                return Err("workflow `workflow_dispatch.inputs` definition was customized");
+            }
+        }
+    }
+
     if workflow.schedule_has_other_keys {
         return Err("workflow `schedule` contains custom keys outside managed anchors");
     }
-    if workflow.schedule_crons.len() > 1
+    if workflow.schedule_crons.len() != 1
         || workflow
             .schedule_crons
             .iter()
             .any(|c| c != LEGACY_WORKFLOW_CRON && c != DEFAULT_WORKFLOW_CRON)
     {
-        return Err("workflow contains custom `schedule` cron entries outside managed anchors");
+        return Err(
+            "workflow contains custom or missing `schedule` cron entries outside managed anchors",
+        );
     }
 
     if workflow.permissions_is_inline {
@@ -529,9 +618,9 @@ pub fn validate_managed_workflow(
         || route
             .if_body
             .as_deref()
-            .is_none_or(|body| !body.contains("github.event_name"))
+            .is_none_or(|body| !is_managed_route_if(body, trigger_mode))
     {
-        return Err("managed `route` job is missing a recognized `if:` routing expression");
+        return Err("managed `route` job `if:` expression was customized outside managed anchors");
     }
     if route.concurrency_is_inline || !route.has_concurrency {
         return Err("managed `route` job `concurrency` was customized outside managed anchors");
@@ -678,7 +767,13 @@ pub(crate) fn resolve_preserved_action_uses(
     let repo_changed = cli_action_repo.is_some_and(|r| r != existing_repo);
 
     if let Some(explicit_ref) = cli_action_ref {
-        return (repo, explicit_ref.to_owned(), None);
+        let comment = (!repo_changed
+            && existing.is_full_sha
+            && existing.target != LEGACY_PLACEHOLDER_ACTION_REPO
+            && explicit_ref == existing.git_ref)
+            .then(|| existing.comment.clone())
+            .flatten();
+        return (repo, explicit_ref.to_owned(), comment);
     }
     if existing.is_full_sha && !repo_changed && existing.target != LEGACY_PLACEHOLDER_ACTION_REPO {
         return (repo, existing.git_ref.clone(), existing.comment.clone());
@@ -720,6 +815,7 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
         on_event_subkeys: BTreeMap::new(),
         on_event_types: BTreeMap::new(),
         workflow_dispatch_inputs: BTreeSet::new(),
+        workflow_dispatch_input_props: BTreeMap::new(),
         schedule_crons: Vec::new(),
         schedule_has_other_keys: false,
         permissions_is_inline: false,
@@ -774,8 +870,10 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
     let mut on_event_indent: Option<usize> = None;
     let mut current_on_event: Option<String> = None;
     let mut on_sub_indent: Option<usize> = None;
+    let mut current_on_subkey: Option<String> = None;
     let mut in_wd_inputs = false;
     let mut wd_input_indent: Option<usize> = None;
+    let mut current_wd_input: Option<String> = None;
 
     let mut perm_indent: Option<usize> = None;
 
@@ -902,8 +1000,10 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
             on_event_indent = None;
             current_on_event = None;
             on_sub_indent = None;
+            current_on_subkey = None;
             in_wd_inputs = false;
             wd_input_indent = None;
+            current_wd_input = None;
             perm_indent = None;
             job_indent = None;
             job_field_indent = None;
@@ -1042,8 +1142,10 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                 }
                 if indent == evt_indent {
                     on_sub_indent = None;
+                    current_on_subkey = None;
                     in_wd_inputs = false;
                     wd_input_indent = None;
+                    current_wd_input = None;
                     if is_seq {
                         out.on_is_inline = true;
                         validate_yaml_value(content)?;
@@ -1062,10 +1164,14 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                             target: BlockScalarTarget::Discard,
                             buf: String::new(),
                         });
+                        out.on_is_inline = true;
                         current_on_event = None;
                         continue;
                     }
                     validate_yaml_value(rhs)?;
+                    if !rhs.is_empty() {
+                        out.on_is_inline = true;
+                    }
                     current_on_event = Some(key);
                     continue;
                 }
@@ -1099,10 +1205,17 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                 }
 
                 let sub_lvl = *on_sub_indent.get_or_insert(indent);
-                if indent == sub_lvl {
+                if indent < sub_lvl {
+                    return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                        "inconsistent indentation under `on:` event",
+                    ));
+                }
+                if indent == sub_lvl && !is_seq {
                     in_wd_inputs = false;
                     wd_input_indent = None;
+                    current_wd_input = None;
                     let (key, rhs) = parse_mapping_line(content)?;
+                    current_on_subkey = Some(key.clone());
                     let sub_set = out.on_event_subkeys.entry(evt.clone()).or_default();
                     if !sub_set.insert(key.clone()) {
                         out.has_duplicate_keys = true;
@@ -1120,15 +1233,24 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                     if key == "types" && !rhs.is_empty() {
                         out.on_event_types.insert(evt.clone(), rhs.to_owned());
                     } else if evt == "workflow_dispatch" && key == "inputs" {
+                        if !rhs.is_empty() {
+                            out.on_is_inline = true;
+                        }
                         in_wd_inputs = true;
                     }
                 } else if in_wd_inputs && indent > sub_lvl {
                     let inp_lvl = *wd_input_indent.get_or_insert(indent);
+                    if indent < inp_lvl {
+                        return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                            "inconsistent indentation under `workflow_dispatch.inputs`",
+                        ));
+                    }
                     if indent == inp_lvl {
                         let (key, rhs) = parse_mapping_line(content)?;
-                        if !out.workflow_dispatch_inputs.insert(key) {
+                        if !out.workflow_dispatch_inputs.insert(key.clone()) {
                             out.has_duplicate_keys = true;
                         }
+                        current_wd_input = Some(key);
                         if let Some(offset) = parse_block_scalar_header(rhs) {
                             block_scalar = Some(ActiveBlockScalar {
                                 base_indent: key_indent,
@@ -1136,30 +1258,69 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                                 target: BlockScalarTarget::Discard,
                                 buf: String::new(),
                             });
+                            out.on_is_inline = true;
                         } else {
                             validate_yaml_value(rhs)?;
+                            if !rhs.is_empty() {
+                                out.on_is_inline = true;
+                            }
                         }
-                    } else if let Ok((_, rhs)) = parse_mapping_line(content) {
-                        if let Some(offset) = parse_block_scalar_header(rhs) {
-                            block_scalar = Some(ActiveBlockScalar {
-                                base_indent: key_indent,
-                                content_indent: offset.map(|o| key_indent + o),
-                                target: BlockScalarTarget::Discard,
-                                buf: String::new(),
-                            });
+                    } else if let Some(ref input_name) = current_wd_input {
+                        if is_seq {
+                            validate_yaml_value(content)?;
+                            let entry = out
+                                .workflow_dispatch_input_props
+                                .entry(input_name.clone())
+                                .or_default()
+                                .entry("options".to_owned())
+                                .or_default();
+                            if !entry.is_empty() {
+                                entry.push(',');
+                            }
+                            entry.push_str(&unquote_yaml_scalar(content));
                         } else {
-                            validate_yaml_value(rhs)?;
+                            let (prop_key, rhs) = parse_mapping_line(content)?;
+                            if let Some(offset) = parse_block_scalar_header(rhs) {
+                                block_scalar = Some(ActiveBlockScalar {
+                                    base_indent: key_indent,
+                                    content_indent: offset.map(|o| key_indent + o),
+                                    target: BlockScalarTarget::Discard,
+                                    buf: String::new(),
+                                });
+                                out.workflow_dispatch_input_props
+                                    .entry(input_name.clone())
+                                    .or_default()
+                                    .insert(prop_key, String::new());
+                            } else {
+                                validate_yaml_value(rhs)?;
+                                let val = if prop_key == "options" {
+                                    rhs.to_owned()
+                                } else {
+                                    unquote_yaml_scalar(rhs)
+                                };
+                                if out
+                                    .workflow_dispatch_input_props
+                                    .entry(input_name.clone())
+                                    .or_default()
+                                    .insert(prop_key, val)
+                                    .is_some()
+                                {
+                                    out.has_duplicate_keys = true;
+                                }
+                            }
                         }
                     }
-                } else if is_seq && evt != "workflow_dispatch" {
-                    // Block-sequence event types (e.g. `types:\n  - opened`): record so
-                    // managed validation detects divergence from canonical flow lists.
+                } else if is_seq && indent >= sub_lvl && evt != "workflow_dispatch" {
+                    // Block-sequence items (compact or indented) under an `on.<event>` subkey.
+                    // Only append to `on_event_types` when the active subkey is `types`.
                     validate_yaml_value(content)?;
-                    let entry = out.on_event_types.entry(evt.clone()).or_default();
-                    if !entry.is_empty() {
-                        entry.push(',');
+                    if current_on_subkey.as_deref() == Some("types") {
+                        let entry = out.on_event_types.entry(evt.clone()).or_default();
+                        if !entry.is_empty() {
+                            entry.push(',');
+                        }
+                        entry.push_str(&unquote_yaml_scalar(content));
                     }
-                    entry.push_str(&unquote_yaml_scalar(content));
                 }
             }
             TopSection::Jobs => {
@@ -1662,6 +1823,14 @@ fn parse_mapping_line(content: &str) -> Result<(String, &str), WorkflowScanError
             "workflow uses unsupported escaped or malformed quoted YAML key",
         ));
     }
+    if matches!(
+        raw_key.as_bytes().first(),
+        Some(b'&' | b'*' | b'!' | b'{' | b'}' | b'[' | b']')
+    ) {
+        return Err(WorkflowScanError::UnsupportedYamlSyntax(
+            "workflow uses unsupported YAML anchor, alias, tag, or flow key",
+        ));
+    }
     let key = unquote_simple_yaml_key(raw_key);
     if key == "<<" {
         return Err(WorkflowScanError::UnsupportedYamlSyntax(
@@ -1828,7 +1997,6 @@ fn validate_yaml_value(value: &str) -> Result<(), WorkflowScanError> {
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
-    let mut escaped = false;
     let mut bracket_depth = 0usize;
     let mut i = 0usize;
 
@@ -1843,10 +2011,10 @@ fn validate_yaml_value(value: &str) -> Result<(), WorkflowScanError> {
                 in_single = false;
             }
         } else if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
+            if b == b'\\' {
+                return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                    "workflow uses unsupported escape sequence in double-quoted YAML scalar",
+                ));
             } else if b == b'"' {
                 in_double = false;
             }
@@ -1957,6 +2125,155 @@ fn normalize_flow_list(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(unquote_yaml_scalar)
         .collect()
+}
+
+/// Validates that `jobs.route.if` strictly matches one of the finite canonical
+/// managed `secondchair` `if:` expressions (v1 alpha.1..5, v1 alpha.6..v0.3.0,
+/// operator-followed `pull_request_target` with same-repo guards removed, or v2
+/// `pull_request`/`pull_request_target`), failing closed on any custom actor,
+/// branch, variable, or trigger guard so `--upgrade-workflow` never clobbers
+/// operator customizations.
+fn is_managed_route_if(raw_body: &str, trigger_mode: WorkflowTriggerMode) -> bool {
+    let Some(norm) = normalize_managed_if(raw_body) else {
+        return false;
+    };
+
+    const PR_GUARDED: &str = "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') || github.event_name == 'pull_request_target' || ";
+    const PR_UNGUARDED_BOTH: &str = "(github.event_name == 'pull_request' && github.actor != 'dependabot[bot]') || github.event_name == 'pull_request_target' || ";
+    const PRT_V2: &str =
+        "(github.event_name == 'pull_request_target' && github.actor != 'dependabot[bot]') || ";
+    const PRT_BARE: &str = "github.event_name == 'pull_request_target' || ";
+
+    const IC_V1_ALPHA: &str = "(github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.comment.user.type == 'Bot' && contains(fromJSON(<LIST>), github.event.comment.user.login)) || ";
+    const IC_V1_V2_EDITED: &str = "(github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.comment.user.type == 'Bot' && contains(fromJSON(<LIST>), github.event.comment.user.login) && (github.event.action == 'created' || (github.event.action == 'edited' && github.event.sender.type == 'Bot' && github.event.sender.login == github.event.comment.user.login && vars.<VAR> != '' && !contains(vars.<VAR>, '\"pending_dispatches\":{}')))) || ";
+
+    const PRR_GUARDED: &str = "(github.event_name == 'pull_request_review' && github.event.pull_request.head.repo.full_name == github.repository && github.event.review.user.type == 'Bot' && contains(fromJSON(<LIST>), github.event.review.user.login)) || ";
+    const PRR_UNGUARDED: &str = "(github.event_name == 'pull_request_review' && github.event.review.user.type == 'Bot' && contains(fromJSON(<LIST>), github.event.review.user.login)) || ";
+
+    const TAIL: &str = "(github.event_name == 'check_run' && contains(fromJSON(<LIST>), github.event.check_run.app.slug)) || (github.event_name == 'schedule' && vars.<VAR> != '' && !contains(vars.<VAR>, '\"pending_dispatches\":{}')) || github.event_name == 'workflow_dispatch'";
+
+    let pr_prefixes: &[&str] = match trigger_mode {
+        WorkflowTriggerMode::PullRequest => &[PR_GUARDED],
+        WorkflowTriggerMode::PullRequestTarget => {
+            &[PR_GUARDED, PR_UNGUARDED_BOTH, PRT_V2, PRT_BARE]
+        }
+    };
+    let prr_clauses: &[&str] = match trigger_mode {
+        WorkflowTriggerMode::PullRequest => &[PRR_GUARDED],
+        WorkflowTriggerMode::PullRequestTarget => &[PRR_GUARDED, PRR_UNGUARDED],
+    };
+
+    for prefix in pr_prefixes {
+        let Some(after_pr) = norm.strip_prefix(prefix) else {
+            continue;
+        };
+        for ic in [IC_V1_V2_EDITED, IC_V1_ALPHA] {
+            let Some(after_ic) = after_pr.strip_prefix(ic) else {
+                continue;
+            };
+            for prr in prr_clauses {
+                let Some(after_prr) = after_ic.strip_prefix(prr) else {
+                    continue;
+                };
+                if after_prr == TAIL {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Collapses whitespace and normalizes only the managed dynamic slots
+/// (`vars.<IDENT>` — requiring one consistent valid variable name — and
+/// `fromJSON('["..."]')` string-array literals) in `jobs.route.if`.
+fn normalize_managed_if(raw: &str) -> Option<String> {
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+    }
+    if collapsed.ends_with(' ') {
+        collapsed.pop();
+    }
+
+    let bytes = collapsed.as_bytes();
+    let mut out = String::with_capacity(collapsed.len());
+    let mut seen_var: Option<&str> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if collapsed[i..].starts_with("vars.") {
+            let ident_start = i + "vars.".len();
+            let mut ident_end = ident_start;
+            while ident_end < bytes.len()
+                && (bytes[ident_end].is_ascii_uppercase()
+                    || bytes[ident_end].is_ascii_digit()
+                    || bytes[ident_end] == b'_')
+            {
+                ident_end += 1;
+            }
+            let ident = &collapsed[ident_start..ident_end];
+            if ident.is_empty()
+                || bytes[ident_start].is_ascii_digit()
+                || ident.starts_with("GITHUB_")
+            {
+                return None;
+            }
+            match seen_var {
+                Some(prev) if prev != ident => return None,
+                None => seen_var = Some(ident),
+                _ => {}
+            }
+            out.push_str("vars.<VAR>");
+            i = ident_end;
+            continue;
+        }
+
+        if collapsed[i..].starts_with("fromJSON('") {
+            let mut j = i + "fromJSON('".len();
+            let mut unescaped = String::new();
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == b'\'' {
+                    if bytes.get(j + 1) == Some(&b'\'') {
+                        unescaped.push('\'');
+                        j += 2;
+                        continue;
+                    }
+                    if bytes.get(j + 1) == Some(&b')') {
+                        closed = true;
+                        j += 2;
+                        break;
+                    }
+                    return None;
+                }
+                let ch = collapsed[j..].chars().next()?;
+                unescaped.push(ch);
+                j += ch.len_utf8();
+            }
+            if !closed {
+                return None;
+            }
+            // Only normalize valid JSON arrays of strings (never arbitrary JSON expressions).
+            serde_json::from_str::<Vec<String>>(&unescaped).ok()?;
+            out.push_str("fromJSON(<LIST>)");
+            i = j;
+            continue;
+        }
+
+        let ch = collapsed[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -2127,11 +2444,197 @@ jobs:
             "# secondchair-workflow-template: bogus\nname: secondchair\n",
             "# secondchair-workflow-template: v2\n# secondchair-workflow-template: v2\nname: secondchair\n",
             "name: secondchair\n---\nname: second\n",
+            "name: secondchair\non:\n  !!str pull_request_target:\n",
+            "name: secondchair\non:\n  pull_request_target:\njobs:\n  route:\n    steps:\n      - uses: actions/checkout@v6\n        with:\n          ref: \"${{ github.event.pull_request.he\\x61d.sha }}\"\n",
+            "name: secondchair\non:\n  pull_request_target:\n    types:\n      - opened\n   dedent: bad\n",
         ] {
             assert!(
                 scan_workflow(bad).is_err(),
                 "expected scan failure for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn review_regressions_fork_lint_compact_types_managed_anchors_and_same_sha_comment() {
+        let cfg = starter_config();
+        let cfg_forks_on = config_with_forks(true);
+        let base = render_workflow(&cfg);
+
+        // 1. Fork-safety lint covers `repository:` head.repo, `merge_commit_sha`, case-insensitive
+        //    `REF:`/`REPOSITORY:`, bracket/whitespace variants, and compact `on.<event>.types:`!
+        let prt_cases = [
+            // `repository:` without `ref:`
+            r#"name: secondchair
+on:
+  pull_request_target:
+    types:
+    - opened
+    - synchronize
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+"#,
+            // Case-insensitive `REF:` + `merge_commit_sha`
+            r#"name: secondchair
+on:
+  pull_request_target:
+    types: [opened]
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          REF: ${{ github.event.pull_request.merge_commit_sha }}
+"#,
+            // Bracket/whitespace variants
+            r#"name: secondchair
+on:
+  pull_request_target:
+    types: [opened]
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request['head'][ 'sha' ] }}
+"#,
+            r#"name: secondchair
+on:
+  pull_request_target:
+    types: [opened]
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github[ 'head_ref' ] }}
+"#,
+        ];
+        for (idx, sample) in prt_cases.iter().enumerate() {
+            let scanned = scan_workflow(sample)
+                .unwrap_or_else(|e| panic!("case {idx} failed scan: {}", e.reason()));
+            let findings = lint_workflow_and_config(&scanned, &cfg_forks_on);
+            assert_eq!(
+                findings.len(),
+                1,
+                "case {idx} expected PullRequestTargetChecksOutPrHead, got {findings:?}"
+            );
+            assert_eq!(
+                findings[0].kind,
+                WorkflowLintKind::PullRequestTargetChecksOutPrHead
+            );
+            assert_eq!(findings[0].severity, WorkflowLintSeverity::Error);
+        }
+
+        // `branches:` sequence must not pollute `on_event_types`.
+        let with_branches = r#"name: secondchair
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened]
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+"#;
+        let scanned_branches = scan_workflow(with_branches).unwrap();
+        assert_eq!(
+            scanned_branches
+                .on_event_types
+                .get("pull_request")
+                .map(String::as_str),
+            Some("[opened]")
+        );
+
+        // 2. Managed-anchor validator refuses customized `if:`, missing `name:`, block-scalar `name:`,
+        //    empty `schedule:`, omitted `types:`, and modified `workflow_dispatch.inputs`.
+        let custom_if = base.replace(
+            "github.actor != 'dependabot[bot]') ||",
+            "github.actor != 'dependabot[bot]' && github.actor != 'renovate[bot]') ||",
+        );
+        assert!(validate_managed_workflow(&scan_workflow(&custom_if).unwrap(), &cfg).is_err());
+
+        let manual_only_if = base.replace(
+            "    if: >-\n",
+            "    if: github.event_name == 'workflow_dispatch'\n    # ignored:\n    x: >-\n",
+        );
+        assert!(validate_managed_workflow(&scan_workflow(&manual_only_if).unwrap(), &cfg).is_err());
+
+        let missing_name = base.replace("name: secondchair\n", "");
+        assert!(validate_managed_workflow(&scan_workflow(&missing_name).unwrap(), &cfg).is_err());
+
+        let block_name = base.replace("name: secondchair\n", "name: |\n  custom\n");
+        assert!(validate_managed_workflow(&scan_workflow(&block_name).unwrap(), &cfg).is_err());
+
+        let empty_schedule = base.replace(
+            "    - cron: \"7,22,37,52 * * * *\"\n",
+            "    # - cron: \"7,22,37,52 * * * *\"\n",
+        );
+        assert!(validate_managed_workflow(&scan_workflow(&empty_schedule).unwrap(), &cfg).is_err());
+
+        let inline_empty_pr = base.replace(
+            "  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\n",
+            "  pull_request: {}\n",
+        );
+        assert!(
+            validate_managed_workflow(&scan_workflow(&inline_empty_pr).unwrap(), &cfg).is_err()
+        );
+
+        let omitted_pr_types = base.replace(
+            "    types: [opened, synchronize, reopened, ready_for_review]\n",
+            "",
+        );
+        assert!(
+            validate_managed_workflow(&scan_workflow(&omitted_pr_types).unwrap(), &cfg).is_err()
+        );
+
+        let altered_wd_default = base.replace("default: reconcile-all", "default: status");
+        assert!(
+            validate_managed_workflow(&scan_workflow(&altered_wd_default).unwrap(), &cfg).is_err()
+        );
+
+        // Authentic v1 alpha.1..5 `if:` (no `edited` clause) still validates cleanly!
+        let v1_alpha_if = base
+            .strip_prefix("# secondchair-workflow-template: v2\n")
+            .unwrap()
+            .replace("types: [created, edited]", "types: [created]")
+            .replace(
+                "        contains(fromJSON('[\"coderabbitai[bot]\",\"greptile-apps[bot]\"]'), github.event.comment.user.login) &&\n        (github.event.action == 'created' ||\n          (github.event.action == 'edited' &&\n            github.event.sender.type == 'Bot' &&\n            github.event.sender.login == github.event.comment.user.login &&\n            vars.SECONDCHAIR_STATE != '' &&\n            !contains(vars.SECONDCHAIR_STATE, '\"pending_dispatches\":{}')))) ||",
+                "        contains(fromJSON('[\"coderabbitai[bot]\",\"greptile-apps[bot]\"]'), github.event.comment.user.login)) ||",
+            );
+        assert!(validate_managed_workflow(&scan_workflow(&v1_alpha_if).unwrap(), &cfg).is_ok());
+
+        // 3. `resolve_preserved_action_uses` preserves inline comment when `--action-ref` matches existing full SHA.
+        let sha = "e04269220b5d1945ee5afe0d9aa89ac2e300feea";
+        let existing = ScannedUses {
+            target: DEFAULT_ACTION_REPO.to_owned(),
+            git_ref: sha.to_owned(),
+            comment: Some("v0.2.3".to_owned()),
+            is_full_sha: true,
+        };
+        assert_eq!(
+            resolve_preserved_action_uses(&existing, None, Some(sha), "v0.3.0"),
+            (
+                DEFAULT_ACTION_REPO.to_owned(),
+                sha.to_owned(),
+                Some("v0.2.3".to_owned())
+            )
+        );
+        // Different SHA drops old comment.
+        let other_sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            resolve_preserved_action_uses(&existing, None, Some(other_sha), "v0.3.0"),
+            (DEFAULT_ACTION_REPO.to_owned(), other_sha.to_owned(), None)
+        );
     }
 }

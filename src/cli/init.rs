@@ -977,15 +977,9 @@ fn run_workflow_lifecycle(
         .join("workflows")
         .join("secondchair.yml");
 
-    let config = RepoConfig::load(config_path).map_err(|err| match err {
-        ConfigError::SymlinkRefused { path } => CliError::SymlinkRefused { path },
-        other => CliError::Config(other),
-    })?;
-    if explicit_config_matches_workflow(config_path, &workflow_path, &expected_canonical_workflow) {
-        return Err(ValidationError::InitConfigConflictsWithWorkflow.into());
-    }
-
-    // Pre-flight `.github` and `.github/workflows` without creating directories.
+    // Pre-flight `.github`, `.github/workflows`, and `.github/workflows/secondchair.yml`
+    // symlink status BEFORE checking config/workflow path equivalence so a symlinked
+    // workflow pointing to `.secondchair.toml` always exits 3 (`SymlinkRefused`), not 2.
     let mut tracked_dirs: Vec<TrackedDir> = Vec::new();
     if let Some(tracked) =
         fs_guard::preflight_dir(&github_dir, &canonical_root.join(".github"), false)
@@ -1003,8 +997,7 @@ fn run_workflow_lifecycle(
         tracked_dirs.push(tracked);
     }
 
-    // Inspect existing `.github/workflows/secondchair.yml` without following symlinks.
-    let existing = match fs::symlink_metadata(&workflow_path) {
+    let workflow_meta = match fs::symlink_metadata(&workflow_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(CliError::SymlinkRefused {
@@ -1016,6 +1009,30 @@ fn run_workflow_lifecycle(
                     path: workflow_path,
                 });
             }
+            Some(meta)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(CliError::InitIo {
+                path: workflow_path,
+                source,
+            });
+        }
+    };
+
+    let config = RepoConfig::load(config_path).map_err(|err| match err {
+        ConfigError::SymlinkRefused { path } => CliError::SymlinkRefused { path },
+        other => CliError::Config(other),
+    })?;
+    if explicit_config_matches_workflow(config_path, &workflow_path, &expected_canonical_workflow) {
+        return Err(ValidationError::InitConfigConflictsWithWorkflow.into());
+    }
+
+    // Read verified workflow contents (when present) without following symlinks.
+    #[cfg(unix)]
+    let mut existing_file_id: Option<FileId> = None;
+    let existing = match workflow_meta {
+        Some(meta) => {
             let canon = fs::canonicalize(&workflow_path).map_err(|_| CliError::SymlinkRefused {
                 path: workflow_path.clone(),
             })?;
@@ -1029,6 +1046,10 @@ fn run_workflow_lifecycle(
             .map_err(|_| CliError::SymlinkRefused {
                 path: workflow_path.clone(),
             })?;
+            #[cfg(unix)]
+            {
+                existing_file_id = Some(file_id(&meta));
+            }
             for dir in &tracked_dirs {
                 fs_guard::verify_tracked_dir(dir).map_err(map_verify_dir_error)?;
             }
@@ -1045,13 +1066,7 @@ fn run_workflow_lifecycle(
             })?;
             Some((verified, text))
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(source) => {
-            return Err(CliError::InitIo {
-                path: workflow_path,
-                source,
-            });
-        }
+        None => None,
     };
 
     let (
@@ -1295,11 +1310,28 @@ fn run_workflow_lifecycle(
         })?;
 
     // Write exclusive `create_new` backup `<workflow>.bak.<unix>` BEFORE
-    // atomically replacing the existing workflow.
+    // atomically replacing the existing workflow — re-verifying tracked dirs
+    // and the target workflow's non-symlink identity first so a post-preflight
+    // symlink swap never writes an orphaned `.bak.<unix>` file.
     let existed = existing.is_some();
     let backup_rel = if let Some((existing_verified, _)) = existing.as_ref() {
         for dir in &tracked_dirs {
             fs_guard::verify_tracked_dir(dir).map_err(map_verify_dir_error)?;
+        }
+        let pre_backup_meta =
+            fs::symlink_metadata(&workflow_path).map_err(|_| CliError::SymlinkRefused {
+                path: workflow_path.clone(),
+            })?;
+        if pre_backup_meta.file_type().is_symlink() || !pre_backup_meta.file_type().is_file() {
+            return Err(CliError::SymlinkRefused {
+                path: workflow_path,
+            });
+        }
+        #[cfg(unix)]
+        if existing_file_id.is_some_and(|expected_id| file_id(&pre_backup_meta) != expected_id) {
+            return Err(CliError::SymlinkRefused {
+                path: workflow_path,
+            });
         }
         let unix_ts = clock.now().timestamp().max(0);
         let rel = fs_guard::create_exclusive_backup(
@@ -1406,21 +1438,27 @@ fn explicit_config_matches_workflow(
     workflow_path: &Path,
     expected_canonical_workflow: &Path,
 ) -> bool {
+    let workflow_is_symlink = fs::symlink_metadata(workflow_path)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink());
     if let Ok(explicit_canon) = fs::canonicalize(explicit) {
         if explicit_canon == expected_canonical_workflow {
             return true;
         }
-        if let Ok(workflow_canon) = fs::canonicalize(workflow_path)
+        if !workflow_is_symlink
+            && let Ok(workflow_canon) = fs::canonicalize(workflow_path)
             && explicit_canon == workflow_canon
         {
             return true;
         }
     }
     #[cfg(unix)]
-    if let (Ok(em), Ok(wm)) = (
-        fs::symlink_metadata(explicit),
-        fs::symlink_metadata(workflow_path),
-    ) && file_id(&em) == file_id(&wm)
+    if !workflow_is_symlink
+        && let (Ok(em), Ok(wm)) = (
+            fs::symlink_metadata(explicit),
+            fs::symlink_metadata(workflow_path),
+        )
+        && file_id(&em) == file_id(&wm)
     {
         return true;
     }
@@ -2855,6 +2893,22 @@ app_slug = "my-cr"
         )));
         assert!(up_warnings.is_empty(), "warnings={up_warnings:?}");
 
+        // `--check-workflow` with explicit `--action-ref <same-sha>` preserves inline comment
+        // and exits 0 (no false drift).
+        let (same_sha_chk, _) = run_init_with_context(
+            dir.path(),
+            None,
+            None,
+            &InitArgs {
+                check_workflow: true,
+                action_ref: Some(action_sha.to_owned()),
+                ..Default::default()
+            },
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(same_sha_chk.mode, Some(InitMode::CheckWorkflow));
+
         // `--check-workflow` now exits 0, and re-running `--upgrade-workflow` is a clean no-op
         // creating no second backup.
         let (chk_report, _) = run_init_with_context(
@@ -3030,5 +3084,89 @@ app_slug = "my-cr"
             assert_eq!(fs::read_to_string(&wf_path).unwrap(), unsafe_wf);
             assert_eq!(fs::read_dir(&wf_dir).unwrap().count(), 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workflow_lifecycle_refuses_symlink_to_config_with_exit_3_and_post_preflight_swap_before_backup()
+     {
+        use std::os::unix::fs::symlink;
+
+        // 1. Symlinked workflow pointing directly to `.secondchair.toml` must exit 3 (`SymlinkRefused`),
+        //    NOT exit 2 (`InitConfigConflictsWithWorkflow`).
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join(REPO_CONFIG_FILENAME);
+        fs::write(&cfg_path, render_starter_repo_config()).unwrap();
+        let wf_dir = dir.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        let wf_path = wf_dir.join("secondchair.yml");
+        symlink(&cfg_path, &wf_path).unwrap();
+
+        for args in [
+            InitArgs {
+                check_workflow: true,
+                ..Default::default()
+            },
+            InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+        ] {
+            let err = run_init(dir.path(), &args).unwrap_err();
+            assert_eq!(err.exit_code(), 3);
+            assert!(matches!(err, CliError::SymlinkRefused { .. }));
+        }
+
+        // 2. Post-preflight swap of `workflow_path` to a symlink must refuse with exit 3 BEFORE
+        //    creating any orphaned `.bak.<unix>` file.
+        let dir2 = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let victim = outside.path().join("victim.yml");
+        fs::write(&victim, "untouched\n").unwrap();
+        let starter = render_starter_repo_config();
+        fs::write(dir2.path().join(REPO_CONFIG_FILENAME), starter).unwrap();
+        let wf_dir2 = dir2.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir2).unwrap();
+        let wf_path2 = wf_dir2.join("secondchair.yml");
+        let cfg = RepoConfig::from_toml_str(starter).unwrap();
+        let v1_wf = render_workflow(&cfg)
+            .strip_prefix("# secondchair-workflow-template: v2\n")
+            .unwrap()
+            .replace(
+                &format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\""),
+                "- cron: \"*/15 * * * *\"",
+            );
+        fs::write(&wf_path2, &v1_wf).unwrap();
+
+        let swap_wf = || {
+            fs::remove_file(&wf_path2).unwrap();
+            symlink(&victim, &wf_path2).unwrap();
+        };
+        let swap_err = run_init_inner(
+            dir2.path(),
+            None,
+            None,
+            &InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            &SystemClock,
+            Some(&swap_wf),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(swap_err.exit_code(), 3);
+        assert!(matches!(swap_err, CliError::SymlinkRefused { .. }));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
+        let entries: Vec<_> = fs::read_dir(&wf_dir2)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["secondchair.yml"],
+            "expected zero orphaned backup files after symlink swap, found {entries:?}"
+        );
     }
 }
