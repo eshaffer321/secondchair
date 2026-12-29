@@ -10,6 +10,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 - Capture remaining live `M0.8` `cubic` (rate-limit and benign-noop) and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11; cubic identity, `"cubic · AI code reviewer"` check run, `COMMENTED` review, `cubic.yaml` `reviews.enabled: false`, and manual `@cubic-dev-ai review this PR` + marker dispatch/reconcile verified via PR #67 and PR #68.)*
 - Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).
 
+## [0.4.1] - 2026-12-28
+
+### Fixed
+- **PR trigger comment diagnostics & `AuthFailed` detection over billing exhaustion (PR #75):**
+  - Emits sanitized structured `warn!` logs in `trigger_mention_comment` (`src/pr/mod.rs`) for `Unauthorized`, `Forbidden` (preserving the static `Pull requests: write` permission hint), `RateLimited` (with optional RFC 3339 `reset_at` while keeping `TransientFailure`), `NotFound`, `CrossHostRedirect`, and non-5xx `HttpStatus` rejections.
+  - Updates `is_all_auth_failed` in `src/pr/dispatch.rs` so non-billing `auth_rejected` failures still surface `EngineError::AuthFailed` (exit `5`) when the remaining providers are disabled or billing-cycle-exhausted (`BillingCycleExhausted`, `MonthlyCapExceeded`, `ConfigError { billing_inactive: true }`, or `BillingCycle` `QuotaDenied`), while keeping temporary rolling-window skips (`Cooldown`, `AuthorCooldown`, `HourlyCapExceeded`, `Rolling7dCapExceeded`) and `AlreadyAttempted` (`reconcile` cascade isolation) as `AllExhausted`.
+- **`greptile-cli` billing-required exhaustion classification (PR #75):** Evaluates `matches_config_or_auth_error` ahead of `matches_billing_exhausted` in `src/local/greptile_cli.rs` (preventing `Billing required:` plan/pause errors from being shadowed into a month-long cooldown) and adds the verified `"add credits in billing settings"` template (backed by sanitized fixture `tests/fixtures/greptile/cli_billing_required.stderr`) so credit exhaustion classifies as `LimitScope::BillingCycle` instead of `FailedTransient`.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added
