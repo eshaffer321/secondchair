@@ -53,8 +53,7 @@ use crate::pr::greptile::{
 };
 use crate::pr::sourcery::{
     DEFAULT_SOURCERY_APP_SLUG, DEFAULT_SOURCERY_BOT_LOGIN, DEFAULT_SOURCERY_CHECK_NAME,
-    DEFAULT_SOURCERY_MENTION_COMMAND, DEFAULT_SOURCERY_STATUS_CONTEXT, SourceryAdapter,
-    SourceryConfig,
+    DEFAULT_SOURCERY_MENTION_COMMAND, SourceryAdapter, SourceryConfig,
 };
 use crate::pr::transitions::{
     DEFAULT_HARD_TIMEOUT_SECONDS, DEFAULT_TIMEOUT_BREAKER_THRESHOLD,
@@ -1639,8 +1638,8 @@ impl RepoCubicProviderConfig {
 /// Configuration for a `kind = "sourcery"` entry under `[[providers]]` (`02 §3–§4`).
 ///
 /// [`fmt::Debug`] redacts custom string fields (`mention_command`, `bot_login`,
-/// `app_slug`, `check_name`, and deprecated `status_context`) so accidentally
-/// pasted secrets are never formatted.
+/// `app_slug`, and `check_name`) so accidentally pasted secrets are never
+/// formatted.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RepoSourceryProviderConfig {
     pub name: ProviderName,
@@ -1657,8 +1656,6 @@ pub struct RepoSourceryProviderConfig {
     pub bot_login: String,
     pub app_slug: String,
     pub check_name: String,
-    /// Deprecated legacy commit-status context accepted quietly for compatibility.
-    pub status_context: String,
 }
 
 impl fmt::Debug for RepoSourceryProviderConfig {
@@ -1678,7 +1675,6 @@ impl fmt::Debug for RepoSourceryProviderConfig {
             .field("bot_login", &Redacted)
             .field("app_slug", &Redacted)
             .field("check_name", &Redacted)
-            .field("status_context", &Redacted)
             .finish()
     }
 }
@@ -1692,7 +1688,6 @@ impl RepoSourceryProviderConfig {
             bot_login: self.bot_login.clone(),
             app_slug: self.app_slug.clone(),
             check_name: self.check_name.clone(),
-            status_context: self.status_context.clone(),
         }
     }
 }
@@ -2433,9 +2428,6 @@ struct RawRepoSourceryProvider {
     app_slug: String,
     #[serde(default = "default_sourcery_check_name")]
     check_name: String,
-    /// Deprecated legacy commit-status context accepted quietly for compatibility.
-    #[serde(default = "default_sourcery_status_context")]
-    status_context: String,
 }
 
 impl TryFrom<RawUserConfig> for UserConfig {
@@ -2855,7 +2847,6 @@ impl RepoProviderConfig {
                     bot_login: p.bot_login,
                     app_slug: p.app_slug,
                     check_name: p.check_name,
-                    status_context: p.status_context,
                 };
                 validated.validate(&id)?;
                 Ok(Self::Sourcery(RepoSourceryProviderConfig {
@@ -2888,7 +2879,6 @@ impl RepoProviderConfig {
                     bot_login: validated.bot_login.trim().to_owned(),
                     app_slug: validated.app_slug.trim().to_owned(),
                     check_name: validated.check_name.trim().to_owned(),
-                    status_context: validated.status_context.trim().to_owned(),
                 }))
             }
         }
@@ -3161,10 +3151,6 @@ fn default_sourcery_app_slug() -> String {
 
 fn default_sourcery_check_name() -> String {
     DEFAULT_SOURCERY_CHECK_NAME.to_owned()
-}
-
-fn default_sourcery_status_context() -> String {
-    DEFAULT_SOURCERY_STATUS_CONTEXT.to_owned()
 }
 
 // Keep `SystemClock` import referenced when `validate_repo_config` runs.
@@ -4394,7 +4380,6 @@ enabled = false
             assert_eq!(s.bot_login, DEFAULT_SOURCERY_BOT_LOGIN);
             assert_eq!(s.app_slug, DEFAULT_SOURCERY_APP_SLUG);
             assert_eq!(s.check_name, DEFAULT_SOURCERY_CHECK_NAME);
-            assert_eq!(s.status_context, DEFAULT_SOURCERY_STATUS_CONTEXT);
         } else {
             panic!("expected Sourcery provider config");
         }
@@ -4424,7 +4409,6 @@ mention_command = "  @sourcery-ai review {sentinel}  "
 bot_login = "  {sentinel}[bot]  "
 app_slug = "  {sentinel}-app  "
 check_name = "  {sentinel}-check  "
-status_context = "  {sentinel} review  "
 "#
         );
         let full = RepoConfig::from_toml_str(&full_toml).unwrap();
@@ -4451,7 +4435,6 @@ status_context = "  {sentinel} review  "
             assert_eq!(s.mention_command, format!("@sourcery-ai review {sentinel}"));
             assert_eq!(s.app_slug, expected_app_slug);
             assert_eq!(s.check_name, format!("{sentinel}-check"));
-            assert_eq!(s.status_context, format!("{sentinel} review"));
         } else {
             panic!("expected Sourcery provider config");
         }
@@ -4478,6 +4461,7 @@ status_context = "  {sentinel} review  "
 
         let rejected = [
             "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nunknown_field = true\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nstatus_context = \"Sourcery review\"\n",
             "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nmonthly_cap = 0\n",
             "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nmonthly_cap = 1000001\n",
             "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nhourly_cap = 0\n",
@@ -4498,14 +4482,35 @@ status_context = "  {sentinel} review  "
             "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nmention_command = \"@sourcery-ai review\\n\"\n",
             "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nbot_login = \"sourcery-ai[bot]\\r\"\n",
             "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nbot_login = \"bad\\nlogin\"\n",
-            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nstatus_context = \"\\tSourcery review\"\n",
-            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nstatus_context = \"\"\n",
             "schema_version = 1\nproviders = [[\"sourcery\", \"sr\"]]\n",
             "schema_version = 1\n[[providers]]\nname = \"dup\"\nkind = \"sourcery\"\n[[providers]]\nname = \"dup\"\nkind = \"coderabbit\"\n",
         ];
         for case in rejected {
             let err = RepoConfig::from_toml_str(case).unwrap_err();
             assert_eq!(err.exit_code(), 2, "expected exit 2 for:\n{case}");
+        }
+
+        // Removed `status_context` is rejected specifically as an unknown field
+        // via `#[serde(deny_unknown_fields)]` without leaking values.
+        for bad_status_context in [
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nstatus_context = \"Sourcery review\"\n".to_owned(),
+            format!(
+                "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nstatus_context = \"{sentinel}\"\n"
+            ),
+        ] {
+            let err = RepoConfig::from_toml_str(&bad_status_context).unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::TomlParse {
+                        message: "unknown field",
+                        ..
+                    }
+                ),
+                "expected unknown-field TomlParse error, got: {err:?}"
+            );
+            assert_error_chain_redacts(&err, sentinel, "removed status_context unknown field");
         }
 
         // UserConfig still rejects `kind = "sourcery"` as a local subprocess profile.
@@ -4516,7 +4521,7 @@ status_context = "  {sentinel} review  "
         assert_eq!(user_err.exit_code(), 2);
 
         // Sentinel in rejected sourcery fields never leaks into errors.
-        for field in ["app_slug", "check_name", "status_context"] {
+        for field in ["app_slug", "check_name"] {
             let bad_ctrl = format!(
                 "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\n{field} = \"Sourcery\\n{sentinel}\"\n"
             );

@@ -92,9 +92,6 @@ pub const DEFAULT_SOURCERY_APP_SLUG: &str = "sourcery-ai";
 /// Default Sourcery check-run name (verified from PR #342 check runs; `M0.8`, `02 §4`).
 pub const DEFAULT_SOURCERY_CHECK_NAME: &str = "Sourcery review";
 
-/// Legacy default Sourcery commit-status context (deprecated compatibility field; `02 §4`).
-pub const DEFAULT_SOURCERY_STATUS_CONTEXT: &str = "Sourcery review";
-
 /// Allowlisted `Ineligible` reason emitted for Sourcery's per-PR OSS line-limit skip.
 const OSS_LINE_LIMIT_EXCEEDED_REASON: &str = "OPEN_SOURCE_LINE_LIMIT_EXCEEDED";
 
@@ -266,8 +263,6 @@ pub struct SourceryConfig {
     pub bot_login: String,
     pub app_slug: String,
     pub check_name: String,
-    /// Deprecated legacy commit-status context kept accepted for compatibility.
-    pub status_context: String,
 }
 
 impl fmt::Debug for SourceryConfig {
@@ -277,7 +272,6 @@ impl fmt::Debug for SourceryConfig {
             .field("bot_login", &"[REDACTED]")
             .field("app_slug", &"[REDACTED]")
             .field("check_name", &"[REDACTED]")
-            .field("status_context", &"[REDACTED]")
             .finish()
     }
 }
@@ -289,7 +283,6 @@ impl Default for SourceryConfig {
             bot_login: DEFAULT_SOURCERY_BOT_LOGIN.to_owned(),
             app_slug: DEFAULT_SOURCERY_APP_SLUG.to_owned(),
             check_name: DEFAULT_SOURCERY_CHECK_NAME.to_owned(),
-            status_context: DEFAULT_SOURCERY_STATUS_CONTEXT.to_owned(),
         }
     }
 }
@@ -302,7 +295,6 @@ impl SourceryConfig {
         validate_single_line_field(provider, "bot_login", &self.bot_login)?;
         validate_single_line_field(provider, "app_slug", &self.app_slug)?;
         validate_single_line_field(provider, "check_name", &self.check_name)?;
-        validate_single_line_field(provider, "status_context", &self.status_context)?;
         Ok(())
     }
 
@@ -312,7 +304,6 @@ impl SourceryConfig {
             bot_login: self.bot_login.trim().to_owned(),
             app_slug: self.app_slug.trim().to_owned(),
             check_name: self.check_name.trim().to_owned(),
-            status_context: self.status_context.trim().to_owned(),
         }
     }
 }
@@ -758,10 +749,6 @@ mod tests {
         assert_eq!(adapter.config().bot_login, DEFAULT_SOURCERY_BOT_LOGIN);
         assert_eq!(adapter.config().app_slug, DEFAULT_SOURCERY_APP_SLUG);
         assert_eq!(adapter.config().check_name, DEFAULT_SOURCERY_CHECK_NAME);
-        assert_eq!(
-            adapter.config().status_context,
-            DEFAULT_SOURCERY_STATUS_CONTEXT
-        );
 
         let req = adapter.evidence_requirements(&sample_receipt(utc(12, 0, 0)));
         assert_eq!(
@@ -784,7 +771,6 @@ mod tests {
                 bot_login: format!(" {sentinel}[bot] "),
                 app_slug: format!(" {sentinel}-app "),
                 check_name: format!(" {sentinel}-check "),
-                status_context: format!(" {sentinel} review "),
             },
         )
         .unwrap();
@@ -795,10 +781,6 @@ mod tests {
         assert_eq!(trimmed.config().bot_login, format!("{sentinel}[bot]"));
         assert_eq!(trimmed.config().app_slug, format!("{sentinel}-app"));
         assert_eq!(trimmed.config().check_name, format!("{sentinel}-check"));
-        assert_eq!(
-            trimmed.config().status_context,
-            format!("{sentinel} review")
-        );
         let dbg = format!("{trimmed:?}");
         assert!(!dbg.contains(sentinel), "Debug leaked sentinel: {dbg}");
         assert!(dbg.contains("[REDACTED]"));
@@ -822,14 +804,6 @@ mod tests {
             },
             SourceryConfig {
                 check_name: "\t".to_owned(),
-                ..SourceryConfig::default()
-            },
-            SourceryConfig {
-                status_context: format!("bad\0{sentinel}"),
-                ..SourceryConfig::default()
-            },
-            SourceryConfig {
-                status_context: "\t".to_owned(),
                 ..SourceryConfig::default()
             },
         ] {
@@ -1198,7 +1172,7 @@ mod tests {
                 id: 1,
                 sha: receipt.sha.clone(),
                 state: "success".to_owned(),
-                context: DEFAULT_SOURCERY_STATUS_CONTEXT.to_owned(),
+                context: "Sourcery review".to_owned(),
                 description: Some("Review completed".to_owned()),
                 created_at: t1,
                 updated_at: t1,
