@@ -90,7 +90,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - uses: eshaffer321/secondchair@8ff719f4269d06d5c53ca0757d7efacd1e24b651 # v0.4.1
+      - uses: eshaffer321/secondchair@e393b73ada8b59721bc3bee95a70682cae1a3271 # v0.5.0
         with:
           github-read-token: ${{ github.token }}
           github-write-token: ${{ secrets.SECONDCHAIR_GITHUB_TOKEN }}
