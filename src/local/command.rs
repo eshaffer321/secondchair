@@ -14,8 +14,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::config::CommandProfile;
+use crate::local::diff_filter::DiffFilterSummary;
 use crate::local::subprocess::{
-    SubprocessOutcome, SubprocessSpec, format_signal_reason, non_empty, run_subprocess,
+    SubprocessOutcome, SubprocessSpec, format_signal_reason, non_empty,
+    run_subprocess_with_diff_context,
 };
 use crate::local::{LocalAdapter, LocalOutcome, LocalRuntime};
 use crate::types::{BucketId, LimitScope, ProviderName};
@@ -137,6 +139,14 @@ impl LocalAdapter for CommandAdapter {
     }
 
     async fn run(&self, rt: &LocalRuntime, timeout: Duration) -> LocalOutcome {
+        self.run_with_context(rt, timeout).await.0
+    }
+
+    async fn run_with_context(
+        &self,
+        rt: &LocalRuntime,
+        timeout: Duration,
+    ) -> (LocalOutcome, Option<DiffFilterSummary>, Vec<String>) {
         let spec = SubprocessSpec {
             argv: &self.profile.argv,
             extra_args: &[],
@@ -145,8 +155,9 @@ impl LocalAdapter for CommandAdapter {
             env_passthrough: &self.profile.env_passthrough,
             api_key_env: self.profile.api_key_env.as_deref(),
         };
-        let outcome = run_subprocess(&spec, rt, timeout).await;
-        self.classify(outcome)
+        let (outcome, diff_summary, diff_warnings) =
+            run_subprocess_with_diff_context(&spec, rt, timeout).await;
+        (self.classify(outcome), diff_summary, diff_warnings)
     }
 }
 

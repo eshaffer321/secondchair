@@ -4793,3 +4793,238 @@ fn init_workflow_upgrade_check_dry_run_and_fork_safety_lint_end_to_end() {
         assert_eq!(env["ok"], false);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn run_filters_review_ignore_and_omits_minified_fixtures_for_agy_and_command_cli() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-b", "main"]);
+    fs::create_dir_all(repo.join("tests/golden")).unwrap();
+    fs::write(repo.join("src.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    fs::write(repo.join("tests/golden/a.json"), "{}\n").unwrap();
+    fs::write(repo.join("unignored_minified.json"), "{}\n").unwrap();
+    fs::write(
+        repo.join(".secondchair.toml"),
+        "schema_version = 1\n[review]\nignore = [\"tests/golden/**\"]\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial"]);
+
+    // Modify real code, ignored golden fixture, and unignored minified fixture.
+    fs::write(repo.join("src.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+    fs::write(
+        repo.join("tests/golden/a.json"),
+        format!(r#"{{"g":"{}"}}"#, "g".repeat(250_000)),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("unignored_minified.json"),
+        format!(r#"{{"u":"{}"}}"#, "u".repeat(250_000)),
+    )
+    .unwrap();
+
+    let cmd_stdin_cap = dir.path().join("cmd-stdin.diff");
+    let fake_cmd = write_script(
+        dir.path(),
+        "fake-cmd",
+        &format!(
+            "cat > \"{}\"\necho \"CMD REVIEW OK\"",
+            cmd_stdin_cap.display()
+        ),
+    );
+    let agy_stdin_cap = dir.path().join("agy-stdin.ndjson");
+    let fake_agy = write_script(
+        dir.path(),
+        "fake-agy",
+        &format!(
+            "cat > \"{}\"\nprintf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"AGY REVIEW OK\"}}}}'",
+            agy_stdin_cap.display()
+        ),
+    );
+
+    let user_cfg_path = dir.path().join("user-config.toml");
+    let state_path = dir.path().join("local-state.json");
+    fs::write(
+        &user_cfg_path,
+        format!(
+            r#"
+schema_version = 1
+default_order = ["agy-gemini"]
+
+[profiles.agy-gemini]
+kind = "agy-cli"
+bucket = "agy-gemini"
+binary = "{fake_agy}"
+model = "gemini-3-pro-high"
+usage_check = "off"
+
+[profiles.diff-cmd]
+kind = "command"
+bucket = "diff-cmd"
+stdin_mode = "git_diff"
+argv = ["{fake_cmd}"]
+
+[profiles.tiny-cmd]
+kind = "command"
+bucket = "tiny-cmd"
+stdin_mode = "git_diff"
+max_stdin_bytes = 20
+argv = ["{fake_cmd}"]
+"#,
+            fake_agy = fake_agy.display(),
+            fake_cmd = fake_cmd.display(),
+        ),
+    )
+    .unwrap();
+
+    // 1. `agy-cli` via `--json`: succeeds, surfaces warnings + additive `diff_filter`, includes prompt block.
+    let agy_json = bin()
+        .current_dir(&repo)
+        .args([
+            "--user-config",
+            user_cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--json",
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&agy_json),
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&agy_json.stderr)
+    );
+    let env = parse_envelope(&agy_json);
+    assert_eq!(env["ok"], true);
+    let warnings = env["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| {
+        w.as_str()
+            .unwrap()
+            .contains("excluded 1 file(s) matching [review].ignore")
+    }));
+    assert!(warnings.iter().any(|w| {
+        w.as_str()
+            .unwrap()
+            .contains("omitted 1 oversized/minified file(s)")
+    }));
+    let df = &env["data"]["attempts"][0]["diff_filter"];
+    assert_eq!(df["ignored_files_count"], 1);
+    assert_eq!(df["omitted_files_count"], 1);
+    assert_eq!(df["all_files_excluded"], false);
+
+    // 2. Human mode prints warning lines on stderr.
+    let agy_human = bin()
+        .current_dir(&repo)
+        .args([
+            "--user-config",
+            user_cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&agy_human), 0);
+    let human_stderr = String::from_utf8_lossy(&agy_human.stderr);
+    assert!(human_stderr.contains("warning: excluded 1 file(s) matching [review].ignore"));
+    assert!(human_stderr.contains("warning: omitted 1 oversized/minified file(s)"));
+
+    // 3. `command` (`stdin_mode = "git_diff"`) receives pure unified diff (no prose banner) + CLI warnings.
+    fs::write(
+        repo.join(".secondchair.toml"),
+        "schema_version = 1\n[local]\nprofiles = [\"diff-cmd\"]\n[review]\nignore = [\"tests/golden/**\"]\n",
+    )
+    .unwrap();
+    let cmd_json = bin()
+        .current_dir(&repo)
+        .args([
+            "--user-config",
+            user_cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--json",
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&cmd_json),
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&cmd_json.stderr)
+    );
+    let cmd_env = parse_envelope(&cmd_json);
+    assert_eq!(cmd_env["ok"], true);
+    let cmd_warnings = cmd_env["warnings"].as_array().unwrap();
+    assert!(cmd_warnings.iter().any(|w| {
+        w.as_str()
+            .unwrap()
+            .contains("excluded 1 file(s) matching [review].ignore")
+    }));
+    assert!(cmd_warnings.iter().any(|w| {
+        w.as_str()
+            .unwrap()
+            .contains("omitted 1 oversized/minified file(s)")
+    }));
+    let piped_diff = fs::read_to_string(&cmd_stdin_cap).unwrap();
+    assert!(piped_diff.contains("pub fn v() -> i32 { 2 }"));
+    assert!(!piped_diff.contains("tests/golden/a.json"));
+    assert!(!piped_diff.contains("unignored_minified.json"));
+    assert!(!piped_diff.contains("BEGIN OMITTED FILES"));
+
+    // 4. Remaining normal source diff exceeding `max_stdin_bytes` still fails closed (exit 7).
+    fs::write(
+        repo.join(".secondchair.toml"),
+        "schema_version = 1\n[local]\nprofiles = [\"tiny-cmd\"]\n[review]\nignore = [\"tests/golden/**\"]\n",
+    )
+    .unwrap();
+    let over_json = bin()
+        .current_dir(&repo)
+        .args([
+            "--user-config",
+            user_cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--json",
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&over_json),
+        i32::from(exit_code::ALL_PROVIDERS_FAILED)
+    );
+    let over_env = parse_envelope(&over_json);
+    assert_eq!(over_env["ok"], false);
+    assert!(
+        over_env["data"]["attempts"][0]["outcome"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("max_stdin_bytes")
+    );
+}

@@ -1628,6 +1628,8 @@ mod tests {
                 stderr: Some("stderr-line-1\nstderr-line-2".to_owned()),
                 stderr_truncated: false,
             },
+            diff_filter: None,
+            diff_warnings: Vec::new(),
         };
         let empty_trunc_attempt = LocalAttemptRecord {
             profile: ProviderName::try_from("secondary").unwrap(),
@@ -1640,6 +1642,8 @@ mod tests {
                 stderr: None,
                 stderr_truncated: true,
             },
+            diff_filter: None,
+            diff_warnings: Vec::new(),
         };
 
         let all_failed = LocalRunReport::AllFailed {

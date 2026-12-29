@@ -508,6 +508,7 @@ async fn env_allowlist_strips_secrets_and_passes_only_allowed_vars_to_subprocess
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
 
     let mut profile = command_profile("bucket-a", vec![script]);
@@ -560,6 +561,7 @@ async fn placeholder_substitution_in_subprocess_does_not_split_words_or_mangle_j
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
 
     let profile = command_profile(
@@ -622,6 +624,7 @@ async fn missing_api_key_env_returns_failed_config_refunds_and_cascades() {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
 
     let report = run_local(
@@ -706,6 +709,7 @@ async fn git_diff_stdin_mode_pipes_diff_enforces_limit_and_handles_early_exit() 
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
 
     // Normal diff piped on stdin.
@@ -754,6 +758,7 @@ async fn git_diff_stdin_mode_pipes_diff_enforces_limit_and_handles_early_exit() 
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
     assert!(matches!(
         exact_adapter.run(&bad_rt, Duration::from_secs(10)).await,
@@ -761,7 +766,13 @@ async fn git_diff_stdin_mode_pipes_diff_enforces_limit_and_handles_early_exit() 
     ));
 
     // Child exiting early without reading a large diff still reports its exit code (no BrokenPipe failure).
-    fs::write(repo_dir.join("hello.txt"), "x".repeat(256 * 1024)).unwrap();
+    // Use multi-line text (~213 KiB, 60-byte lines) so it exceeds the OS pipe buffer without triggering
+    // the 256 KiB per-file or 16 KiB minified-line diff omission guard.
+    fs::write(
+        repo_dir.join("hello.txt"),
+        format!("{}\n", "x".repeat(60)).repeat(3500),
+    )
+    .unwrap();
     let mut p_early = command_profile("diff-early", vec![early_exit_script]);
     p_early.stdin_mode = StdinMode::GitDiff;
     p_early.max_stdin_bytes = 1024 * 1024;
@@ -809,6 +820,7 @@ async fn command_adapter_exit_zero_stays_completed_and_nonzero_rate_limit_sets_c
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
 
     // Exit 0 mentioning "rate limit" stays Completed.
@@ -892,6 +904,7 @@ async fn coderabbit_cli_ndjson_and_agentless_fallback_invariants() {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
 
     let fallback_marker = dir.path().join("fallback-ran");
@@ -1225,6 +1238,7 @@ async fn coderabbit_cli_rate_limit_fixture_sets_waittime_cooldown_cascades_and_r
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
 
     let report = run_local(
@@ -1316,6 +1330,7 @@ async fn timeout_kills_surviving_descendant_holding_pipes_open_and_preserves_par
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
     let argv = vec![script];
     let passthrough = vec!["PID_FILE".to_owned()];
@@ -1389,6 +1404,7 @@ async fn finished_child_with_lingering_descendant_returns_exited_promptly_and_ki
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
     let argv = vec![script];
     let passthrough = vec!["PID_FILE".to_owned()];
@@ -1498,6 +1514,7 @@ fn env_allowlist_worker() {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
     let adapter = CommandAdapter::new(ProviderName::try_from("real-env").unwrap(), profile);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1574,6 +1591,7 @@ async fn cancelling_subprocess_future_kills_surviving_descendant() {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
     let argv = vec![script];
     let passthrough = vec!["PID_FILE".to_owned()];
@@ -1630,6 +1648,7 @@ async fn output_exceeding_10_mib_per_stream_is_capped_without_deadlocking() {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
     let argv = vec![script];
     let spec = SubprocessSpec {
@@ -1699,6 +1718,7 @@ async fn run_local_dry_run_writes_nothing_and_cascade_persists_per_profile_expir
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
 
     // Dry run creates neither state directory, state file, lock file, nor subprocess.
@@ -1816,6 +1836,7 @@ async fn run_local_cascade_skips_exhausted_cooling_down_and_failed_profiles_and_
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
 
     // Seed `b-ex` to hourly cap 1, and put `b-cd` into cooldown.
@@ -1903,6 +1924,7 @@ async fn coderabbit_cli_splices_extra_args_before_double_dash_and_command_ignore
         instructions: vec![".coderabbit.yaml".to_owned(), "doc-{base}.md".to_owned()],
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
 
     // 1. Splices before `--` and leaves literal `{base}` untouched.
@@ -1976,6 +1998,7 @@ async fn coderabbit_cli_splices_extra_args_before_double_dash_and_command_ignore
         instructions: vec!["bad\0secret.md".to_owned()],
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
     assert!(matches!(
         adapter.run(&nul_rt, Duration::from_secs(10)).await,

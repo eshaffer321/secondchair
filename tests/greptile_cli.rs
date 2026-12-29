@@ -149,6 +149,7 @@ fn runtime_with_instructions(repo: &Path, instructions: Vec<String>) -> LocalRun
         instructions,
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     }
 }
 

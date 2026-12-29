@@ -1009,6 +1009,7 @@ mod tests {
             instructions: vec![".coderabbit.yaml".to_owned(), "doc-{base}.md".to_owned()],
             prepend_coderabbit_yaml: false,
             greptile_instructions: None,
+            review_ignore: Vec::new(),
         };
         let already_fresh: Vec<String> = ["coderabbit", "review", "--fresh", "--agent"]
             .into_iter()

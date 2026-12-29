@@ -1375,6 +1375,10 @@ async fn execute_run(
     }
 
     let store = FileLocalStore::with_clock(state_path, clock).with_cancel_flag(cancelled);
+    let review_ignore = repo_cfg
+        .as_ref()
+        .map(|cfg| cfg.review.ignore.clone())
+        .unwrap_or_default();
     let rt = LocalRuntime {
         worktree_root,
         base_ref,
@@ -1385,6 +1389,7 @@ async fn execute_run(
         instructions: validated_instructions.user_paths,
         prepend_coderabbit_yaml: validated_instructions.prepend_coderabbit_yaml,
         greptile_instructions: greptile_instructions.clone(),
+        review_ignore,
     };
     let mut report = run_local(
         &profiles,
@@ -1432,6 +1437,12 @@ async fn execute_run(
             !args.instructions.is_empty(),
             greptile_instructions.as_ref(),
         ));
+    }
+
+    for warning in report.diff_warnings() {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
     }
 
     Ok(CommandExecution {
@@ -3115,6 +3126,8 @@ mod tests {
                 stderr: None,
                 stderr_truncated: false,
             },
+            diff_filter: None,
+            diff_warnings: Vec::new(),
         };
         let failed_cmd_backup_attempt = LocalAttemptRecord {
             profile: cmd_backup.clone(),
@@ -3127,6 +3140,8 @@ mod tests {
                 stderr: None,
                 stderr_truncated: false,
             },
+            diff_filter: None,
+            diff_warnings: Vec::new(),
         };
         let ok_backup_attempt = LocalAttemptRecord {
             profile: cr_backup.clone(),
@@ -3137,6 +3152,8 @@ mod tests {
                 reused: false,
                 review_skipped: false,
             },
+            diff_filter: None,
+            diff_warnings: Vec::new(),
         };
         let ok_cmd_backup_attempt = LocalAttemptRecord {
             profile: cmd_backup.clone(),
@@ -3147,6 +3164,8 @@ mod tests {
                 reused: false,
                 review_skipped: false,
             },
+            diff_filter: None,
+            diff_warnings: Vec::new(),
         };
 
         // Earlier non-CR attempt before a CR backup succeeds still surfaces.
@@ -3261,6 +3280,8 @@ mod tests {
                     reused: false,
                     review_skipped: false,
                 },
+                diff_filter: None,
+                diff_warnings: Vec::new(),
             }],
         };
         assert!(fallback_profiles_for_report(&cr_only, &kinds).is_empty());

@@ -126,6 +126,7 @@ fn runtime_for(repo: &Path) -> LocalRuntime {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     }
 }
 
@@ -1375,4 +1376,400 @@ max_stdin_bytes = 65536
             .unwrap()
             .contains(&instr_body)
     );
+}
+
+#[tokio::test]
+async fn nine_single_line_golden_json_fixtures_auto_omitted_without_repo_config() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo, false);
+
+    // Stage and commit 9 golden JSON fixtures + a normal Rust file, then modify all 10
+    // so the raw diff exceeds 2 MiB (9 * ~260 KiB single-line JSON diffs > 2.3 MiB).
+    let fixtures_dir = repo.join("tests/golden");
+    fs::create_dir_all(&fixtures_dir).unwrap();
+    for i in 0..9 {
+        let old_json = format!(r#"{{"fixture":{i},"payload":"{}"}}"#, "a".repeat(130_000));
+        fs::write(fixtures_dir.join(format!("case_{i}.json")), old_json).unwrap();
+    }
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run_git(&["add", "tests/golden"]);
+    run_git(&["commit", "-m", "add golden fixtures"]);
+
+    for i in 0..9 {
+        let new_json = format!(r#"{{"fixture":{i},"payload":"{}"}}"#, "b".repeat(130_000));
+        fs::write(fixtures_dir.join(format!("case_{i}.json")), new_json).unwrap();
+    }
+    fs::write(
+        repo.join("lib.rs"),
+        "pub fn alpha() -> i32 { 42 }\npub fn review_me() -> bool { true }\n",
+    )
+    .unwrap();
+
+    let stdin_capture = dir.path().join("agy-stdin.ndjson");
+    let fake_agy = write_script(
+        dir.path(),
+        "fake-agy",
+        &format!(
+            r#"
+cat > "{cap}"
+printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"REVIEW OK"}}}}'
+"#,
+            cap = stdin_capture.display()
+        ),
+    );
+    let toml = format!(
+        r#"
+schema_version = 1
+default_order = ["agy-gemini"]
+
+[profiles.agy-gemini]
+kind = "agy-cli"
+bucket = "agy-gemini"
+binary = "{fake_agy}"
+model = "gemini-3-pro-high"
+usage_check = "off"
+"#
+    );
+    let user_cfg = UserConfig::from_toml_str(&toml).unwrap();
+    let profiles = resolve_local_profiles(&user_cfg, None).unwrap();
+    let store = FileLocalStore::with_clock(
+        dir.path().join("local-state.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 7, 0, 0))),
+    );
+    let rt = runtime_for(&repo);
+
+    let report = run_local(&profiles, &store, &rt, LocalRunOptions::default())
+        .await
+        .unwrap();
+    let diff_warnings = report.diff_warnings();
+    let LocalRunReport::Completed {
+        review_skipped,
+        attempts,
+        ..
+    } = report
+    else {
+        panic!("expected Completed, got {report:?}");
+    };
+    assert!(!review_skipped);
+    let summary = attempts[0]
+        .diff_filter
+        .as_ref()
+        .expect("expected diff_filter summary");
+    assert_eq!(summary.ignored_files_count, 0);
+    assert_eq!(summary.omitted_files_count, 9);
+    assert_eq!(summary.omitted_files.len(), 9);
+    assert!(!summary.all_files_excluded);
+
+    assert_eq!(diff_warnings.len(), 1);
+    assert!(diff_warnings[0].contains("omitted 9 oversized/minified file(s) from git diff"));
+    assert!(diff_warnings[0].contains("(+4 more)"));
+
+    let stdin_line = fs::read_to_string(&stdin_capture).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(stdin_line.trim()).unwrap();
+    let content = parsed["message"]["content"].as_str().unwrap();
+    assert!(content.contains("BEGIN OMITTED FILES"));
+    assert!(content.contains("tests/golden/case_0.json (line exceeds 16 KiB limit)"));
+    assert!(content.contains("tests/golden/case_8.json (line exceeds 16 KiB limit)"));
+    assert!(content.contains("pub fn review_me() -> bool { true }"));
+    assert!(!content.contains(&"b".repeat(1000)));
+}
+
+#[tokio::test]
+async fn review_ignore_and_all_excluded_skip_with_warning_and_release_quota() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo, false);
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+
+    fs::create_dir_all(repo.join("ignored")).unwrap();
+    fs::create_dir_all(repo.join("tests/fixtures")).unwrap();
+    fs::write(repo.join("ignored/from_ignored.rs"), "pub fn a() {}\n").unwrap();
+    fs::write(repo.join("old_source.rs"), "pub fn moved_out() {}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "lock = 1\n").unwrap();
+    fs::write(repo.join("tests/fixtures/huge.json"), "{}\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "seed"]);
+
+    // Rename ignored -> non-ignored (MUST be reviewed), rename non-ignored -> ignored,
+    // modify Cargo.lock and huge ignored fixture, and edit lib.rs.
+    run_git(&["mv", "ignored/from_ignored.rs", "kept_renamed.rs"]);
+    run_git(&["mv", "old_source.rs", "tests/fixtures/moved_out.rs"]);
+    fs::write(repo.join("Cargo.lock"), "lock = 2\n").unwrap();
+    fs::write(
+        repo.join("tests/fixtures/huge.json"),
+        format!(r#"{{"huge":"{}"}}"#, "x".repeat(300_000)),
+    )
+    .unwrap();
+    fs::write(repo.join("lib.rs"), "pub fn alpha() -> i32 { 99 }\n").unwrap();
+
+    let marker = dir.path().join("agy-invoked");
+    let stdin_capture = dir.path().join("agy-stdin.ndjson");
+    let fake_agy = write_script(
+        dir.path(),
+        "fake-agy",
+        &format!(
+            r#"
+touch "{marker}"
+cat > "{cap}"
+printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"OK"}}}}'
+"#,
+            marker = marker.display(),
+            cap = stdin_capture.display()
+        ),
+    );
+    let toml = format!(
+        r#"
+schema_version = 1
+default_order = ["agy-gemini"]
+
+[profiles.agy-gemini]
+kind = "agy-cli"
+bucket = "agy-gemini"
+binary = "{fake_agy}"
+model = "gemini-3-pro-high"
+usage_check = "off"
+"#
+    );
+    let user_cfg = UserConfig::from_toml_str(&toml).unwrap();
+    let profiles = resolve_local_profiles(&user_cfg, None).unwrap();
+    let store = FileLocalStore::with_clock(
+        dir.path().join("local-state.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 7, 10, 0))),
+    );
+
+    // 1. Ignore patterns exclude Cargo.lock + tests/fixtures/** while keeping renamed source.
+    let mut rt = runtime_for(&repo);
+    rt.review_ignore = vec![
+        "tests/fixtures/**".to_owned(),
+        "*.lock".to_owned(),
+        "!ignored/**".to_owned(),
+        "../outside".to_owned(),
+    ];
+    let report = run_local(&profiles, &store, &rt, LocalRunOptions::default())
+        .await
+        .unwrap();
+    let warnings = report.diff_warnings();
+    assert!(matches!(
+        report,
+        LocalRunReport::Completed {
+            review_skipped: false,
+            ..
+        }
+    ));
+    assert!(warnings.iter().any(|w| w.contains("prefixed with `!`")));
+    assert!(warnings.iter().any(|w| w.contains("path traversal")));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("excluded") && w.contains("[review].ignore"))
+    );
+    let content = serde_json::from_str::<serde_json::Value>(
+        fs::read_to_string(&stdin_capture).unwrap().trim(),
+    )
+    .unwrap()["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(content.contains("kept_renamed.rs"));
+    assert!(content.contains("pub fn alpha() -> i32 { 99 }"));
+    assert!(!content.contains("tests/fixtures/huge.json\n---"));
+    assert!(!content.contains("lock = 2"));
+
+    // 2. Wildcard `**` excludes all files -> skips without spawning `agy`, releases quota, warns loudly.
+    fs::remove_file(&marker).unwrap();
+    let store_skip = FileLocalStore::with_clock(
+        dir.path().join("local-state-skip.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 7, 15, 0))),
+    );
+    let mut rt_all = runtime_for(&repo);
+    rt_all.review_ignore = vec!["**".to_owned()];
+    let skip_report = run_local(&profiles, &store_skip, &rt_all, LocalRunOptions::default())
+        .await
+        .unwrap();
+    let skip_warnings = skip_report.diff_warnings();
+    let LocalRunReport::Completed {
+        review_skipped,
+        attempts,
+        ..
+    } = skip_report
+    else {
+        panic!("expected Completed skip, got {skip_report:?}");
+    };
+    assert!(review_skipped);
+    assert!(
+        !marker.exists(),
+        "agy must not be spawned on empty filtered diff"
+    );
+    assert!(
+        attempts[0]
+            .diff_filter
+            .as_ref()
+            .is_some_and(|s| s.all_files_excluded && s.ignored_files_count > 0)
+    );
+    assert!(
+        skip_warnings
+            .iter()
+            .any(|w| w.contains("no reviewable diff remained"))
+    );
+    let persisted = store_skip.load().await.unwrap();
+    assert!(
+        persisted
+            .buckets
+            .values()
+            .all(|b| b.dispatch_timestamps.is_empty())
+    );
+
+    // 3. Fixtures-only commit (no review_ignore) -> all omitted -> review_skipped + loud warning + zero quota debit.
+    let dir2 = tempdir().unwrap();
+    let repo2 = dir2.path().join("repo2");
+    fs::create_dir(&repo2).unwrap();
+    init_git_repo(&repo2, false);
+    fs::write(repo2.join("lib.rs"), format!("// {}\n", "z".repeat(30_000))).unwrap();
+    let store_omitted = FileLocalStore::with_clock(
+        dir2.path().join("local-state-omitted.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 7, 20, 0))),
+    );
+    let rt_omitted = runtime_for(&repo2);
+    let omitted_report = run_local(
+        &profiles,
+        &store_omitted,
+        &rt_omitted,
+        LocalRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    let omitted_warnings = omitted_report.diff_warnings();
+    assert!(matches!(
+        omitted_report,
+        LocalRunReport::Completed {
+            review_skipped: true,
+            ..
+        }
+    ));
+    assert!(
+        !marker.exists(),
+        "agy must not be spawned when all files omitted"
+    );
+    assert!(
+        omitted_warnings
+            .iter()
+            .any(|w| w.contains("all 1 changed file(s) were omitted")
+                && w.contains("no reviewable diff remained"))
+    );
+    let persisted2 = store_omitted.load().await.unwrap();
+    assert!(
+        persisted2
+            .buckets
+            .values()
+            .all(|b| b.dispatch_timestamps.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn cascade_deduplicates_identical_diff_filter_warnings_across_attempts() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo, true);
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    fs::write(repo.join("fixture.json"), "{}\n").unwrap();
+    run_git(&["add", "fixture.json"]);
+    run_git(&["commit", "-m", "fixture"]);
+    fs::write(
+        repo.join("fixture.json"),
+        format!(r#"{{"d":"{}"}}"#, "m".repeat(30_000)),
+    )
+    .unwrap();
+    fs::write(repo.join("lib.rs"), "pub fn alpha() -> i32 { 7 }\n").unwrap();
+
+    let fail_agy = write_script(
+        dir.path(),
+        "fail-agy",
+        r#"printf '%s\n' '{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED"}}'"#,
+    );
+    let ok_agy = write_script(
+        dir.path(),
+        "ok-agy",
+        r#"printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"FALLBACK OK"}}'"#,
+    );
+    let toml = format!(
+        r#"
+schema_version = 1
+default_order = ["agy-claude", "agy-gemini"]
+
+[profiles.agy-claude]
+kind = "agy-cli"
+bucket = "agy-3p"
+binary = "{fail_agy}"
+model = "claude-sonnet-5-5-high"
+usage_check = "off"
+
+[profiles.agy-gemini]
+kind = "agy-cli"
+bucket = "agy-gemini"
+binary = "{ok_agy}"
+model = "gemini-3-pro-high"
+usage_check = "off"
+"#
+    );
+    let user_cfg = UserConfig::from_toml_str(&toml).unwrap();
+    let profiles = resolve_local_profiles(&user_cfg, None).unwrap();
+    let store = FileLocalStore::with_clock(
+        dir.path().join("local-state.json"),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 7, 30, 0))),
+    );
+    let rt = runtime_for(&repo);
+
+    let report = run_local(&profiles, &store, &rt, LocalRunOptions::default())
+        .await
+        .unwrap();
+    let warnings = report.diff_warnings();
+    assert!(matches!(
+        report,
+        LocalRunReport::Completed { ref profile, ref attempts, .. }
+            if profile.as_str() == "agy-gemini" && attempts.len() == 2
+    ));
+    assert_eq!(
+        warnings.len(),
+        1,
+        "warnings should be deduplicated: {warnings:?}"
+    );
+    assert!(warnings[0].contains("fixture.json"));
 }

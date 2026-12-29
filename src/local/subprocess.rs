@@ -7,7 +7,7 @@
 //! teardown via `rustix::process::kill_process_group` on timeout or future
 //! cancellation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
@@ -23,6 +23,11 @@ use crate::config::StdinMode;
 use crate::config::validate::{is_forbidden_shell, is_valid_env_var_name};
 use crate::env::EnvLookup;
 use crate::local::LocalRuntime;
+use crate::local::diff_filter::{
+    DiffFilterSummary, DiffSectionFilter, DiffStreamError, MAX_NAME_ONLY_OUTPUT_BYTES,
+    MAX_RAW_GIT_DIFF_BYTES, build_diff_filter_summary, format_diff_filter_warnings,
+    normalize_ignore_patterns, parse_nul_path_list,
+};
 use crate::types::{CommitSha, PrNumber, RepoSlug};
 
 /// Maximum number of bytes retained per output stream (`stdout` and `stderr`).
@@ -335,6 +340,15 @@ pub(crate) fn build_child_env(
     Ok(child_env)
 }
 
+/// Filtered unified `git diff` bytes plus any exclusion/omission summary and
+/// non-fatal warnings collected during [`collect_git_diff`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CollectedGitDiff {
+    pub bytes: Vec<u8>,
+    pub summary: Option<DiffFilterSummary>,
+    pub warnings: Vec<String>,
+}
+
 /// Runs a single subprocess according to `spec` and `rt`, bounded by `timeout`.
 ///
 /// On Unix, the child is spawned in its own process group (`process_group(0)`),
@@ -347,6 +361,16 @@ pub async fn run_subprocess(
     rt: &LocalRuntime,
     timeout: Duration,
 ) -> SubprocessOutcome {
+    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, None, None)
+        .await
+        .0
+}
+
+pub(crate) async fn run_subprocess_with_diff_context(
+    spec: &SubprocessSpec<'_>,
+    rt: &LocalRuntime,
+    timeout: Duration,
+) -> (SubprocessOutcome, Option<DiffFilterSummary>, Vec<String>) {
     run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, None, None).await
 }
 
@@ -356,7 +380,9 @@ pub(crate) async fn run_subprocess_with_stdin(
     timeout: Duration,
     stdin_bytes: Option<&[u8]>,
 ) -> SubprocessOutcome {
-    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, stdin_bytes, None).await
+    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, stdin_bytes, None)
+        .await
+        .0
 }
 
 /// Callback invoked for each bounded line observed on subprocess stdout.
@@ -381,6 +407,7 @@ pub(crate) async fn run_subprocess_with_stdin_and_line_observer(
         Some(on_stdout_line),
     )
     .await
+    .0
 }
 
 async fn run_subprocess_with_cap_and_stdin(
@@ -390,45 +417,59 @@ async fn run_subprocess_with_cap_and_stdin(
     output_cap: usize,
     stdin_override: Option<&[u8]>,
     on_stdout_line: Option<LineObserver<'_>>,
-) -> SubprocessOutcome {
+) -> (SubprocessOutcome, Option<DiffFilterSummary>, Vec<String>) {
     let started = Instant::now();
 
     if !rt.worktree_root.is_dir() {
-        return SubprocessOutcome::ConfigError {
-            reason: "worktree_root does not exist or is not a directory".to_owned(),
-        };
+        return (
+            SubprocessOutcome::ConfigError {
+                reason: "worktree_root does not exist or is not a directory".to_owned(),
+            },
+            None,
+            Vec::new(),
+        );
     }
 
     let placeholders = Placeholders::from_runtime(rt);
     let (program, mut args) = match resolve_argv(spec.argv, &placeholders) {
         Ok(resolved) => resolved,
-        Err(reason) => return SubprocessOutcome::ConfigError { reason },
+        Err(reason) => return (SubprocessOutcome::ConfigError { reason }, None, Vec::new()),
     };
     if let Err(reason) = splice_extra_args(spec.argv, &mut args, spec.extra_args) {
-        return SubprocessOutcome::ConfigError { reason };
+        return (SubprocessOutcome::ConfigError { reason }, None, Vec::new());
     }
 
     let child_env = match build_child_env(rt.env.as_ref(), spec.env_passthrough, spec.api_key_env) {
         Ok(env) => env,
-        Err(reason) => return SubprocessOutcome::ConfigError { reason },
+        Err(reason) => return (SubprocessOutcome::ConfigError { reason }, None, Vec::new()),
     };
 
     if timeout.is_zero() {
-        return SubprocessOutcome::TimedOut {
-            stdout: String::new(),
-            stderr: String::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-            duration_ms: 0,
-        };
+        return (
+            SubprocessOutcome::TimedOut {
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                duration_ms: 0,
+            },
+            None,
+            Vec::new(),
+        );
     }
 
+    let mut diff_summary = None;
+    let mut diff_warnings = Vec::new();
     let owned_stdin = match (stdin_override, spec.stdin_mode) {
         (Some(_), _) | (None, StdinMode::None) => None,
         (None, StdinMode::GitDiff) => {
             match collect_git_diff(rt, spec.max_stdin_bytes, timeout, started).await {
-                Ok(bytes) => Some(bytes),
-                Err(outcome) => return outcome,
+                Ok(collected) => {
+                    diff_summary = collected.summary;
+                    diff_warnings = collected.warnings;
+                    Some(collected.bytes)
+                }
+                Err(outcome) => return (outcome, None, Vec::new()),
             }
         }
     };
@@ -436,13 +477,17 @@ async fn run_subprocess_with_cap_and_stdin(
 
     let remaining = timeout.saturating_sub(started.elapsed());
     if remaining.is_zero() {
-        return SubprocessOutcome::TimedOut {
-            stdout: String::new(),
-            stderr: String::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-            duration_ms: elapsed_ms(started),
-        };
+        return (
+            SubprocessOutcome::TimedOut {
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                duration_ms: elapsed_ms(started),
+            },
+            diff_summary,
+            diff_warnings,
+        );
     }
 
     let mut cmd = Command::new(&program);
@@ -462,23 +507,37 @@ async fn run_subprocess_with_cap_and_stdin(
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(err) => return describe_spawn_error("failed to spawn subprocess", &err),
+        Err(err) => {
+            return (
+                describe_spawn_error("failed to spawn subprocess", &err),
+                diff_summary,
+                diff_warnings,
+            );
+        }
     };
 
     let child_stdin = child.stdin.take();
     let Some(child_stdout) = child.stdout.take() else {
         let mut guard = ProcessGroupGuard::new(child);
         guard.terminate().await;
-        return SubprocessOutcome::IoError {
-            reason: "failed to capture subprocess stdout pipe".to_owned(),
-        };
+        return (
+            SubprocessOutcome::IoError {
+                reason: "failed to capture subprocess stdout pipe".to_owned(),
+            },
+            diff_summary,
+            diff_warnings,
+        );
     };
     let Some(child_stderr) = child.stderr.take() else {
         let mut guard = ProcessGroupGuard::new(child);
         guard.terminate().await;
-        return SubprocessOutcome::IoError {
-            reason: "failed to capture subprocess stderr pipe".to_owned(),
-        };
+        return (
+            SubprocessOutcome::IoError {
+                reason: "failed to capture subprocess stderr pipe".to_owned(),
+            },
+            diff_summary,
+            diff_warnings,
+        );
     };
 
     let mut guard = ProcessGroupGuard::new(child);
@@ -509,7 +568,7 @@ async fn run_subprocess_with_cap_and_stdin(
 
     let duration_ms = elapsed_ms(started);
 
-    match run_result {
+    let outcome = match run_result {
         DriveOutcome::Exited {
             status,
             stdin_res,
@@ -524,31 +583,29 @@ async fn run_subprocess_with_cap_and_stdin(
             }
 
             if let Some(Err(err)) = stdin_res {
-                return SubprocessOutcome::IoError {
+                SubprocessOutcome::IoError {
                     reason: format!("failed writing subprocess stdin ({})", err.kind()),
-                };
-            }
-            if let Some(Err(err)) = stdout_res {
-                return SubprocessOutcome::IoError {
+                }
+            } else if let Some(Err(err)) = stdout_res {
+                SubprocessOutcome::IoError {
                     reason: format!("failed reading subprocess stdout ({})", err.kind()),
-                };
-            }
-            if let Some(Err(err)) = stderr_res {
-                return SubprocessOutcome::IoError {
+                }
+            } else if let Some(Err(err)) = stderr_res {
+                SubprocessOutcome::IoError {
                     reason: format!("failed reading subprocess stderr ({})", err.kind()),
-                };
-            }
-
-            let stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
-            let stderr = String::from_utf8_lossy(&stderr_buf).into_owned();
-            SubprocessOutcome::Exited {
-                exit_code: status.code(),
-                signal: exit_signal(&status),
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
-                duration_ms,
+                }
+            } else {
+                let stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
+                let stderr = String::from_utf8_lossy(&stderr_buf).into_owned();
+                SubprocessOutcome::Exited {
+                    exit_code: status.code(),
+                    signal: exit_signal(&status),
+                    stdout,
+                    stderr,
+                    stdout_truncated,
+                    stderr_truncated,
+                    duration_ms,
+                }
             }
         }
         DriveOutcome::WaitIo(err) => {
@@ -567,7 +624,8 @@ async fn run_subprocess_with_cap_and_stdin(
                 duration_ms,
             }
         }
-    }
+    };
+    (outcome, diff_summary, diff_warnings)
 }
 
 pub(crate) async fn collect_git_diff(
@@ -575,7 +633,7 @@ pub(crate) async fn collect_git_diff(
     max_stdin_bytes: usize,
     timeout: Duration,
     started: Instant,
-) -> Result<Vec<u8>, SubprocessOutcome> {
+) -> Result<CollectedGitDiff, SubprocessOutcome> {
     if !rt.worktree_root.is_dir() {
         return Err(SubprocessOutcome::ConfigError {
             reason: "worktree_root does not exist or is not a directory".to_owned(),
@@ -592,24 +650,72 @@ pub(crate) async fn collect_git_diff(
         });
     }
 
+    let normalized = normalize_ignore_patterns(&rt.review_ignore);
+    let mut warnings = normalized.warnings;
+    let mut ignored_paths: BTreeSet<String> = BTreeSet::new();
+
+    // When `[review].ignore` has active exclude pathspecs, compare NUL-delimited
+    // `--name-only -z` lists before and after exclusions so we report exact
+    // excluded counts/samples and short-circuit cleanly on empty/all-ignored diffs.
+    if !normalized.pathspecs.is_empty() {
+        let all_paths = run_git_name_only(rt, &[], timeout, started).await?;
+        if all_paths.is_empty() {
+            return Ok(CollectedGitDiff {
+                bytes: Vec::new(),
+                summary: None,
+                warnings,
+            });
+        }
+        let included_paths = run_git_name_only(rt, &normalized.pathspecs, timeout, started).await?;
+        ignored_paths = all_paths.difference(&included_paths).cloned().collect();
+        if included_paths.is_empty() {
+            let summary = build_diff_filter_summary(&ignored_paths, 0, 0, Vec::new());
+            if let Some(ref s) = summary {
+                warnings.extend(format_diff_filter_warnings(s));
+            }
+            return Ok(CollectedGitDiff {
+                bytes: Vec::new(),
+                summary,
+                warnings,
+            });
+        }
+    }
+
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(SubprocessOutcome::TimedOut {
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: elapsed_ms(started),
+        });
+    }
+
     // Never pass profile `api_key_env` or `env_passthrough` to `git`.
     let base_env = build_base_env(rt.env.as_ref());
     let mut cmd = Command::new("git");
     cmd.args([
+        "-c",
+        "core.quotepath=false",
         "diff",
         "--no-ext-diff",
         "--no-textconv",
         "--color=never",
         rt.base_ref.as_str(),
         "--",
-    ])
-    .current_dir(&rt.worktree_root)
-    .env_clear()
-    .envs(base_env.iter())
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    ]);
+    if !normalized.pathspecs.is_empty() {
+        cmd.arg(":(top)");
+        cmd.args(&normalized.pathspecs);
+    }
+    cmd.current_dir(&rt.worktree_root)
+        .env_clear()
+        .envs(base_env.iter())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     configure_process_group(&mut cmd);
 
     let mut child = cmd
@@ -632,13 +738,166 @@ pub(crate) async fn collect_git_diff(
     };
 
     let mut guard = ProcessGroupGuard::new(child);
-    let mut diff_buf = Vec::new();
+    let mut filter = DiffSectionFilter::new(max_stdin_bytes);
     let mut stderr_buf = Vec::new();
     let mut stderr_truncated = false;
 
-    let run_result = tokio::time::timeout(timeout, async {
+    let run_result = tokio::time::timeout(remaining, async {
+        try_join_diff_and_capped(
+            read_filtered_diff(git_stdout, &mut filter),
+            read_capped(
+                git_stderr,
+                GIT_STDERR_CAP_BYTES,
+                &mut stderr_buf,
+                &mut stderr_truncated,
+            ),
+        )
+        .await?;
+        guard.wait().await.map_err(DiffReadError::Io)
+    })
+    .await;
+
+    match run_result {
+        Ok(Ok(status)) => {
+            guard.disarm();
+            if status.success() {
+                let filtered = filter
+                    .finish()
+                    .map_err(|err| map_diff_stream_error(err, max_stdin_bytes))?;
+                let summary = build_diff_filter_summary(
+                    &ignored_paths,
+                    filtered.kept_files_count,
+                    filtered.omitted_files_count,
+                    filtered.omitted_files,
+                );
+                if let Some(ref s) = summary {
+                    warnings.extend(format_diff_filter_warnings(s));
+                }
+                Ok(CollectedGitDiff {
+                    bytes: filtered.bytes,
+                    summary,
+                    warnings,
+                })
+            } else if let Some(code) = status.code() {
+                Err(SubprocessOutcome::ConfigError {
+                    reason: format!("git diff failed with exit code {code}"),
+                })
+            } else if let Some(sig) = exit_signal(&status) {
+                Err(SubprocessOutcome::IoError {
+                    reason: format!("git diff terminated by signal {sig}"),
+                })
+            } else {
+                Err(SubprocessOutcome::ConfigError {
+                    reason: "git diff failed".to_owned(),
+                })
+            }
+        }
+        Ok(Err(DiffReadError::Stream(err))) => {
+            guard.terminate().await;
+            Err(map_diff_stream_error(err, max_stdin_bytes))
+        }
+        Ok(Err(DiffReadError::Io(err))) => {
+            guard.terminate().await;
+            Err(SubprocessOutcome::IoError {
+                reason: format!("git diff I/O failed ({})", err.kind()),
+            })
+        }
+        Err(_elapsed) => {
+            guard.terminate().await;
+            Err(SubprocessOutcome::TimedOut {
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                duration_ms: elapsed_ms(started),
+            })
+        }
+    }
+}
+
+fn map_diff_stream_error(err: DiffStreamError, max_stdin_bytes: usize) -> SubprocessOutcome {
+    match err {
+        DiffStreamError::KeptExceededMaxStdinBytes => SubprocessOutcome::ConfigError {
+            reason: format!("git diff output exceeded max_stdin_bytes ({max_stdin_bytes} bytes)"),
+        },
+        DiffStreamError::RawExceededLimit => SubprocessOutcome::ConfigError {
+            reason: format!(
+                "raw git diff output exceeded {MAX_RAW_GIT_DIFF_BYTES} bytes; add large generated or fixture paths to [review].ignore in .secondchair.toml"
+            ),
+        },
+    }
+}
+
+async fn run_git_name_only(
+    rt: &LocalRuntime,
+    exclude_pathspecs: &[String],
+    timeout: Duration,
+    started: Instant,
+) -> Result<BTreeSet<String>, SubprocessOutcome> {
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(SubprocessOutcome::TimedOut {
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: elapsed_ms(started),
+        });
+    }
+    let query_timeout = remaining.min(GIT_QUERY_TIMEOUT);
+
+    // Never pass profile `api_key_env` or `env_passthrough` to `git`.
+    let base_env = build_base_env(rt.env.as_ref());
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        rt.base_ref.as_str(),
+        "--",
+    ]);
+    if !exclude_pathspecs.is_empty() {
+        cmd.arg(":(top)");
+        cmd.args(exclude_pathspecs);
+    }
+    cmd.current_dir(&rt.worktree_root)
+        .env_clear()
+        .envs(base_env.iter())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_process_group(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| describe_spawn_error("failed to run git diff", &err))?;
+
+    let Some(git_stdout) = child.stdout.take() else {
+        let mut guard = ProcessGroupGuard::new(child);
+        guard.terminate().await;
+        return Err(SubprocessOutcome::IoError {
+            reason: "failed to capture git diff stdout pipe".to_owned(),
+        });
+    };
+    let Some(git_stderr) = child.stderr.take() else {
+        let mut guard = ProcessGroupGuard::new(child);
+        guard.terminate().await;
+        return Err(SubprocessOutcome::IoError {
+            reason: "failed to capture git diff stderr pipe".to_owned(),
+        });
+    };
+
+    let mut guard = ProcessGroupGuard::new(child);
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut stderr_truncated = false;
+
+    let run_result = tokio::time::timeout(query_timeout, async {
         try_join_bounded_and_capped(
-            read_bounded(git_stdout, max_stdin_bytes, &mut diff_buf),
+            read_bounded(git_stdout, MAX_NAME_ONLY_OUTPUT_BYTES, &mut stdout_buf),
             read_capped(
                 git_stderr,
                 GIT_STDERR_CAP_BYTES,
@@ -655,7 +914,7 @@ pub(crate) async fn collect_git_diff(
         Ok(Ok(status)) => {
             guard.disarm();
             if status.success() {
-                Ok(diff_buf)
+                Ok(parse_nul_path_list(&stdout_buf))
             } else if let Some(code) = status.code() {
                 Err(SubprocessOutcome::ConfigError {
                     reason: format!("git diff failed with exit code {code}"),
@@ -673,9 +932,7 @@ pub(crate) async fn collect_git_diff(
         Ok(Err(ReadBoundedError::TooLarge)) => {
             guard.terminate().await;
             Err(SubprocessOutcome::ConfigError {
-                reason: format!(
-                    "git diff output exceeded max_stdin_bytes ({max_stdin_bytes} bytes)"
-                ),
+                reason: "git diff file list exceeded maximum metadata size".to_owned(),
             })
         }
         Ok(Err(ReadBoundedError::Io(err))) => {
@@ -1014,6 +1271,59 @@ fn feed_line_observer(
 enum ReadBoundedError {
     TooLarge,
     Io(io::Error),
+}
+
+enum DiffReadError {
+    Stream(DiffStreamError),
+    Io(io::Error),
+}
+
+async fn read_filtered_diff<R: AsyncRead + Unpin>(
+    mut reader: R,
+    filter: &mut DiffSectionFilter,
+) -> Result<(), DiffReadError> {
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    loop {
+        let n = reader.read(&mut chunk).await.map_err(DiffReadError::Io)?;
+        if n == 0 {
+            return Ok(());
+        }
+        filter.push(&chunk[..n]).map_err(DiffReadError::Stream)?;
+    }
+}
+
+async fn try_join_diff_and_capped<F1, F2>(f1: F1, f2: F2) -> Result<(), DiffReadError>
+where
+    F1: Future<Output = Result<(), DiffReadError>>,
+    F2: Future<Output = io::Result<()>>,
+{
+    let mut f1 = pin!(f1);
+    let mut f2 = pin!(f2);
+    let mut d1 = false;
+    let mut d2 = false;
+
+    poll_fn(|cx| {
+        if !d1 {
+            match f1.as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => d1 = true,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => {}
+            }
+        }
+        if !d2 {
+            match f2.as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => d2 = true,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(DiffReadError::Io(err))),
+                Poll::Pending => {}
+            }
+        }
+        if d1 && d2 {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 async fn read_bounded<R: AsyncRead + Unpin>(
