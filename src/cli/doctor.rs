@@ -132,6 +132,67 @@ pub struct DoctorCheck {
     pub hint: Option<String>,
 }
 
+impl DoctorCheck {
+    fn new(
+        id: &'static str,
+        section: DoctorSection,
+        status: DoctorStatus,
+        message: impl Into<String>,
+        hint: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            section,
+            status,
+            message: message.into(),
+            hint,
+        }
+    }
+
+    fn pass(id: &'static str, section: DoctorSection, message: impl Into<String>) -> Self {
+        Self::new(id, section, DoctorStatus::Pass, message, None)
+    }
+
+    fn warn(id: &'static str, section: DoctorSection, message: impl Into<String>) -> Self {
+        Self::new(id, section, DoctorStatus::Warn, message, None)
+    }
+
+    fn warn_hint(
+        id: &'static str,
+        section: DoctorSection,
+        message: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self::new(id, section, DoctorStatus::Warn, message, Some(hint.into()))
+    }
+
+    fn fail(id: &'static str, section: DoctorSection, message: impl Into<String>) -> Self {
+        Self::new(id, section, DoctorStatus::Fail, message, None)
+    }
+
+    fn fail_hint(
+        id: &'static str,
+        section: DoctorSection,
+        message: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self::new(id, section, DoctorStatus::Fail, message, Some(hint.into()))
+    }
+
+    fn skip(id: &'static str, section: DoctorSection, message: impl Into<String>) -> Self {
+        Self::new(id, section, DoctorStatus::Skip, message, None)
+    }
+
+    fn skip_hint(
+        id: &'static str,
+        section: DoctorSection,
+        message: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self::new(id, section, DoctorStatus::Skip, message, Some(hint.into()))
+    }
+}
+
 /// Aggregate check counts across a [`DoctorReport`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct DoctorSummary {
@@ -513,16 +574,12 @@ pub(crate) async fn execute_doctor(
             Ok(resolved) => resolved_local_profiles = resolved,
             Err(err) => {
                 local_profiles_failed = true;
-                checks.push(DoctorCheck {
-                    id: "repo.local_profiles",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Fail,
-                    message: err.to_string(),
-                    hint: Some(
-                        "align `[local].profiles` in `.secondchair.toml` with profiles defined in your user config"
-                            .to_owned(),
-                    ),
-                });
+                checks.push(DoctorCheck::fail_hint(
+                    "repo.local_profiles",
+                    DoctorSection::Repo,
+                    err.to_string(),
+                    "align `[local].profiles` in `.secondchair.toml` with profiles defined in your user config",
+                ));
             }
         }
     }
@@ -534,27 +591,20 @@ pub(crate) async fn execute_doctor(
     {
         match repo.validate_remote_trust(user_cfg.as_ref()) {
             Ok(()) => {
-                checks.push(DoctorCheck {
-                    id: "repo.remote_trust",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Pass,
-                    message: "custom remote API origins are approved in trusted user config"
-                        .to_owned(),
-                    hint: None,
-                });
+                checks.push(DoctorCheck::pass(
+                    "repo.remote_trust",
+                    DoctorSection::Repo,
+                    "custom remote API origins are approved in trusted user config",
+                ));
             }
             Err(err) => {
                 remote_trust_ok = false;
-                checks.push(DoctorCheck {
-                    id: "repo.remote_trust",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Fail,
-                    message: err.to_string(),
-                    hint: Some(
-                        "approve custom HTTPS origins in trusted user config (`allowed_github_api_origins` / `allowed_greptile_endpoints`)"
-                            .to_owned(),
-                    ),
-                });
+                checks.push(DoctorCheck::fail_hint(
+                    "repo.remote_trust",
+                    DoctorSection::Repo,
+                    err.to_string(),
+                    "approve custom HTTPS origins in trusted user config (`allowed_github_api_origins` / `allowed_greptile_endpoints`)",
+                ));
             }
         }
     }
@@ -719,13 +769,11 @@ fn inspect_user_config(
             permissions_octal: None,
             permissions_warning: false,
         };
-        let check = DoctorCheck {
-            id: "local.user_config",
-            section: DoctorSection::Local,
-            status: DoctorStatus::Warn,
-            message: "cannot determine default user config path (set an absolute XDG_CONFIG_HOME or HOME, or pass --user-config)".to_owned(),
-            hint: None,
-        };
+        let check = DoctorCheck::warn(
+            "local.user_config",
+            DoctorSection::Local,
+            "cannot determine default user config path (set an absolute XDG_CONFIG_HOME or HOME, or pass --user-config)",
+        );
         return (None, report, check);
     };
 
@@ -751,28 +799,23 @@ fn inspect_user_config(
             let symlink_note = if is_symlink { " (symlinked)" } else { "" };
             let check = if permissions_warning {
                 let mode = permissions_octal.as_deref().unwrap_or("broad");
-                DoctorCheck {
-                    id: "local.user_config",
-                    section: DoctorSection::Local,
-                    status: DoctorStatus::Warn,
-                    message: format!(
+                DoctorCheck::warn_hint(
+                    "local.user_config",
+                    DoctorSection::Local,
+                    format!(
                         "user config `{path_display}`{symlink_note} has permissions `{mode}` (group/other accessible); tighten to `0600`"
                     ),
-                    hint: Some(format!("chmod 600 {path_display}")),
-                }
+                    format!("chmod 600 {path_display}"),
+                )
             } else {
                 let mode_suffix = permissions_octal
                     .as_deref()
                     .map_or_else(String::new, |m| format!(" (mode {m})"));
-                DoctorCheck {
-                    id: "local.user_config",
-                    section: DoctorSection::Local,
-                    status: DoctorStatus::Pass,
-                    message: format!(
-                        "user config `{path_display}`{symlink_note} is valid{mode_suffix}"
-                    ),
-                    hint: None,
-                }
+                DoctorCheck::pass(
+                    "local.user_config",
+                    DoctorSection::Local,
+                    format!("user config `{path_display}`{symlink_note} is valid{mode_suffix}"),
+                )
             };
             (Some(cfg), report, check)
         }
@@ -786,35 +829,27 @@ fn inspect_user_config(
                 permissions_warning: false,
             };
             let check = if is_symlink {
-                DoctorCheck {
-                    id: "local.user_config",
-                    section: DoctorSection::Local,
-                    status: DoctorStatus::Fail,
-                    message: format!(
-                        "user config `{path_display}` is a broken symlink (target not found)"
-                    ),
-                    hint: Some("fix the symlink target or pass `--user-config <path>`".to_owned()),
-                }
+                DoctorCheck::fail_hint(
+                    "local.user_config",
+                    DoctorSection::Local,
+                    format!("user config `{path_display}` is a broken symlink (target not found)"),
+                    "fix the symlink target or pass `--user-config <path>`",
+                )
             } else if explicit {
-                DoctorCheck {
-                    id: "local.user_config",
-                    section: DoctorSection::Local,
-                    status: DoctorStatus::Fail,
-                    message: format!("explicit user config `{path_display}` not found"),
-                    hint: None,
-                }
+                DoctorCheck::fail(
+                    "local.user_config",
+                    DoctorSection::Local,
+                    format!("explicit user config `{path_display}` not found"),
+                )
             } else {
-                DoctorCheck {
-                    id: "local.user_config",
-                    section: DoctorSection::Local,
-                    status: DoctorStatus::Warn,
-                    message: format!(
+                DoctorCheck::warn_hint(
+                    "local.user_config",
+                    DoctorSection::Local,
+                    format!(
                         "user config `{path_display}` not found (local `secondchair run` requires trusted user profiles)"
                     ),
-                    hint: Some(
-                        "create `~/.config/secondchair/config.toml` with mode `0600`".to_owned(),
-                    ),
-                }
+                    "create `~/.config/secondchair/config.toml` with mode `0600`",
+                )
             };
             (None, report, check)
         }
@@ -827,13 +862,8 @@ fn inspect_user_config(
                 permissions_octal: None,
                 permissions_warning: false,
             };
-            let check = DoctorCheck {
-                id: "local.user_config",
-                section: DoctorSection::Local,
-                status: DoctorStatus::Fail,
-                message: err.to_string(),
-                hint: None,
-            };
+            let check =
+                DoctorCheck::fail("local.user_config", DoctorSection::Local, err.to_string());
             (None, report, check)
         }
     }
@@ -1053,15 +1083,12 @@ async fn inspect_local_profiles(
     if user.profiles.is_empty() {
         return (
             Vec::new(),
-            vec![DoctorCheck {
-                id: "local.profiles",
-                section: DoctorSection::Local,
-                status: DoctorStatus::Warn,
-                message: "no local profiles defined in user config".to_owned(),
-                hint: Some(
-                    "add `[profiles.<name>]` entries to your trusted user config".to_owned(),
-                ),
-            }],
+            vec![DoctorCheck::warn_hint(
+                "local.profiles",
+                DoctorSection::Local,
+                "no local profiles defined in user config",
+                "add `[profiles.<name>]` entries to your trusted user config",
+            )],
         );
     }
 
@@ -1233,13 +1260,13 @@ async fn inspect_local_profiles(
             api_key_env_configured,
             api_key_env_set,
         });
-        checks.push(DoctorCheck {
-            id: "local.profile",
-            section: DoctorSection::Local,
+        checks.push(DoctorCheck::new(
+            "local.profile",
+            DoctorSection::Local,
             status,
             message,
             hint,
-        });
+        ));
     }
 
     (reports, checks)
@@ -1329,13 +1356,8 @@ async fn inspect_local_state(
                 active_cooldowns: 0,
                 lock_status: LockContentionStatus::Error,
             };
-            let check = DoctorCheck {
-                id: "local.state_file",
-                section: DoctorSection::Local,
-                status: DoctorStatus::Fail,
-                message: err.to_string(),
-                hint: None,
-            };
+            let check =
+                DoctorCheck::fail("local.state_file", DoctorSection::Local, err.to_string());
             return (report, vec![check]);
         }
     };
@@ -1382,60 +1404,50 @@ async fn inspect_local_state(
             };
 
             let check = if !exists {
-                DoctorCheck {
-                    id: "local.state_file",
-                    section: DoctorSection::Local,
-                    status: DoctorStatus::Pass,
-                    message: format!("local state `{path_display}` not yet created"),
-                    hint: None,
-                }
+                DoctorCheck::pass(
+                    "local.state_file",
+                    DoctorSection::Local,
+                    format!("local state `{path_display}` not yet created"),
+                )
             } else if broad_perms && stale_res > 0 {
                 let mode = mode_octal.as_deref().unwrap_or("broad");
-                DoctorCheck {
-                    id: "local.state_file",
-                    section: DoctorSection::Local,
-                    status: DoctorStatus::Warn,
-                    message: format!(
+                DoctorCheck::warn_hint(
+                    "local.state_file",
+                    DoctorSection::Local,
+                    format!(
                         "local state `{path_display}` has permissions `{mode}` (tighten to `0600`) and {stale_res} stale reservation(s) ({active_res} active, {buckets} bucket(s))"
                     ),
-                    hint: Some(format!(
+                    format!(
                         "run `chmod 600 {path_display}`; stale reservations sweep automatically on next `secondchair run`, or run `secondchair reset --clear-reservations`"
-                    )),
-                }
+                    ),
+                )
             } else if broad_perms {
                 let mode = mode_octal.as_deref().unwrap_or("broad");
-                DoctorCheck {
-                    id: "local.state_file",
-                    section: DoctorSection::Local,
-                    status: DoctorStatus::Warn,
-                    message: format!(
+                DoctorCheck::warn_hint(
+                    "local.state_file",
+                    DoctorSection::Local,
+                    format!(
                         "local state `{path_display}` is valid, but has permissions `{mode}`; tighten to `0600`"
                     ),
-                    hint: Some(format!("chmod 600 {path_display}")),
-                }
+                    format!("chmod 600 {path_display}"),
+                )
             } else if stale_res > 0 {
-                DoctorCheck {
-                    id: "local.state_file",
-                    section: DoctorSection::Local,
-                    status: DoctorStatus::Warn,
-                    message: format!(
+                DoctorCheck::warn_hint(
+                    "local.state_file",
+                    DoctorSection::Local,
+                    format!(
                         "local state `{path_display}` has {stale_res} stale reservation(s) ({active_res} active, {buckets} bucket(s))"
                     ),
-                    hint: Some(
-                        "stale reservations sweep automatically on next `secondchair run`, or run `secondchair reset --clear-reservations`"
-                            .to_owned(),
-                    ),
-                }
+                    "stale reservations sweep automatically on next `secondchair run`, or run `secondchair reset --clear-reservations`",
+                )
             } else {
-                DoctorCheck {
-                    id: "local.state_file",
-                    section: DoctorSection::Local,
-                    status: DoctorStatus::Pass,
-                    message: format!(
+                DoctorCheck::pass(
+                    "local.state_file",
+                    DoctorSection::Local,
+                    format!(
                         "local state `{path_display}` is healthy ({buckets} bucket(s), {active_res} active reservation(s), {active_cd} active cooldown(s))"
                     ),
-                    hint: None,
-                }
+                )
             };
             checks.push(check);
             (
@@ -1450,108 +1462,79 @@ async fn inspect_local_state(
             )
         }
         Err(StateError::SymlinkRefused { .. }) => {
-            checks.push(DoctorCheck {
-                id: "local.state_file",
-                section: DoctorSection::Local,
-                status: DoctorStatus::Fail,
-                message: format!("refusing symlinked local state path `{path_display}`"),
-                hint: Some(
-                    "replace the symlink with a regular file (mode `0600`) or pass `--state-file`"
-                        .to_owned(),
-                ),
-            });
+            checks.push(DoctorCheck::fail_hint(
+                "local.state_file",
+                DoctorSection::Local,
+                format!("refusing symlinked local state path `{path_display}`"),
+                "replace the symlink with a regular file (mode `0600`) or pass `--state-file`",
+            ));
             (true, false, true, None, 0, 0, 0, 0)
         }
         Err(err) => {
-            checks.push(DoctorCheck {
-                id: "local.state_file",
-                section: DoctorSection::Local,
-                status: DoctorStatus::Fail,
-                message: err.to_string(),
-                hint: Some(
-                    "inspect or remove the corrupt state file before running `secondchair run`"
-                        .to_owned(),
-                ),
-            });
+            checks.push(DoctorCheck::fail_hint(
+                "local.state_file",
+                DoctorSection::Local,
+                err.to_string(),
+                "inspect or remove the corrupt state file before running `secondchair run`",
+            ));
             (true, false, false, None, 0, 0, 0, 0)
         }
     };
 
     let lock_status = match store.probe_lock_contention().await {
         Ok(LockProbeOutcome::NotCreated) => {
-            checks.push(DoctorCheck {
-                id: "local.state_lock",
-                section: DoctorSection::Local,
-                status: DoctorStatus::Pass,
-                message: "local state lock file not yet created (no contention)".to_owned(),
-                hint: None,
-            });
+            checks.push(DoctorCheck::pass(
+                "local.state_lock",
+                DoctorSection::Local,
+                "local state lock file not yet created (no contention)",
+            ));
             LockContentionStatus::NotCreated
         }
         Ok(LockProbeOutcome::Available) => {
-            checks.push(DoctorCheck {
-                id: "local.state_lock",
-                section: DoctorSection::Local,
-                status: DoctorStatus::Pass,
-                message: "local state lock is available (non-blocking `try_lock` succeeded)"
-                    .to_owned(),
-                hint: None,
-            });
+            checks.push(DoctorCheck::pass(
+                "local.state_lock",
+                DoctorSection::Local,
+                "local state lock is available (non-blocking `try_lock` succeeded)",
+            ));
             LockContentionStatus::Available
         }
         Ok(LockProbeOutcome::Contended) => {
-            checks.push(DoctorCheck {
-                id: "local.state_lock",
-                section: DoctorSection::Local,
-                status: DoctorStatus::Warn,
-                message: format!(
+            checks.push(DoctorCheck::warn_hint(
+                "local.state_lock",
+                DoctorSection::Local,
+                format!(
                     "local state lock `{}` is currently held by another process",
                     store.lock_path().display()
                 ),
-                hint: Some(
-                    "another `secondchair` command is updating local state; wait for it to finish"
-                        .to_owned(),
-                ),
-            });
+                "another `secondchair` command is updating local state; wait for it to finish",
+            ));
             LockContentionStatus::Contended
         }
         Ok(LockProbeOutcome::Unavailable) => {
-            checks.push(DoctorCheck {
-                id: "local.state_lock",
-                section: DoctorSection::Local,
-                status: DoctorStatus::Warn,
-                message: format!(
+            checks.push(DoctorCheck::warn_hint("local.state_lock", DoctorSection::Local, format!(
                     "local state lock probe unavailable on read-only lock file or filesystem `{}`",
                     store.lock_path().display()
-                ),
-                hint: Some(
-                    "ensure the state directory and `.lock` file are writable before running `secondchair run`"
-                        .to_owned(),
-                ),
-            });
+                ), "ensure the state directory and `.lock` file are writable before running `secondchair run`"));
             LockContentionStatus::Unavailable
         }
         Err(StateError::SymlinkRefused { .. }) => {
-            checks.push(DoctorCheck {
-                id: "local.state_lock",
-                section: DoctorSection::Local,
-                status: DoctorStatus::Fail,
-                message: format!(
+            checks.push(DoctorCheck::fail_hint(
+                "local.state_lock",
+                DoctorSection::Local,
+                format!(
                     "refusing symlinked local state lock path `{}`",
                     store.lock_path().display()
                 ),
-                hint: Some("remove the symlinked `.lock` file".to_owned()),
-            });
+                "remove the symlinked `.lock` file",
+            ));
             LockContentionStatus::SymlinkRefused
         }
         Err(err) => {
-            checks.push(DoctorCheck {
-                id: "local.state_lock",
-                section: DoctorSection::Local,
-                status: DoctorStatus::Fail,
-                message: err.to_string(),
-                hint: None,
-            });
+            checks.push(DoctorCheck::fail(
+                "local.state_lock",
+                DoctorSection::Local,
+                err.to_string(),
+            ));
             LockContentionStatus::Error
         }
     };
@@ -1579,60 +1562,49 @@ fn inspect_repo_config(
     match RepoConfig::load(config_path) {
         Ok(cfg) => {
             let enabled_pr = cfg.providers.iter().filter(|p| p.enabled()).count();
-            let check = DoctorCheck {
-                id: "repo.config",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Pass,
-                message: format!(
+            let check = DoctorCheck::pass(
+                "repo.config",
+                DoctorSection::Repo,
+                format!(
                     "repository config `{display}` is valid ({enabled_pr} enabled PR provider(s), sync={})",
                     cfg.sync.enabled
                 ),
-                hint: None,
-            };
+            );
             (Some(cfg), true, true, false, check)
         }
         Err(ConfigError::NotFound { .. }) => {
             let check = if explicit {
-                DoctorCheck {
-                    id: "repo.config",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Fail,
-                    message: format!("explicit repository config `{display}` not found"),
-                    hint: None,
-                }
+                DoctorCheck::fail(
+                    "repo.config",
+                    DoctorSection::Repo,
+                    format!("explicit repository config `{display}` not found"),
+                )
             } else {
-                DoctorCheck {
-                    id: "repo.config",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Skip,
-                    message: format!("`{REPO_CONFIG_FILENAME}` not present (local-only mode)"),
-                    hint: Some(
-                        "run `secondchair init` to enable PR failover and config sync".to_owned(),
-                    ),
-                }
+                DoctorCheck::skip_hint(
+                    "repo.config",
+                    DoctorSection::Repo,
+                    format!("`{REPO_CONFIG_FILENAME}` not present (local-only mode)"),
+                    "run `secondchair init` to enable PR failover and config sync",
+                )
             };
             (None, false, false, false, check)
         }
         Err(ConfigError::SymlinkRefused { .. }) => {
-            let check = DoctorCheck {
-                id: "repo.config",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Fail,
-                message: format!("refusing symlinked repository config `{display}`"),
-                hint: Some(
-                    "replace the symlink with a regular `.secondchair.toml` file".to_owned(),
-                ),
-            };
+            let check = DoctorCheck::fail_hint(
+                "repo.config",
+                DoctorSection::Repo,
+                format!("refusing symlinked repository config `{display}`"),
+                "replace the symlink with a regular `.secondchair.toml` file",
+            );
             (None, true, false, true, check)
         }
         Err(err) => {
-            let check = DoctorCheck {
-                id: "repo.config",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Fail,
-                message: err.to_string(),
-                hint: Some("fix `.secondchair.toml` syntax or schema errors".to_owned()),
-            };
+            let check = DoctorCheck::fail_hint(
+                "repo.config",
+                DoctorSection::Repo,
+                err.to_string(),
+                "fix `.secondchair.toml` syntax or schema errors",
+            );
             (None, true, false, false, check)
         }
     }
@@ -1653,13 +1625,11 @@ fn inspect_repo_sync(
                 obsolete_kept: Vec::new(),
                 warnings: Vec::new(),
             },
-            DoctorCheck {
-                id: "repo.sync",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Skip,
-                message: "skipped `sync --check` (no valid repository config)".to_owned(),
-                hint: None,
-            },
+            DoctorCheck::skip(
+                "repo.sync",
+                DoctorSection::Repo,
+                "skipped `sync --check` (no valid repository config)",
+            ),
             Vec::new(),
         );
     };
@@ -1673,13 +1643,11 @@ fn inspect_repo_sync(
                 obsolete_kept: Vec::new(),
                 warnings: Vec::new(),
             },
-            DoctorCheck {
-                id: "repo.sync",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Pass,
-                message: "unified config sync is disabled (`sync.enabled = false`)".to_owned(),
-                hint: None,
-            },
+            DoctorCheck::pass(
+                "repo.sync",
+                DoctorSection::Repo,
+                "unified config sync is disabled (`sync.enabled = false`)",
+            ),
             Vec::new(),
         );
     }
@@ -1693,18 +1661,12 @@ fn inspect_repo_sync(
                 obsolete_kept: Vec::new(),
                 warnings: Vec::new(),
             },
-            DoctorCheck {
-                id: "repo.sync",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Skip,
-                message:
-                    "skipped `sync --check` because user config or `[local].profiles` failed to resolve"
-                        .to_owned(),
-                hint: Some(
-                    "fix user config or `[local].profiles` errors before checking compiled targets"
-                        .to_owned(),
-                ),
-            },
+            DoctorCheck::skip_hint(
+                "repo.sync",
+                DoctorSection::Repo,
+                "skipped `sync --check` because user config or `[local].profiles` failed to resolve",
+                "fix user config or `[local].profiles` errors before checking compiled targets",
+            ),
             Vec::new(),
         );
     }
@@ -1720,13 +1682,7 @@ fn inspect_repo_sync(
                     obsolete_kept: Vec::new(),
                     warnings: Vec::new(),
                 },
-                DoctorCheck {
-                    id: "repo.sync",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Fail,
-                    message: err.to_string(),
-                    hint: None,
-                },
+                DoctorCheck::fail("repo.sync", DoctorSection::Repo, err.to_string()),
                 Vec::new(),
             );
         }
@@ -1745,18 +1701,14 @@ fn inspect_repo_sync(
                         obsolete_kept: report.obsolete_kept,
                         warnings: sync_warnings.clone(),
                     },
-                    DoctorCheck {
-                        id: "repo.sync",
-                        section: DoctorSection::Repo,
-                        status: DoctorStatus::Warn,
-                        message: format!(
+                    DoctorCheck::warn_hint(
+                        "repo.sync",
+                        DoctorSection::Repo,
+                        format!(
                             "compiled vendor configs are up to date, but obsolete managed lockfile entries remain: {joined}"
                         ),
-                        hint: Some(
-                            "run `secondchair sync --prune` to clean obsolete managed targets"
-                                .to_owned(),
-                        ),
-                    },
+                        "run `secondchair sync --prune` to clean obsolete managed targets",
+                    ),
                     sync_warnings,
                 )
             } else if !sync_warnings.is_empty() {
@@ -1768,16 +1720,14 @@ fn inspect_repo_sync(
                         obsolete_kept: Vec::new(),
                         warnings: sync_warnings.clone(),
                     },
-                    DoctorCheck {
-                        id: "repo.sync",
-                        section: DoctorSection::Repo,
-                        status: DoctorStatus::Warn,
-                        message: format!(
+                    DoctorCheck::warn(
+                        "repo.sync",
+                        DoctorSection::Repo,
+                        format!(
                             "compiled vendor configs are up to date ({} compiler warning(s))",
                             sync_warnings.len()
                         ),
-                        hint: None,
-                    },
+                    ),
                     sync_warnings,
                 )
             } else {
@@ -1789,13 +1739,11 @@ fn inspect_repo_sync(
                         obsolete_kept: Vec::new(),
                         warnings: Vec::new(),
                     },
-                    DoctorCheck {
-                        id: "repo.sync",
-                        section: DoctorSection::Repo,
-                        status: DoctorStatus::Pass,
-                        message: "compiled vendor configs match `.secondchair.toml` and `.secondchair/sync.lock`".to_owned(),
-                        hint: None,
-                    },
+                    DoctorCheck::pass(
+                        "repo.sync",
+                        DoctorSection::Repo,
+                        "compiled vendor configs match `.secondchair.toml` and `.secondchair/sync.lock`",
+                    ),
                     Vec::new(),
                 )
             }
@@ -1812,16 +1760,12 @@ fn inspect_repo_sync(
                     obsolete_kept: Vec::new(),
                     warnings: Vec::new(),
                 },
-                DoctorCheck {
-                    id: "repo.sync",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Fail,
-                    message: format!("vendor config sync drift detected: {joined}"),
-                    hint: Some(
-                        "run `secondchair sync --dry-run` to preview or `secondchair sync` to update"
-                            .to_owned(),
-                    ),
-                },
+                DoctorCheck::fail_hint(
+                    "repo.sync",
+                    DoctorSection::Repo,
+                    format!("vendor config sync drift detected: {joined}"),
+                    "run `secondchair sync --dry-run` to preview or `secondchair sync` to update",
+                ),
                 Vec::new(),
             )
         }
@@ -1833,13 +1777,7 @@ fn inspect_repo_sync(
                 obsolete_kept: Vec::new(),
                 warnings: Vec::new(),
             },
-            DoctorCheck {
-                id: "repo.sync",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Fail,
-                message: err.to_string(),
-                hint: None,
-            },
+            DoctorCheck::fail("repo.sync", DoctorSection::Repo, err.to_string()),
             Vec::new(),
         ),
         Err(err) => (
@@ -1850,13 +1788,7 @@ fn inspect_repo_sync(
                 obsolete_kept: Vec::new(),
                 warnings: Vec::new(),
             },
-            DoctorCheck {
-                id: "repo.sync",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Fail,
-                message: err.to_string(),
-                hint: None,
-            },
+            DoctorCheck::fail("repo.sync", DoctorSection::Repo, err.to_string()),
             Vec::new(),
         ),
     }
@@ -1864,13 +1796,11 @@ fn inspect_repo_sync(
 
 fn build_native_auto_review_check(findings: &[AutoReviewFinding]) -> DoctorCheck {
     if findings.is_empty() {
-        return DoctorCheck {
-            id: "repo.native_auto_review",
-            section: DoctorSection::Repo,
-            status: DoctorStatus::Pass,
-            message: "no active native auto-review conflicts detected".to_owned(),
-            hint: None,
-        };
+        return DoctorCheck::pass(
+            "repo.native_auto_review",
+            DoctorSection::Repo,
+            "no active native auto-review conflicts detected",
+        );
     }
     let has_symlink = findings
         .iter()
@@ -1883,33 +1813,25 @@ fn build_native_auto_review_check(findings: &[AutoReviewFinding]) -> DoctorCheck
         .collect::<Vec<_>>()
         .join(", ");
     if has_symlink {
-        DoctorCheck {
-            id: "repo.native_auto_review",
-            section: DoctorSection::Repo,
-            status: DoctorStatus::Fail,
-            message: format!(
+        DoctorCheck::fail_hint(
+            "repo.native_auto_review",
+            DoctorSection::Repo,
+            format!(
                 "{} native auto-review finding(s) including symlink refusal ({summary})",
                 findings.len()
             ),
-            hint: Some(
-                "replace symlinked vendor config files and verify native auto-review is disabled"
-                    .to_owned(),
-            ),
-        }
+            "replace symlinked vendor config files and verify native auto-review is disabled",
+        )
     } else {
-        DoctorCheck {
-            id: "repo.native_auto_review",
-            section: DoctorSection::Repo,
-            status: DoctorStatus::Warn,
-            message: format!(
+        DoctorCheck::warn_hint(
+            "repo.native_auto_review",
+            DoctorSection::Repo,
+            format!(
                 "{} native auto-review finding(s) detected ({summary})",
                 findings.len()
             ),
-            hint: Some(
-                "disable native auto-review in vendor configs/dashboards or run `secondchair sync`"
-                    .to_owned(),
-            ),
-        }
+            "disable native auto-review in vendor configs/dashboards or run `secondchair sync`",
+        )
     }
 }
 
@@ -2065,25 +1987,20 @@ fn inspect_workflow(
             let has_enabled_pr =
                 repo_cfg.is_some_and(|c| c.providers.iter().any(RepoProviderConfig::enabled));
             let check = if has_enabled_pr {
-                DoctorCheck {
-                    id: "repo.workflow",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Warn,
-                    message: format!(
+                DoctorCheck::warn_hint(
+                    "repo.workflow",
+                    DoctorSection::Repo,
+                    format!(
                         "`{WORKFLOW_RELATIVE_PATH}` not found, but PR providers are enabled in `{REPO_CONFIG_FILENAME}`"
                     ),
-                    hint: Some(
-                        "run `secondchair init` to generate the PR routing workflow".to_owned(),
-                    ),
-                }
+                    "run `secondchair init` to generate the PR routing workflow",
+                )
             } else {
-                DoctorCheck {
-                    id: "repo.workflow",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Skip,
-                    message: format!("`{WORKFLOW_RELATIVE_PATH}` not present"),
-                    hint: None,
-                }
+                DoctorCheck::skip(
+                    "repo.workflow",
+                    DoctorSection::Repo,
+                    format!("`{WORKFLOW_RELATIVE_PATH}` not present"),
+                )
             };
             return (base_report, vec![check], Vec::new());
         }
@@ -2091,30 +2008,20 @@ fn inspect_workflow(
             let mut report = base_report;
             report.exists = true;
             report.symlink_refused = true;
-            let check = DoctorCheck {
-                id: "repo.workflow",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Fail,
-                message: format!(
+            let check = DoctorCheck::fail_hint(
+                "repo.workflow",
+                DoctorSection::Repo,
+                format!(
                     "refusing symlinked workflow path `{WORKFLOW_RELATIVE_PATH}` (or `.github` / `.github/workflows` parent)"
                 ),
-                hint: Some(
-                    "replace symlinked workflow paths with real directories and regular files"
-                        .to_owned(),
-                ),
-            };
+                "replace symlinked workflow paths with real directories and regular files",
+            );
             return (report, vec![check], Vec::new());
         }
         WorkflowReadOutcome::Error(msg) => {
             let mut report = base_report;
             report.exists = true;
-            let check = DoctorCheck {
-                id: "repo.workflow",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Fail,
-                message: msg,
-                hint: None,
-            };
+            let check = DoctorCheck::fail("repo.workflow", DoctorSection::Repo, msg);
             return (report, vec![check], Vec::new());
         }
         WorkflowReadOutcome::Content(text) => text,
@@ -2125,16 +2032,14 @@ fn inspect_workflow(
         Err(err) => {
             let mut report = base_report;
             report.exists = true;
-            let check = DoctorCheck {
-                id: "repo.workflow",
-                section: DoctorSection::Repo,
-                status: DoctorStatus::Fail,
-                message: format!(
+            let check = DoctorCheck::fail(
+                "repo.workflow",
+                DoctorSection::Repo,
+                format!(
                     "failed to scan `{WORKFLOW_RELATIVE_PATH}`: {}",
                     err.reason()
                 ),
-                hint: None,
-            };
+            );
             return (report, vec![check], Vec::new());
         }
     };
@@ -2155,32 +2060,24 @@ fn inspect_workflow(
         .iter()
         .find(|f| f.severity == WorkflowLintSeverity::Error)
     {
-        checks.push(DoctorCheck {
-            id: "repo.workflow_lint",
-            section: DoctorSection::Repo,
-            status: DoctorStatus::Fail,
-            message: err_finding.message.clone(),
-            hint: Some(
-                "pin `actions/checkout` to `ref: ${{ github.event.repository.default_branch }}` (never PR head)"
-                    .to_owned(),
-            ),
-        });
+        checks.push(DoctorCheck::fail_hint(
+            "repo.workflow_lint",
+            DoctorSection::Repo,
+            err_finding.message.clone(),
+            "pin `actions/checkout` to `ref: ${{ github.event.repository.default_branch }}` (never PR head)",
+        ));
     } else if !lint.is_empty() {
-        checks.push(DoctorCheck {
-            id: "repo.workflow_lint",
-            section: DoctorSection::Repo,
-            status: DoctorStatus::Warn,
-            message: lint[0].message.clone(),
-            hint: None,
-        });
+        checks.push(DoctorCheck::warn(
+            "repo.workflow_lint",
+            DoctorSection::Repo,
+            lint[0].message.clone(),
+        ));
     } else {
-        checks.push(DoctorCheck {
-            id: "repo.workflow_lint",
-            section: DoctorSection::Repo,
-            status: DoctorStatus::Pass,
-            message: format!("`{WORKFLOW_RELATIVE_PATH}` passed fork-safety lint"),
-            hint: None,
-        });
+        checks.push(DoctorCheck::pass(
+            "repo.workflow_lint",
+            DoctorSection::Repo,
+            format!("`{WORKFLOW_RELATIVE_PATH}` passed fork-safety lint"),
+        ));
     }
 
     // 2. Template version & managed-anchor drift check.
@@ -2210,94 +2107,72 @@ fn inspect_workflow(
                     let found_label = scanned
                         .template_version
                         .map_or_else(|| "v1 (legacy)".to_owned(), |v| format!("v{v}"));
-                    DoctorCheck {
-                        id: "repo.workflow_template",
-                        section: DoctorSection::Repo,
-                        status: DoctorStatus::Warn,
-                        message: format!(
+                    DoctorCheck::warn_hint(
+                        "repo.workflow_template",
+                        DoctorSection::Repo,
+                        format!(
                             "`{WORKFLOW_RELATIVE_PATH}` uses template {found_label} (current is v{WORKFLOW_TEMPLATE_VERSION})"
                         ),
-                        hint: Some(
-                            "run `secondchair init --upgrade-workflow --dry-run` to preview upgrade"
-                                .to_owned(),
-                        ),
-                    }
+                        "run `secondchair init --upgrade-workflow --dry-run` to preview upgrade",
+                    )
                 } else if content != expected_yaml {
-                    DoctorCheck {
-                        id: "repo.workflow_template",
-                        section: DoctorSection::Repo,
-                        status: DoctorStatus::Warn,
-                        message: format!(
+                    DoctorCheck::warn_hint(
+                        "repo.workflow_template",
+                        DoctorSection::Repo,
+                        format!(
                             "`{WORKFLOW_RELATIVE_PATH}` has drifted from `{REPO_CONFIG_FILENAME}` or template v{WORKFLOW_TEMPLATE_VERSION}"
                         ),
-                        hint: Some(
-                            "run `secondchair init --upgrade-workflow --dry-run` to preview changes"
-                                .to_owned(),
-                        ),
-                    }
+                        "run `secondchair init --upgrade-workflow --dry-run` to preview changes",
+                    )
                 } else {
-                    DoctorCheck {
-                        id: "repo.workflow_template",
-                        section: DoctorSection::Repo,
-                        status: DoctorStatus::Pass,
-                        message: format!(
+                    DoctorCheck::pass(
+                        "repo.workflow_template",
+                        DoctorSection::Repo,
+                        format!(
                             "`{WORKFLOW_RELATIVE_PATH}` matches managed template v{WORKFLOW_TEMPLATE_VERSION}"
                         ),
-                        hint: None,
-                    }
+                    )
                 };
                 (true, Some(managed_state.trigger_mode), check)
             }
             Err(reason) => {
                 let trigger_mode = infer_trigger_mode(&scanned);
-                let check = DoctorCheck {
-                    id: "repo.workflow_template",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Warn,
-                    message: format!(
+                let check = DoctorCheck::warn_hint(
+                    "repo.workflow_template",
+                    DoctorSection::Repo,
+                    format!(
                         "`{WORKFLOW_RELATIVE_PATH}` has edits outside managed anchors: {reason}"
                     ),
-                    hint: Some(
-                        "`secondchair init --upgrade-workflow` will not overwrite customized workflows"
-                            .to_owned(),
-                    ),
-                };
+                    "`secondchair init --upgrade-workflow` will not overwrite customized workflows",
+                );
                 (false, trigger_mode, check)
             }
         },
         None => {
             let trigger_mode = infer_trigger_mode(&scanned);
             let check = match scanned.template_version {
-                Some(v) if v == WORKFLOW_TEMPLATE_VERSION => DoctorCheck {
-                    id: "repo.workflow_template",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Pass,
-                    message: format!(
+                Some(v) if v == WORKFLOW_TEMPLATE_VERSION => DoctorCheck::pass(
+                    "repo.workflow_template",
+                    DoctorSection::Repo,
+                    format!(
                         "`{WORKFLOW_RELATIVE_PATH}` declares template v{WORKFLOW_TEMPLATE_VERSION}"
                     ),
-                    hint: None,
-                },
-                Some(v) => DoctorCheck {
-                    id: "repo.workflow_template",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Warn,
-                    message: format!(
+                ),
+                Some(v) => DoctorCheck::warn(
+                    "repo.workflow_template",
+                    DoctorSection::Repo,
+                    format!(
                         "`{WORKFLOW_RELATIVE_PATH}` declares template v{v} (current is v{WORKFLOW_TEMPLATE_VERSION})"
                     ),
-                    hint: None,
-                },
-                None => DoctorCheck {
-                    id: "repo.workflow_template",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Warn,
-                    message: format!(
+                ),
+                None => DoctorCheck::warn_hint(
+                    "repo.workflow_template",
+                    DoctorSection::Repo,
+                    format!(
                         "`{WORKFLOW_RELATIVE_PATH}` is missing `# secondchair-workflow-template: v{WORKFLOW_TEMPLATE_VERSION}` header"
                     ),
-                    hint: Some(
-                        "run `secondchair init --upgrade-workflow --dry-run` once `.secondchair.toml` is valid"
-                            .to_owned(),
-                    ),
-                },
+                    "run `secondchair init --upgrade-workflow --dry-run` once `.secondchair.toml` is valid",
+                ),
             };
             (false, trigger_mode, check)
         }
@@ -2412,29 +2287,21 @@ fn inspect_workflow(
                 } else {
                     format!("`secondchair`{ver_suffix}")
                 };
-                DoctorCheck {
-                    id: "repo.workflow_pins",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Pass,
-                    message: format!(
-                        "`{WORKFLOW_RELATIVE_PATH}` pins {target_desc} to full commit SHAs"
-                    ),
-                    hint: None,
-                }
+                DoctorCheck::pass(
+                    "repo.workflow_pins",
+                    DoctorSection::Repo,
+                    format!("`{WORKFLOW_RELATIVE_PATH}` pins {target_desc} to full commit SHAs"),
+                )
             } else {
                 for issue in &pin_issues {
                     warnings.push(issue.clone());
                 }
-                DoctorCheck {
-                    id: "repo.workflow_pins",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Warn,
-                    message: pin_issues.join("; "),
-                    hint: Some(
-                        "pin action references to full commit SHAs matching the target release"
-                            .to_owned(),
-                    ),
-                }
+                DoctorCheck::warn_hint(
+                    "repo.workflow_pins",
+                    DoctorSection::Repo,
+                    pin_issues.join("; "),
+                    "pin action references to full commit SHAs matching the target release",
+                )
             };
 
             (
@@ -2457,13 +2324,7 @@ fn inspect_workflow(
                 false,
                 None,
                 false,
-                DoctorCheck {
-                    id: "repo.workflow_pins",
-                    section: DoctorSection::Repo,
-                    status: DoctorStatus::Warn,
-                    message: msg,
-                    hint: None,
-                },
+                DoctorCheck::warn("repo.workflow_pins", DoctorSection::Repo, msg),
             )
         }
     };
@@ -2556,13 +2417,11 @@ async fn inspect_remote(
         };
         return (
             section,
-            vec![DoctorCheck {
-                id: "remote.probes",
-                section: DoctorSection::Remote,
-                status: DoctorStatus::Skip,
-                message: reason.to_owned(),
-                hint: None,
-            }],
+            vec![DoctorCheck::skip(
+                "remote.probes",
+                DoctorSection::Remote,
+                reason.to_owned(),
+            )],
         );
     }
 
@@ -2591,13 +2450,11 @@ async fn inspect_remote(
             };
             return (
                 section,
-                vec![DoctorCheck {
-                    id: "remote.config",
-                    section: DoctorSection::Remote,
-                    status: DoctorStatus::Fail,
-                    message: err.to_string(),
-                    hint: None,
-                }],
+                vec![DoctorCheck::fail(
+                    "remote.config",
+                    DoctorSection::Remote,
+                    err.to_string(),
+                )],
             );
         }
     };
@@ -2619,13 +2476,11 @@ async fn inspect_remote(
                                 let detail = format!(
                                     "PR read endpoint reachable on `{repo}` PR #{pr_num} (note: public repositories allow unauthenticated reads and do not prove explicit `Pull requests: read` token scope)"
                                 );
-                                checks.push(DoctorCheck {
-                                    id: "remote.pr_read",
-                                    section: DoctorSection::Remote,
-                                    status: DoctorStatus::Pass,
-                                    message: detail.clone(),
-                                    hint: None,
-                                });
+                                checks.push(DoctorCheck::pass(
+                                    "remote.pr_read",
+                                    DoctorSection::Remote,
+                                    detail.clone(),
+                                ));
                                 DoctorTokenProbe {
                                     present: true,
                                     status: DoctorStatus::Pass,
@@ -2634,13 +2489,13 @@ async fn inspect_remote(
                             }
                             Err(err) => {
                                 let (msg, hint) = format_pr_probe_error(repo, Some(pr_num), &err);
-                                checks.push(DoctorCheck {
-                                    id: "remote.pr_read",
-                                    section: DoctorSection::Remote,
-                                    status: DoctorStatus::Fail,
-                                    message: msg.clone(),
+                                checks.push(DoctorCheck::new(
+                                    "remote.pr_read",
+                                    DoctorSection::Remote,
+                                    DoctorStatus::Fail,
+                                    msg.clone(),
                                     hint,
-                                });
+                                ));
                                 DoctorTokenProbe {
                                     present: true,
                                     status: DoctorStatus::Fail,
@@ -2655,13 +2510,11 @@ async fn inspect_remote(
                                 let detail = format!(
                                     "PR read endpoint reachable on `{repo}` (sampled PR #{pr_num}; note: public repositories allow unauthenticated reads and do not prove explicit `Pull requests: read` token scope)"
                                 );
-                                checks.push(DoctorCheck {
-                                    id: "remote.pr_read",
-                                    section: DoctorSection::Remote,
-                                    status: DoctorStatus::Pass,
-                                    message: detail.clone(),
-                                    hint: None,
-                                });
+                                checks.push(DoctorCheck::pass(
+                                    "remote.pr_read",
+                                    DoctorSection::Remote,
+                                    detail.clone(),
+                                ));
                                 DoctorTokenProbe {
                                     present: true,
                                     status: DoctorStatus::Pass,
@@ -2672,13 +2525,11 @@ async fn inspect_remote(
                                 let detail = format!(
                                     "PR read endpoint reachable on `{repo}` (no pull requests found yet; note: public repositories allow unauthenticated reads and do not prove explicit `Pull requests: read` token scope)"
                                 );
-                                checks.push(DoctorCheck {
-                                    id: "remote.pr_read",
-                                    section: DoctorSection::Remote,
-                                    status: DoctorStatus::Pass,
-                                    message: detail.clone(),
-                                    hint: None,
-                                });
+                                checks.push(DoctorCheck::pass(
+                                    "remote.pr_read",
+                                    DoctorSection::Remote,
+                                    detail.clone(),
+                                ));
                                 DoctorTokenProbe {
                                     present: true,
                                     status: DoctorStatus::Pass,
@@ -2687,13 +2538,13 @@ async fn inspect_remote(
                             }
                             Err(err) => {
                                 let (msg, hint) = format_pr_probe_error(repo, None, &err);
-                                checks.push(DoctorCheck {
-                                    id: "remote.pr_read",
-                                    section: DoctorSection::Remote,
-                                    status: DoctorStatus::Fail,
-                                    message: msg.clone(),
+                                checks.push(DoctorCheck::new(
+                                    "remote.pr_read",
+                                    DoctorSection::Remote,
+                                    DoctorStatus::Fail,
+                                    msg.clone(),
                                     hint,
-                                });
+                                ));
                                 DoctorTokenProbe {
                                     present: true,
                                     status: DoctorStatus::Fail,
@@ -2710,13 +2561,11 @@ async fn inspect_remote(
                                     "Checks API read endpoint reachable on `{repo}` PR #{} (note: public repositories allow read access without proving private `Checks: read` scope)",
                                     info.number
                                 );
-                                checks.push(DoctorCheck {
-                                    id: "remote.checks_read",
-                                    section: DoctorSection::Remote,
-                                    status: DoctorStatus::Pass,
-                                    message: detail.clone(),
-                                    hint: None,
-                                });
+                                checks.push(DoctorCheck::pass(
+                                    "remote.checks_read",
+                                    DoctorSection::Remote,
+                                    detail.clone(),
+                                ));
                                 DoctorTokenProbe {
                                     present: true,
                                     status: DoctorStatus::Pass,
@@ -2726,13 +2575,13 @@ async fn inspect_remote(
                             Err(err) => {
                                 let (msg, hint) =
                                     format_checks_probe_error(repo, info.number, &err);
-                                checks.push(DoctorCheck {
-                                    id: "remote.checks_read",
-                                    section: DoctorSection::Remote,
-                                    status: DoctorStatus::Fail,
-                                    message: msg.clone(),
+                                checks.push(DoctorCheck::new(
+                                    "remote.checks_read",
+                                    DoctorSection::Remote,
+                                    DoctorStatus::Fail,
+                                    msg.clone(),
                                     hint,
-                                });
+                                ));
                                 DoctorTokenProbe {
                                     present: true,
                                     status: DoctorStatus::Fail,
@@ -2744,15 +2593,12 @@ async fn inspect_remote(
                         let detail =
                             "skipped `Checks: read` probe (no pull request commit SHA available)"
                                 .to_owned();
-                        checks.push(DoctorCheck {
-                            id: "remote.checks_read",
-                            section: DoctorSection::Remote,
-                            status: DoctorStatus::Skip,
-                            message: detail.clone(),
-                            hint: Some(
-                                "pass `--pr <number>` to probe `Checks: read` directly".to_owned(),
-                            ),
-                        });
+                        checks.push(DoctorCheck::skip_hint(
+                            "remote.checks_read",
+                            DoctorSection::Remote,
+                            detail.clone(),
+                            "pass `--pr <number>` to probe `Checks: read` directly",
+                        ));
                         DoctorTokenProbe {
                             present: true,
                             status: DoctorStatus::Skip,
@@ -2764,13 +2610,11 @@ async fn inspect_remote(
                 }
                 Err(err) => {
                     let msg = format!("`{GITHUB_READ_TOKEN_ENV}` error: {err}");
-                    checks.push(DoctorCheck {
-                        id: "remote.read_token",
-                        section: DoctorSection::Remote,
-                        status: DoctorStatus::Fail,
-                        message: msg.clone(),
-                        hint: None,
-                    });
+                    checks.push(DoctorCheck::fail(
+                        "remote.read_token",
+                        DoctorSection::Remote,
+                        msg.clone(),
+                    ));
                     let fail_probe = DoctorTokenProbe {
                         present: true,
                         status: DoctorStatus::Fail,
@@ -2802,16 +2646,10 @@ async fn inspect_remote(
                     "`{GITHUB_READ_TOKEN_ENV}` is not set; skipped read-only PR and Checks API scope probes"
                 )
             };
-            checks.push(DoctorCheck {
-                id: "remote.read_token",
-                section: DoctorSection::Remote,
-                status,
-                message: msg.clone(),
-                hint: Some(
+            checks.push(DoctorCheck::new("remote.read_token", DoctorSection::Remote, status, msg.clone(), Some(
                     "export `GITHUB_TOKEN` (built-in Actions token or classic token with repo/checks read) to verify `Pull requests: read` and `Checks: read`"
                         .to_owned(),
-                ),
-            });
+                )));
             (
                 DoctorTokenProbe {
                     present: false,
@@ -2828,13 +2666,11 @@ async fn inspect_remote(
         Err(err) => {
             read_token_present = true;
             let msg = format!("`{GITHUB_READ_TOKEN_ENV}` rejected: {err}");
-            checks.push(DoctorCheck {
-                id: "remote.read_token",
-                section: DoctorSection::Remote,
-                status: DoctorStatus::Fail,
-                message: msg.clone(),
-                hint: None,
-            });
+            checks.push(DoctorCheck::fail(
+                "remote.read_token",
+                DoctorSection::Remote,
+                msg.clone(),
+            ));
             (
                 DoctorTokenProbe {
                     present: true,
@@ -2889,49 +2725,39 @@ async fn inspect_remote(
                                         && parsed.revision > 0
                                         && parsed.repository_id != pr_info.repo_id
                                     {
-                                        checks.push(DoctorCheck {
-                                            id: "remote.state_variable",
-                                            section: DoctorSection::Remote,
-                                            status: DoctorStatus::Fail,
-                                            message: format!(
+                                        checks.push(DoctorCheck::fail_hint(
+                                            "remote.state_variable",
+                                            DoctorSection::Remote,
+                                            format!(
                                                 "`{variable_name}` repository_id ({}) does not match `{repo}` ({})",
                                                 parsed.repository_id, pr_info.repo_id
                                             ),
-                                            hint: Some(
-                                                "verify the variable was not copied from another repository"
-                                                    .to_owned(),
-                                            ),
-                                        });
+                                            "verify the variable was not copied from another repository",
+                                        ));
                                     } else {
-                                        checks.push(DoctorCheck {
-                                            id: "remote.state_variable",
-                                            section: DoctorSection::Remote,
-                                            status: DoctorStatus::Pass,
-                                            message: format!(
+                                        checks.push(DoctorCheck::pass(
+                                            "remote.state_variable",
+                                            DoctorSection::Remote,
+                                            format!(
                                                 "`{variable_name}` is reachable and schema v{} valid (rev {}, {} pending, {} ledger)",
                                                 parsed.schema_version,
                                                 parsed.revision,
                                                 parsed.pending_dispatches.len(),
                                                 parsed.attempt_ledger.len(),
                                             ),
-                                            hint: None,
-                                        });
+                                        ));
                                     }
                                 }
                                 Err(err) => {
                                     state_report.schema_valid = false;
-                                    checks.push(DoctorCheck {
-                                        id: "remote.state_variable",
-                                        section: DoctorSection::Remote,
-                                        status: DoctorStatus::Fail,
-                                        message: format!(
+                                    checks.push(DoctorCheck::fail_hint(
+                                        "remote.state_variable",
+                                        DoctorSection::Remote,
+                                        format!(
                                             "`{variable_name}` is reachable ({state_bytes} bytes), but failed schema validation: {err}"
                                         ),
-                                        hint: Some(
-                                            "inspect the GitHub Actions repository variable for manual edits or corruption"
-                                                .to_owned(),
-                                        ),
-                                    });
+                                        "inspect the GitHub Actions repository variable for manual edits or corruption",
+                                    ));
                                 }
                             }
 
@@ -2955,15 +2781,13 @@ async fn inspect_remote(
                                     state_report.exists = false;
                                     state_report.schema_valid = true;
                                     state_report.budget_tier = Some(StateBudgetTier::Empty);
-                                    checks.push(DoctorCheck {
-                                        id: "remote.state_variable",
-                                        section: DoctorSection::Remote,
-                                        status: DoctorStatus::Pass,
-                                        message: format!(
+                                    checks.push(DoctorCheck::pass(
+                                        "remote.state_variable",
+                                        DoctorSection::Remote,
+                                        format!(
                                             "`{variable_name}` does not exist yet on `{repo}` (`Actions variables` read access verified; created automatically on first CI write)"
                                         ),
-                                        hint: None,
-                                    });
+                                    ));
                                     checks.push(build_budget_tier_check(
                                         &variable_name,
                                         StateBudgetTier::Empty,
@@ -2974,41 +2798,37 @@ async fn inspect_remote(
                                     ));
                                 }
                                 Err(GitHubError::NotFound) => {
-                                    checks.push(DoctorCheck {
-                                        id: "remote.state_variable",
-                                        section: DoctorSection::Remote,
-                                        status: DoctorStatus::Fail,
-                                        message: format!(
+                                    checks.push(DoctorCheck::fail_hint(
+                                        "remote.state_variable",
+                                        DoctorSection::Remote,
+                                        format!(
                                             "HTTP 404 accessing Actions variables on `{repo}`: repository not found or `{GITHUB_WRITE_TOKEN_ENV}` lacks repository / `Actions variables` access"
                                         ),
-                                        hint: Some(
-                                            "verify `--repo` spelling and grant `Variables: read and write` on this repository to `SECONDCHAIR_GITHUB_TOKEN`"
-                                                .to_owned(),
-                                        ),
-                                    });
+                                        "verify `--repo` spelling and grant `Variables: read and write` on this repository to `SECONDCHAIR_GITHUB_TOKEN`",
+                                    ));
                                 }
                                 Err(err) => {
                                     let (msg, hint) =
                                         format_state_var_error(&variable_name, repo, &err);
-                                    checks.push(DoctorCheck {
-                                        id: "remote.state_variable",
-                                        section: DoctorSection::Remote,
-                                        status: DoctorStatus::Fail,
-                                        message: msg,
+                                    checks.push(DoctorCheck::new(
+                                        "remote.state_variable",
+                                        DoctorSection::Remote,
+                                        DoctorStatus::Fail,
+                                        msg,
                                         hint,
-                                    });
+                                    ));
                                 }
                             }
                         }
                         Err(err) => {
                             let (msg, hint) = format_state_var_error(&variable_name, repo, &err);
-                            checks.push(DoctorCheck {
-                                id: "remote.state_variable",
-                                section: DoctorSection::Remote,
-                                status: DoctorStatus::Fail,
-                                message: msg,
+                            checks.push(DoctorCheck::new(
+                                "remote.state_variable",
+                                DoctorSection::Remote,
+                                DoctorStatus::Fail,
+                                msg,
                                 hint,
-                            });
+                            ));
                         }
                     }
 
@@ -3019,13 +2839,11 @@ async fn inspect_remote(
                         Ok(user) if user.user_type == "User" && !user.login.trim().is_empty() => {
                             let detail = "authenticated PAT user identity verified via `GET /user`"
                                 .to_owned();
-                            checks.push(DoctorCheck {
-                                id: "remote.write_identity",
-                                section: DoctorSection::Remote,
-                                status: DoctorStatus::Pass,
-                                message: detail.clone(),
-                                hint: None,
-                            });
+                            checks.push(DoctorCheck::pass(
+                                "remote.write_identity",
+                                DoctorSection::Remote,
+                                detail.clone(),
+                            ));
                             DoctorTokenProbe {
                                 present: true,
                                 status: DoctorStatus::Pass,
@@ -3036,13 +2854,11 @@ async fn inspect_remote(
                             let detail =
                                 "authenticated identity is not a standard GitHub user; verify `routing.trusted_marker_authors`"
                                     .to_owned();
-                            checks.push(DoctorCheck {
-                                id: "remote.write_identity",
-                                section: DoctorSection::Remote,
-                                status: DoctorStatus::Warn,
-                                message: detail.clone(),
-                                hint: None,
-                            });
+                            checks.push(DoctorCheck::warn(
+                                "remote.write_identity",
+                                DoctorSection::Remote,
+                                detail.clone(),
+                            ));
                             DoctorTokenProbe {
                                 present: true,
                                 status: DoctorStatus::Warn,
@@ -3052,13 +2868,11 @@ async fn inspect_remote(
                         Err(GitHubError::Forbidden { .. }) => {
                             if has_trusted_authors {
                                 let detail = "`GET /user` returned HTTP 403 (expected for GitHub App tokens); `routing.trusted_marker_authors` is configured".to_owned();
-                                checks.push(DoctorCheck {
-                                    id: "remote.write_identity",
-                                    section: DoctorSection::Remote,
-                                    status: DoctorStatus::Pass,
-                                    message: detail.clone(),
-                                    hint: None,
-                                });
+                                checks.push(DoctorCheck::pass(
+                                    "remote.write_identity",
+                                    DoctorSection::Remote,
+                                    detail.clone(),
+                                ));
                                 DoctorTokenProbe {
                                     present: true,
                                     status: DoctorStatus::Pass,
@@ -3066,16 +2880,12 @@ async fn inspect_remote(
                                 }
                             } else {
                                 let detail = "`GET /user` returned HTTP 403 (typical for GitHub App installation tokens) and `routing.trusted_marker_authors` is empty".to_owned();
-                                checks.push(DoctorCheck {
-                                    id: "remote.write_identity",
-                                    section: DoctorSection::Remote,
-                                    status: DoctorStatus::Warn,
-                                    message: detail.clone(),
-                                    hint: Some(
-                                        "set `routing.trusted_marker_authors = [\"<app>[bot]\"]` in `.secondchair.toml` so comment markers are trusted"
-                                            .to_owned(),
-                                    ),
-                                });
+                                checks.push(DoctorCheck::warn_hint(
+                                    "remote.write_identity",
+                                    DoctorSection::Remote,
+                                    detail.clone(),
+                                    "set `routing.trusted_marker_authors = [\"<app>[bot]\"]` in `.secondchair.toml` so comment markers are trusted",
+                                ));
                                 DoctorTokenProbe {
                                     present: true,
                                     status: DoctorStatus::Warn,
@@ -3087,13 +2897,11 @@ async fn inspect_remote(
                             let detail = format!(
                                 "`{GITHUB_WRITE_TOKEN_ENV}` failed authentication (HTTP 401 Unauthorized)"
                             );
-                            checks.push(DoctorCheck {
-                                id: "remote.write_identity",
-                                section: DoctorSection::Remote,
-                                status: DoctorStatus::Fail,
-                                message: detail.clone(),
-                                hint: None,
-                            });
+                            checks.push(DoctorCheck::fail(
+                                "remote.write_identity",
+                                DoctorSection::Remote,
+                                detail.clone(),
+                            ));
                             DoctorTokenProbe {
                                 present: true,
                                 status: DoctorStatus::Fail,
@@ -3102,13 +2910,11 @@ async fn inspect_remote(
                         }
                         Err(err) => {
                             let detail = format!("`GET /user` identity probe unavailable: {err}");
-                            checks.push(DoctorCheck {
-                                id: "remote.write_identity",
-                                section: DoctorSection::Remote,
-                                status: DoctorStatus::Warn,
-                                message: detail.clone(),
-                                hint: None,
-                            });
+                            checks.push(DoctorCheck::warn(
+                                "remote.write_identity",
+                                DoctorSection::Remote,
+                                detail.clone(),
+                            ));
                             DoctorTokenProbe {
                                 present: true,
                                 status: DoctorStatus::Warn,
@@ -3119,13 +2925,11 @@ async fn inspect_remote(
                 }
                 Err(err) => {
                     let msg = format!("`{GITHUB_WRITE_TOKEN_ENV}` error: {err}");
-                    checks.push(DoctorCheck {
-                        id: "remote.write_token",
-                        section: DoctorSection::Remote,
-                        status: DoctorStatus::Fail,
-                        message: msg.clone(),
-                        hint: None,
-                    });
+                    checks.push(DoctorCheck::fail(
+                        "remote.write_token",
+                        DoctorSection::Remote,
+                        msg.clone(),
+                    ));
                     DoctorTokenProbe {
                         present: true,
                         status: DoctorStatus::Fail,
@@ -3138,16 +2942,12 @@ async fn inspect_remote(
             let msg = format!(
                 "missing or empty `{GITHUB_WRITE_TOKEN_ENV}`; required to read `{variable_name}` and verify write-token identity"
             );
-            checks.push(DoctorCheck {
-                id: "remote.write_token",
-                section: DoctorSection::Remote,
-                status: DoctorStatus::Fail,
-                message: msg.clone(),
-                hint: Some(
-                    "export `SECONDCHAIR_GITHUB_TOKEN` (fine-grained PAT or GitHub App token with Variables, Issues, and Pull requests read/write)"
-                        .to_owned(),
-                ),
-            });
+            checks.push(DoctorCheck::fail_hint(
+                "remote.write_token",
+                DoctorSection::Remote,
+                msg.clone(),
+                "export `SECONDCHAIR_GITHUB_TOKEN` (fine-grained PAT or GitHub App token with Variables, Issues, and Pull requests read/write)",
+            ));
             DoctorTokenProbe {
                 present: false,
                 status: DoctorStatus::Fail,
@@ -3157,13 +2957,11 @@ async fn inspect_remote(
         Err(err) => {
             write_token_present = true;
             let msg = format!("`{GITHUB_WRITE_TOKEN_ENV}` rejected: {err}");
-            checks.push(DoctorCheck {
-                id: "remote.write_token",
-                section: DoctorSection::Remote,
-                status: DoctorStatus::Fail,
-                message: msg.clone(),
-                hint: None,
-            });
+            checks.push(DoctorCheck::fail(
+                "remote.write_token",
+                DoctorSection::Remote,
+                msg.clone(),
+            ));
             DoctorTokenProbe {
                 present: true,
                 status: DoctorStatus::Fail,
@@ -3299,15 +3097,15 @@ fn build_budget_tier_check(
             )),
         ),
     };
-    DoctorCheck {
-        id: "remote.state_budget",
-        section: DoctorSection::Remote,
+    DoctorCheck::new(
+        "remote.state_budget",
+        DoctorSection::Remote,
         status,
-        message: format!(
+        format!(
             "`{variable_name}` budget tier `{tier_label}`: {state_bytes}/{max_bytes} bytes ({utilization_pct}%, reserve limit {reserve_limit_bytes} bytes)"
         ),
         hint,
-    }
+    )
 }
 
 const fn kind_label(kind: ProviderKind) -> &'static str {
