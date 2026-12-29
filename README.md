@@ -113,7 +113,7 @@ flowchart TD
 
 ## Supported Reviewers
 
-Release: `v0.4.1`. Live verification status separates real vendor captures from synthetic `wiremock` or unit tests.
+Release: `v0.5.0`. Live verification status separates real vendor captures from synthetic `wiremock` or unit tests.
 
 | Mode | Kind | Transport & Key Behavior | Status |
 | :--- | :--- | :--- | :--- |
@@ -141,7 +141,7 @@ secondchair init --upgrade-workflow --dry-run
 secondchair init --upgrade-workflow
 ```
 
-`init` emits `# secondchair-workflow-template: v2`, defaults to `eshaffer321/secondchair@v0.4.1` and `actions/checkout@v6` (`--action-ref` accepts `vX.Y.Z` with optional prerelease, or a `40`/`64`-char hex commit SHA), and warns to pin both to full commit SHAs before production use. Note that `action.yml` downloads prebuilt binaries only for `Linux:X64` (`x86_64-unknown-linux-musl`) and `Linux:ARM64` (`aarch64-unknown-linux-musl`); other runner platforms (including macOS) require `build-from-source: "true"`. The generated workflow uses `concurrency` (`queue: max`, `cancel-in-progress: false`) and an off-minute `"7,22,37,52 * * * *"` reconciliation schedule (GitHub `schedule` still offers no hard SLA). `--upgrade-workflow` and `--check-workflow` fail closed (exit `3`) on unmanaged edits (unrecognized jobs, custom `run:` steps) and loudly reject unsafe `pull_request_target` + PR-head checkouts (`head.sha`/`head.ref`).
+`init` emits `# secondchair-workflow-template: v2`, defaults to `eshaffer321/secondchair@v0.5.0` and `actions/checkout@v6` (`--action-ref` accepts `vX.Y.Z` with optional prerelease, or a `40`/`64`-char hex commit SHA), and warns to pin both to full commit SHAs before production use. Note that `action.yml` downloads prebuilt binaries only for `Linux:X64` (`x86_64-unknown-linux-musl`) and `Linux:ARM64` (`aarch64-unknown-linux-musl`); other runner platforms (including macOS) require `build-from-source: "true"`. The generated workflow uses `concurrency` (`queue: max`, `cancel-in-progress: false`) and an off-minute `"7,22,37,52 * * * *"` reconciliation schedule (GitHub `schedule` still offers no hard SLA). `--upgrade-workflow` and `--check-workflow` fail closed (exit `3`) on unmanaged edits (unrecognized jobs, custom `run:` steps) and loudly reject unsafe `pull_request_target` + PR-head checkouts (`head.sha`/`head.ref`).
 
 Configure repository secrets ([ADR-003](docs/design/05-adrs-and-open-questions.md#adr-003--dual-token-github-authentication)):
 
