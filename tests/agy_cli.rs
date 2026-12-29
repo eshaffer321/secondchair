@@ -1586,19 +1586,32 @@ usage_check = "off"
         .await
         .unwrap();
     let warnings = report.diff_warnings();
-    assert!(matches!(
-        report,
-        LocalRunReport::Completed {
-            review_skipped: false,
-            ..
-        }
-    ));
+    let LocalRunReport::Completed {
+        review_skipped: false,
+        attempts: ignore_attempts,
+        ..
+    } = report
+    else {
+        panic!("expected Completed with review_skipped=false, got {report:?}");
+    };
+    let ignore_summary = ignore_attempts[0]
+        .diff_filter
+        .as_ref()
+        .expect("expected diff_filter summary");
+    assert_eq!(
+        ignore_summary.omitted_files_count, 0,
+        "huge.json must be excluded by [review].ignore, not auto-omitted"
+    );
+    assert_eq!(
+        ignore_summary.ignored_files_count, 4,
+        "expected Cargo.lock, generated/data.json, tests/fixtures/huge.json, and tests/fixtures/moved_out.rs ignored: {ignore_summary:?}"
+    );
     assert!(warnings.iter().any(|w| w.contains("prefixed with `!`")));
     assert!(warnings.iter().any(|w| w.contains("path traversal")));
     assert!(
         warnings
             .iter()
-            .any(|w| w.contains("excluded") && w.contains("[review].ignore"))
+            .any(|w| w.contains("excluded 4 file(s) matching [review].ignore"))
     );
     let content = serde_json::from_str::<serde_json::Value>(
         fs::read_to_string(&stdin_capture).unwrap().trim(),
@@ -1609,8 +1622,10 @@ usage_check = "off"
         .to_owned();
     assert!(content.contains("kept_renamed.rs"));
     assert!(content.contains("pub fn alpha() -> i32 { 99 }"));
-    assert!(!content.contains("tests/fixtures/huge.json\n---"));
-    assert!(!content.contains("generated/data.json\n---"));
+    assert!(!content.contains("diff --git a/tests/fixtures/huge.json"));
+    assert!(!content.contains("diff --git a/generated/data.json"));
+    assert!(!content.contains("\"gen\":true"));
+    assert!(!content.contains("diff --git a/Cargo.lock"));
     assert!(!content.contains("lock = 2"));
 
     // 2. Wildcard `**` excludes all files -> skips without spawning `agy`, releases quota, warns loudly.

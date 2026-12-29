@@ -693,9 +693,10 @@ pub(crate) async fn collect_git_diff(
     }
 
     // Never pass profile `api_key_env` or `env_passthrough` to `git`.
-    // Force `--src-prefix=a/` and `--dst-prefix=b/` so user `~/.gitconfig`
-    // settings (`diff.noprefix`, `diff.mnemonicPrefix`, custom prefixes)
-    // cannot corrupt omitted-file path extraction.
+    // Force `--src-prefix=a/`, `--dst-prefix=b/`, and `--submodule=short` so
+    // user `~/.gitconfig` settings (`diff.noprefix`, `diff.mnemonicPrefix`,
+    // `diff.submodule=log`, custom prefixes) always emit standard `diff --git`
+    // section headers and never corrupt omitted-file path extraction.
     let base_env = build_base_env(rt.env.as_ref());
     let mut cmd = Command::new("git");
     cmd.args([
@@ -704,6 +705,7 @@ pub(crate) async fn collect_git_diff(
         "diff",
         "--src-prefix=a/",
         "--dst-prefix=b/",
+        "--submodule=short",
         "--no-ext-diff",
         "--no-textconv",
         "--color=never",
