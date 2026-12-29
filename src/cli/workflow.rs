@@ -836,6 +836,8 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum JobSub {
         None,
+        InlineIf,
+        Other,
         Concurrency(usize),
         Steps(usize),
     }
@@ -869,6 +871,7 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
 
     let mut on_event_indent: Option<usize> = None;
     let mut current_on_event: Option<String> = None;
+    let mut pending_on_seq_indent: Option<usize> = None;
     let mut on_sub_indent: Option<usize> = None;
     let mut current_on_subkey: Option<String> = None;
     let mut in_wd_inputs = false;
@@ -880,11 +883,15 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
     let mut job_indent: Option<usize> = None;
     let mut seen_jobs: BTreeSet<String> = BTreeSet::new();
     let mut current_job: Option<ScannedJob> = None;
+    let mut current_job_has_steps = false;
     let mut job_field_indent: Option<usize> = None;
     let mut job_sub = JobSub::None;
 
     let mut step_dash_indent: Option<usize> = None;
     let mut current_step: Option<ScannedStep> = None;
+    let mut current_step_has_with = false;
+    let mut current_step_has_env = false;
+    let mut last_step_key_is_other = false;
     let mut step_field_indent: Option<usize> = None;
     let mut step_sub = StepSub::None;
 
@@ -925,14 +932,17 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
             }
             if indent > active.base_indent {
                 let base = *active.content_indent.get_or_insert(indent);
-                if indent >= base {
-                    if !active.buf.is_empty() {
-                        active.buf.push('\n');
-                    }
-                    active.buf.push_str(&raw_line[base..]);
-                    block_scalar = Some(active);
-                    continue;
+                if indent < base {
+                    return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                        "invalid indentation inside YAML block scalar",
+                    ));
                 }
+                if !active.buf.is_empty() {
+                    active.buf.push('\n');
+                }
+                active.buf.push_str(&raw_line[base..]);
+                block_scalar = Some(active);
+                continue;
             }
             finish_block_scalar(active, &mut current_job, &mut current_step);
         }
@@ -986,6 +996,9 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                 if !item.is_empty() {
                     validate_yaml_value(item)?;
                     out.on_events.insert(unquote_yaml_scalar(item));
+                    pending_on_seq_indent = None;
+                } else {
+                    pending_on_seq_indent = Some(0);
                 }
                 continue;
             }
@@ -999,6 +1012,7 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
             }
             on_event_indent = None;
             current_on_event = None;
+            pending_on_seq_indent = None;
             on_sub_indent = None;
             current_on_subkey = None;
             in_wd_inputs = false;
@@ -1006,9 +1020,13 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
             current_wd_input = None;
             perm_indent = None;
             job_indent = None;
+            current_job_has_steps = false;
             job_field_indent = None;
             job_sub = JobSub::None;
             step_dash_indent = None;
+            current_step_has_with = false;
+            current_step_has_env = false;
+            last_step_key_is_other = false;
             step_field_indent = None;
             step_sub = StepSub::None;
 
@@ -1114,7 +1132,26 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
             TopSection::On => {
                 let (key_indent, rest, is_seq) = strip_seq_prefix(raw_line)?;
                 let content = strip_yaml_inline_comment(rest).trim_end();
+                if let Some(pending_indent) = pending_on_seq_indent {
+                    if !is_seq && indent > pending_indent && !content.is_empty() {
+                        validate_yaml_value(content)?;
+                        out.on_events.insert(unquote_yaml_scalar(content));
+                        pending_on_seq_indent = None;
+                        continue;
+                    }
+                    return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                        "expected scalar event name after bare `-` under `on:`",
+                    ));
+                }
                 if content.is_empty() {
+                    if is_seq {
+                        let evt_indent = *on_event_indent.get_or_insert(indent);
+                        if indent == evt_indent && current_on_event.as_deref() != Some("schedule") {
+                            out.on_is_inline = true;
+                            current_on_event = None;
+                            pending_on_seq_indent = Some(indent);
+                        }
+                    }
                     continue;
                 }
                 let evt_indent = *on_event_indent.get_or_insert(indent);
@@ -1181,7 +1218,9 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                     ));
                 }
                 let Some(ref evt) = current_on_event else {
-                    continue;
+                    return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                        "unexpected indented content under `on:`",
+                    ));
                 };
                 if evt == "schedule" {
                     let (key, rhs) = parse_mapping_line(content)?;
@@ -1321,6 +1360,10 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                         }
                         entry.push_str(&unquote_yaml_scalar(content));
                     }
+                } else {
+                    return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                        "unexpected nested content under `on:` event",
+                    ));
                 }
             }
             TopSection::Jobs => {
@@ -1340,8 +1383,12 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                         out.jobs.push(job);
                     }
                     job_field_indent = None;
+                    current_job_has_steps = false;
                     job_sub = JobSub::None;
                     step_dash_indent = None;
+                    current_step_has_with = false;
+                    current_step_has_env = false;
+                    last_step_key_is_other = false;
                     step_field_indent = None;
                     step_sub = StepSub::None;
 
@@ -1428,9 +1475,19 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                                     target: BlockScalarTarget::JobIf,
                                     buf: String::new(),
                                 });
+                            } else if rhs.is_empty() {
+                                job.if_body = None;
+                                job_sub = JobSub::InlineIf;
                             } else {
                                 validate_yaml_value(rhs)?;
+                                let is_quoted_or_flow = matches!(
+                                    rhs.as_bytes().first(),
+                                    Some(b'\'' | b'"' | b'[' | b'{')
+                                );
                                 job.if_body = Some(unquote_yaml_scalar(rhs));
+                                if !is_quoted_or_flow {
+                                    job_sub = JobSub::InlineIf;
+                                }
                             }
                         }
                         "concurrency" => {
@@ -1446,9 +1503,10 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                             }
                         }
                         "steps" => {
-                            if !job.steps.is_empty() {
+                            if current_job_has_steps {
                                 out.has_duplicate_keys = true;
                             }
+                            current_job_has_steps = true;
                             if !rhs.is_empty() {
                                 return Err(WorkflowScanError::UnsupportedYamlSyntax(
                                     "job `steps:` must be a block sequence",
@@ -1458,6 +1516,7 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                         }
                         _ => {
                             job.other_keys.insert(key);
+                            job_sub = JobSub::Other;
                             if let Some(offset) = parse_block_scalar_header(rhs) {
                                 block_scalar = Some(ActiveBlockScalar {
                                     base_indent: indent,
@@ -1476,7 +1535,35 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                 // Deeper than `field_lvl` inside current job.
                 match job_sub {
                     JobSub::None => {
-                        // Continuation or nested block under an ignored/other job field.
+                        return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                            "unexpected indented content under managed job field",
+                        ));
+                    }
+                    JobSub::InlineIf => {
+                        let content = strip_yaml_inline_comment(trimmed_spaces).trim_end();
+                        if !content.is_empty()
+                            && let Some(job) = current_job.as_mut()
+                        {
+                            if let Some(entry) = job.if_body.as_mut() {
+                                // Continuation line of an already-started plain scalar:
+                                // leading `!` (e.g. `!contains(...)`) is plain text, not a YAML tag.
+                                entry.push(' ');
+                                entry.push_str(content);
+                            } else {
+                                validate_yaml_value(content)?;
+                                let is_quoted_or_flow = matches!(
+                                    content.as_bytes().first(),
+                                    Some(b'\'' | b'"' | b'[' | b'{')
+                                );
+                                job.if_body = Some(unquote_yaml_scalar(content));
+                                if is_quoted_or_flow {
+                                    job_sub = JobSub::None;
+                                }
+                            }
+                        }
+                    }
+                    JobSub::Other => {
+                        // Nested block under an unrecognized job field (already recorded in `job.other_keys`).
                         let (key_indent, rest, _) = strip_seq_prefix(raw_line)?;
                         let content = strip_yaml_inline_comment(rest).trim_end();
                         if !content.is_empty()
@@ -1533,6 +1620,9 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                                     env: BTreeMap::new(),
                                     other_keys: BTreeSet::new(),
                                 });
+                                current_step_has_with = false;
+                                current_step_has_env = false;
+                                last_step_key_is_other = false;
                                 step_field_indent = None;
                                 step_sub = StepSub::None;
                                 if rest.trim().is_empty() || rest.trim_start().starts_with('#') {
@@ -1559,36 +1649,27 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
 
                         match &mut step_sub {
                             StepSub::With { active_key, .. } => {
+                                if is_seq {
+                                    return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                                        "step `with:` values must be scalars, not sequences",
+                                    ));
+                                }
                                 let content = strip_yaml_inline_comment(rest).trim_end();
                                 if content.is_empty() {
                                     continue;
                                 }
-                                // Handle multiline plain scalar continuation under an active `with:` key
-                                // (e.g. `ref:\n  ${{ github.event.pull_request.head.sha }}`).
+                                // GitHub Actions `with:` values are scalars: treat any line indented
+                                // deeper than the active key as multiline plain-scalar continuation
+                                // (never silently discard nested mappings).
                                 if let Some((k_indent, k_name)) = active_key.as_ref()
                                     && key_indent > *k_indent
                                 {
-                                    if !content.starts_with("${{")
-                                        && let Ok((_, rhs)) = parse_mapping_line(content)
-                                    {
-                                        if let Some(offset) = parse_block_scalar_header(rhs) {
-                                            block_scalar = Some(ActiveBlockScalar {
-                                                base_indent: key_indent,
-                                                content_indent: offset.map(|o| key_indent + o),
-                                                target: BlockScalarTarget::Discard,
-                                                buf: String::new(),
-                                            });
-                                        } else {
-                                            validate_yaml_value(rhs)?;
-                                        }
-                                    } else {
-                                        validate_yaml_value(content)?;
-                                        let entry = step.with.entry(k_name.clone()).or_default();
-                                        if !entry.is_empty() {
-                                            entry.push(' ');
-                                        }
-                                        entry.push_str(&unquote_yaml_scalar(content));
+                                    validate_yaml_value(content)?;
+                                    let entry = step.with.entry(k_name.clone()).or_default();
+                                    if !entry.is_empty() {
+                                        entry.push(' ');
                                     }
+                                    entry.push_str(&unquote_yaml_scalar(content));
                                     continue;
                                 }
                                 let (key, rhs) = parse_mapping_line(content)?;
@@ -1636,6 +1717,11 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                             StepSub::None => {
                                 let s_field = *step_field_indent.get_or_insert(key_indent);
                                 if key_indent > s_field {
+                                    if !last_step_key_is_other {
+                                        return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                                            "unexpected indented content under managed step key",
+                                        ));
+                                    }
                                     // Nested content under an unrecognized step key (e.g. multiline `run:`).
                                     let content = strip_yaml_inline_comment(rest).trim_end();
                                     if !content.is_empty()
@@ -1661,6 +1747,7 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                                 let (key, rhs_no_comment) = parse_mapping_line(content)?;
                                 match key.as_str() {
                                     "uses" => {
+                                        last_step_key_is_other = false;
                                         if step.uses.is_some() {
                                             out.has_duplicate_keys = true;
                                         }
@@ -1668,9 +1755,11 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                                         step.uses = Some(parse_uses_value(raw_rhs)?);
                                     }
                                     "with" => {
-                                        if !step.with.is_empty() {
+                                        last_step_key_is_other = false;
+                                        if current_step_has_with {
                                             out.has_duplicate_keys = true;
                                         }
+                                        current_step_has_with = true;
                                         validate_yaml_value(rhs_no_comment)?;
                                         if !rhs_no_comment.is_empty() {
                                             return Err(WorkflowScanError::UnsupportedYamlSyntax(
@@ -1683,9 +1772,11 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                                         };
                                     }
                                     "env" => {
-                                        if !step.env.is_empty() {
+                                        last_step_key_is_other = false;
+                                        if current_step_has_env {
                                             out.has_duplicate_keys = true;
                                         }
+                                        current_step_has_env = true;
                                         validate_yaml_value(rhs_no_comment)?;
                                         if !rhs_no_comment.is_empty() {
                                             return Err(WorkflowScanError::UnsupportedYamlSyntax(
@@ -1695,6 +1786,7 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                                         step_sub = StepSub::Env(key_indent);
                                     }
                                     "run" => {
+                                        last_step_key_is_other = true;
                                         step.has_run = true;
                                         step.other_keys.insert("run".to_owned());
                                         if let Some(offset) =
@@ -1711,6 +1803,7 @@ pub fn scan_workflow(input: &str) -> Result<ScannedWorkflow, WorkflowScanError> 
                                         }
                                     }
                                     _ => {
+                                        last_step_key_is_other = true;
                                         step.other_keys.insert(key);
                                         if let Some(offset) =
                                             parse_block_scalar_header(rhs_no_comment)
@@ -1931,8 +2024,8 @@ fn strip_yaml_inline_comment(line: &str) -> &str {
             }
         } else {
             match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
+                b'\'' if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() => in_single = true,
+                b'"' if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() => in_double = true,
                 b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => {
                     return &line[..i];
                 }
@@ -1998,6 +2091,7 @@ fn validate_yaml_value(value: &str) -> Result<(), WorkflowScanError> {
     let mut in_single = false;
     let mut in_double = false;
     let mut bracket_depth = 0usize;
+    let mut at_elem_start = false;
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -2009,6 +2103,23 @@ fn validate_yaml_value(value: &str) -> Result<(), WorkflowScanError> {
                     continue;
                 }
                 in_single = false;
+                if bracket_depth == 0 {
+                    if i + 1 < bytes.len() {
+                        return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                            "unexpected trailing tokens after single-quoted YAML scalar",
+                        ));
+                    }
+                } else {
+                    let mut next = i + 1;
+                    while bytes.get(next) == Some(&b' ') {
+                        next += 1;
+                    }
+                    if !matches!(bytes.get(next), Some(b',' | b']')) {
+                        return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                            "unexpected trailing tokens after quoted flow-sequence item",
+                        ));
+                    }
+                }
             }
         } else if in_double {
             if b == b'\\' {
@@ -2017,14 +2128,49 @@ fn validate_yaml_value(value: &str) -> Result<(), WorkflowScanError> {
                 ));
             } else if b == b'"' {
                 in_double = false;
+                if bracket_depth == 0 {
+                    if i + 1 < bytes.len() {
+                        return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                            "unexpected trailing tokens after double-quoted YAML scalar",
+                        ));
+                    }
+                } else {
+                    let mut next = i + 1;
+                    while bytes.get(next) == Some(&b' ') {
+                        next += 1;
+                    }
+                    if !matches!(bytes.get(next), Some(b',' | b']')) {
+                        return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                            "unexpected trailing tokens after quoted flow-sequence item",
+                        ));
+                    }
+                }
             }
         } else {
             match b {
-                b'\'' if i == 0 || bracket_depth > 0 => in_single = true,
-                b'"' if i == 0 || bracket_depth > 0 => in_double = true,
-                b'[' if i == 0 || bracket_depth > 0 => bracket_depth += 1,
+                b'\'' if i == 0 || (bracket_depth > 0 && at_elem_start) => {
+                    in_single = true;
+                    at_elem_start = false;
+                }
+                b'"' if i == 0 || (bracket_depth > 0 && at_elem_start) => {
+                    in_double = true;
+                    at_elem_start = false;
+                }
+                b'&' | b'*' | b'!' if bracket_depth > 0 && at_elem_start => {
+                    return Err(WorkflowScanError::UnsupportedYamlSyntax(
+                        "workflow uses unsupported YAML anchor, alias, or tag inside flow sequence",
+                    ));
+                }
+                b'[' if i == 0 || (bracket_depth > 0 && at_elem_start) => {
+                    bracket_depth += 1;
+                    at_elem_start = true;
+                }
+                b',' if bracket_depth > 0 => {
+                    at_elem_start = true;
+                }
                 b']' if bracket_depth > 0 => {
                     bracket_depth -= 1;
+                    at_elem_start = false;
                     if bracket_depth == 0 && i + 1 < bytes.len() {
                         return Err(WorkflowScanError::UnsupportedYamlSyntax(
                             "unexpected trailing tokens after YAML flow sequence",
@@ -2036,7 +2182,12 @@ fn validate_yaml_value(value: &str) -> Result<(), WorkflowScanError> {
                         "workflow uses unsupported YAML flow mapping inside sequence",
                     ));
                 }
-                _ => {}
+                b' ' => {}
+                _ => {
+                    if bracket_depth > 0 {
+                        at_elem_start = false;
+                    }
+                }
             }
         }
         i += 1;
@@ -2636,5 +2787,65 @@ jobs:
             resolve_preserved_action_uses(&existing, None, Some(other_sha), "v0.3.0"),
             (DEFAULT_ACTION_REPO.to_owned(), other_sha.to_owned(), None)
         );
+
+        // 4. Pass 2 scanner hardening regressions:
+        // (a) Split `-\n  pull_request_target` under `on:` still triggers PullRequestTargetChecksOutPrHead.
+        let split_on_seq = r#"name: secondchair
+on:
+  - push
+  -
+    pull_request_target
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+"#;
+        let scanned_split = scan_workflow(split_on_seq).unwrap();
+        let split_findings = lint_workflow_and_config(&scanned_split, &cfg_forks_on);
+        assert_eq!(split_findings.len(), 1);
+        assert_eq!(
+            split_findings[0].kind,
+            WorkflowLintKind::PullRequestTargetChecksOutPrHead
+        );
+
+        // (b) Block scalar dedent (`base_indent < indent < content_indent`) fails closed.
+        let dedented_block = base.replace(
+            "      (github.event_name == 'pull_request' &&",
+            "        (github.event_name == 'pull_request' &&",
+        );
+        assert!(scan_workflow(&dedented_block).is_err());
+
+        // (c) Multiline plain scalar `if:` continuation is captured (not dropped) and rejects custom guard.
+        let plain_if = base.replace(
+            "    if: >-\n      (github.event_name == 'pull_request' &&",
+            "    if: (github.event_name == 'pull_request' &&\n      github.actor != 'custom-bot' &&",
+        );
+        let scanned_plain_if = scan_workflow(&plain_if).unwrap();
+        assert!(validate_managed_workflow(&scanned_plain_if, &cfg).is_err());
+
+        // (d) Trailing tokens after quoted scalar, flow-sequence aliases/tags, and empty duplicate keys fail closed.
+        for bad in [
+            "name: \"foo\" \"bar\\x61\"\n",
+            "name: 'a' trailing\n",
+            "name: secondchair\non: [*alias]\n",
+            "name: secondchair\non: [&a pull_request_target]\n",
+            "name: secondchair\non:\n  pull_request:\n    types: [opened]\n      nested: bad\n",
+            "name: secondchair\njobs:\n  route:\n    runs-on: ubuntu-latest\n      stray: line\n",
+        ] {
+            assert!(
+                scan_workflow(bad).is_err(),
+                "expected fail-closed scan error for {bad:?}"
+            );
+        }
+        let dup_empty_with = base.replace(
+            "        with:\n          ref:",
+            "        with:\n        with:\n          ref:",
+        );
+        let scanned_dup_with = scan_workflow(&dup_empty_with).unwrap();
+        assert!(scanned_dup_with.has_duplicate_keys);
+        assert!(validate_managed_workflow(&scanned_dup_with, &cfg).is_err());
     }
 }
