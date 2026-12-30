@@ -414,6 +414,45 @@ exit 1
         }
         other => panic!("expected Completed past 10 MiB cap, got {other:?}"),
     }
+
+    // Also verify a >10 MiB truncated stream that exits 0 WITHOUT emitting a
+    // terminal event fails closed as FailedTransient (since the line observer
+    // scans past 10 MiB, missing a terminal event indicates an aborted stream
+    // or an uncaptured >2 MiB terminal line).
+    let truncated_no_terminal = write_script(
+        dir.path(),
+        "big_stream_no_terminal",
+        r#"
+printf '%s\n' '{"type":"review.started","schema_version":1,"review_id":"big-2"}'
+pad="$(printf '%01024d' 0)"
+i=0
+while [ "$i" -lt 10500 ]; do
+  printf '{"type":"item.started","id":%d,"label":"%s"}\n' "$i" "$pad"
+  i=$((i + 1))
+done
+exit 0
+"#,
+    );
+    let fail_closed_adapter = CubicCliAdapter::new(
+        ProviderName::try_from("cubic-cli").unwrap(),
+        cubic_profile(
+            "cubic-cli",
+            vec![
+                truncated_no_terminal,
+                "review".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+            ],
+        ),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 20, 0, 0))),
+    );
+    assert!(matches!(
+        fail_closed_adapter.run(&rt, Duration::from_secs(30)).await,
+        LocalOutcome::FailedTransient {
+            partial_stdout_truncated: true,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
@@ -837,7 +876,11 @@ fn cli_end_to_end_strips_progress_handles_raw_stdout_fresh_instructions_and_doct
 
     let argv_dump = dir.path().join("argv.log");
     let payload_file = dir.path().join("issues.ndjson");
-    fs::write(&payload_file, FIXTURE_STREAM_ISSUES).unwrap();
+    let payload_with_heartbeat = format!(
+        "{}{}",
+        "{\"type\":\"review.heartbeat\",\"elapsed_ms\":47364}\n", FIXTURE_STREAM_ISSUES
+    );
+    fs::write(&payload_file, payload_with_heartbeat).unwrap();
 
     let fake_cubic = write_script(
         dir.path(),
@@ -918,8 +961,10 @@ argv = [{bin}, "review", "--base", "{{base}}", "--output-format", "stream-json"]
     assert!(stdout_str.contains("review.completed"));
     assert!(stdout_str.contains("Reintroduces ETXTBSY risk"));
     assert!(
-        !stdout_str.contains("item.started") && !stdout_str.contains("item.completed"),
-        "expected item.* progress frames stripped by default: {stdout_str}"
+        !stdout_str.contains("item.started")
+            && !stdout_str.contains("item.completed")
+            && !stdout_str.contains("review.heartbeat"),
+        "expected item.* and review.heartbeat progress frames stripped by default: {stdout_str}"
     );
     let recorded_argv = fs::read_to_string(&argv_dump).unwrap();
     assert!(
@@ -950,6 +995,7 @@ argv = [{bin}, "review", "--base", "{{base}}", "--output-format", "stream-json"]
     let raw_stdout = raw_env["data"]["stdout"].as_str().unwrap();
     assert!(raw_stdout.contains("item.started"));
     assert!(raw_stdout.contains("item.completed"));
+    assert!(raw_stdout.contains("review.heartbeat"));
     assert!(
         raw_env["data"]["stderr"]
             .as_str()

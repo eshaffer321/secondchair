@@ -27,9 +27,10 @@
 //!       [`LocalOutcome::Completed`] with `review_skipped: true` (releases quota,
 //!       exits `0`, does not cascade).
 //!     - Everything else -> [`LocalOutcome::FailedTransient`].
-//!   - Exit `0` without a terminal event -> [`LocalOutcome::Completed`] with a
-//!     warning only when `stdout_truncated` may have cut off a `>2 MiB` line;
-//!     otherwise fails closed as [`LocalOutcome::FailedTransient`].
+//!   - Exit `0` without an observed terminal event -> fails closed as
+//!     [`LocalOutcome::FailedTransient`] (even when `stdout_truncated` is true,
+//!     because the streaming line observer already scans past the `10 MiB`
+//!     retained buffer).
 //! - **`json` mode (`--json` / `-j` / `--output-format json`):**
 //!   - Requires a JSON object with an `issues` array, no non-null `error`, and
 //!     `outcome` not `"failed" | "error"` on exit `0 | 1` -> `Completed`.
@@ -95,7 +96,12 @@ pub const CUBIC_INSTRUCTIONS_SPEC: InlineInstructionsSpec = InlineInstructionsSp
     limit: InlineInstructionsLimit::Utf8Bytes(MAX_CUBIC_PROMPT_BYTES),
 };
 
-const PROGRESS_EVENT_TYPES: &[&str] = &["item.started", "item.completed", "heartbeat"];
+const PROGRESS_EVENT_TYPES: &[&str] = &[
+    "item.started",
+    "item.completed",
+    "review.heartbeat",
+    "heartbeat",
+];
 
 /// Resolved output mode parsed from a `cubic-cli` profile's `argv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,9 +245,9 @@ pub(crate) fn is_stream_json_argv(argv: &[String]) -> bool {
 }
 
 /// Removes valid `cubic-cli` progress NDJSON lines (`item.started`,
-/// `item.completed`, and `heartbeat`) from `stdout`, preserving `review.started`,
-/// `review.completed`, and every other segment with its exact line ending
-/// byte-for-byte.
+/// `item.completed`, `review.heartbeat`, and `heartbeat`) from `stdout`,
+/// preserving `review.started`, `review.completed`, and every other segment
+/// with its exact line ending byte-for-byte.
 pub(crate) fn strip_progress_lines(stdout: &str) -> String {
     strip_ndjson_events_by_type(stdout, PROGRESS_EVENT_TYPES)
 }
@@ -291,211 +297,158 @@ impl CubicCliAdapter {
         outcome: SubprocessOutcome,
         observed: ObservedStream,
     ) -> LocalOutcome {
-        match outcome {
-            SubprocessOutcome::TimedOut {
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
-                ..
-            } => LocalOutcome::FailedTransient {
-                reason: "cubic-cli timed out".to_owned(),
-                partial_stdout: non_empty(stdout),
-                partial_stdout_truncated: stdout_truncated,
-                stderr: non_empty(stderr),
-                stderr_truncated,
-            },
-            SubprocessOutcome::ConfigError { reason } => LocalOutcome::FailedConfig { reason },
-            SubprocessOutcome::IoError { reason } => LocalOutcome::FailedTransient {
-                reason,
-                partial_stdout: None,
-                partial_stdout_truncated: false,
-                stderr: None,
-                stderr_truncated: false,
-            },
-            SubprocessOutcome::Exited {
-                exit_code: None,
-                signal,
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
-                ..
-            } => LocalOutcome::FailedTransient {
-                reason: format_signal_reason("cubic-cli", signal),
-                partial_stdout: non_empty(stdout),
-                partial_stdout_truncated: stdout_truncated,
-                stderr: non_empty(stderr),
-                stderr_truncated,
-            },
-            SubprocessOutcome::Exited {
-                exit_code: Some(code),
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
-                duration_ms,
-                ..
-            } => {
-                let now = self.clock.now();
-                let terminal = observed.terminal;
-                match terminal {
-                    Some(ObservedTerminal {
-                        event: StreamTerminal::Failed { messages },
-                        ..
-                    }) => classify_failure(
-                        &messages,
-                        &stderr,
-                        code,
-                        stdout,
-                        stdout_truncated,
-                        stderr_truncated,
-                        duration_ms,
-                        now,
-                        if code == 0 {
-                            "cubic-cli emitted a review.failed event".to_owned()
-                        } else {
-                            format!("cubic-cli exited with status {code}")
-                        },
-                    ),
-                    Some(ObservedTerminal {
-                        event: StreamTerminal::UnknownCompleted,
-                        ..
-                    }) => {
-                        if code != 0
-                            && let Some(outcome) = classify_non_transient_failure(
-                                &[],
-                                &stderr,
-                                code,
-                                &stdout,
-                                duration_ms,
-                                now,
-                            )
-                        {
-                            return outcome;
-                        }
-                        LocalOutcome::FailedTransient {
-                            reason:
-                                "cubic-cli emitted an unrecognized or missing review.completed outcome"
-                                    .to_owned(),
-                            partial_stdout: non_empty(stdout),
-                            partial_stdout_truncated: stdout_truncated,
-                            stderr: non_empty(stderr),
-                            stderr_truncated,
-                        }
-                    }
-                    Some(ObservedTerminal {
-                        event: StreamTerminal::CompletedClean,
-                        raw_line,
-                    }) => {
-                        if code == 0 {
-                            let effective_stdout = self.resolve_completed_stdout(
-                                stdout,
-                                stdout_truncated,
-                                observed.started_line.as_deref(),
-                                &raw_line,
-                            );
-                            return LocalOutcome::Completed {
-                                exit_code: 0,
-                                stdout: effective_stdout,
-                                stderr,
-                                duration_ms,
-                                reused: false,
-                                review_skipped: false,
-                            };
-                        }
-                        classify_failure(
+        classify_subprocess_outcome(outcome, |exited| {
+            let now = self.clock.now();
+            match observed.terminal {
+                Some(ObservedTerminal {
+                    event: StreamTerminal::Failed { messages },
+                    ..
+                }) => classify_failure(
+                    &messages,
+                    &exited.stderr,
+                    exited.code,
+                    exited.stdout,
+                    exited.stdout_truncated,
+                    exited.stderr_truncated,
+                    exited.duration_ms,
+                    now,
+                    if exited.code == 0 {
+                        "cubic-cli emitted a review.failed event".to_owned()
+                    } else {
+                        format!("cubic-cli exited with status {}", exited.code)
+                    },
+                ),
+                Some(ObservedTerminal {
+                    event: StreamTerminal::UnknownCompleted,
+                    ..
+                }) => {
+                    if exited.code != 0
+                        && let Some(outcome) = classify_non_transient_failure(
                             &[],
-                            &stderr,
-                            code,
-                            stdout,
-                            stdout_truncated,
-                            stderr_truncated,
-                            duration_ms,
+                            &exited.stderr,
+                            exited.code,
+                            &exited.stdout,
+                            exited.duration_ms,
                             now,
-                            format!(
-                                "cubic-cli exited with status {code} after clean review outcome"
-                            ),
                         )
+                    {
+                        return outcome;
                     }
-                    Some(ObservedTerminal {
-                        event: StreamTerminal::CompletedIssues,
-                        raw_line,
-                    }) => {
-                        // WHY: `cubic review` exits `1` whenever it reports
-                        // review findings (P0-P3) and `0` when clean.
-                        // `secondchair run` maps completed findings to exit `0`
-                        // (`Completed`) so quota is debited and findings do not
-                        // trigger failover cascades or gate-error exits.
-                        if matches!(code, 0 | 1) {
-                            let effective_stdout = self.resolve_completed_stdout(
-                                stdout,
-                                stdout_truncated,
-                                observed.started_line.as_deref(),
-                                &raw_line,
-                            );
-                            return LocalOutcome::Completed {
-                                exit_code: code,
-                                stdout: effective_stdout,
-                                stderr,
-                                duration_ms,
-                                reused: false,
-                                review_skipped: false,
-                            };
-                        }
-                        classify_failure(
-                            &[],
-                            &stderr,
-                            code,
-                            stdout,
-                            stdout_truncated,
-                            stderr_truncated,
-                            duration_ms,
-                            now,
-                            format!("cubic-cli exited with status {code}"),
-                        )
-                    }
-                    None => {
-                        if code == 0 {
-                            if stdout_truncated {
-                                warn!(
-                                    profile = %self.profile_id,
-                                    "cubic-cli stdout was truncated at the 10 MiB cap before a terminal NDJSON event was observed; treating exit 0 as completed"
-                                );
-                                return LocalOutcome::Completed {
-                                    exit_code: 0,
-                                    stdout,
-                                    stderr,
-                                    duration_ms,
-                                    reused: false,
-                                    review_skipped: false,
-                                };
-                            }
-                            return LocalOutcome::FailedTransient {
-                                reason: "cubic-cli exited 0 without emitting a terminal stream-json event"
-                                    .to_owned(),
-                                partial_stdout: non_empty(stdout),
-                                partial_stdout_truncated: stdout_truncated,
-                                stderr: non_empty(stderr),
-                                stderr_truncated,
-                            };
-                        }
-                        let fallback_messages = non_empty_lines(&stdout);
-                        classify_failure(
-                            &fallback_messages,
-                            &stderr,
-                            code,
-                            stdout,
-                            stdout_truncated,
-                            stderr_truncated,
-                            duration_ms,
-                            now,
-                            format!("cubic-cli exited with status {code}"),
-                        )
+                    LocalOutcome::FailedTransient {
+                        reason:
+                            "cubic-cli emitted an unrecognized or missing review.completed outcome"
+                                .to_owned(),
+                        partial_stdout: non_empty(exited.stdout),
+                        partial_stdout_truncated: exited.stdout_truncated,
+                        stderr: non_empty(exited.stderr),
+                        stderr_truncated: exited.stderr_truncated,
                     }
                 }
+                Some(ObservedTerminal {
+                    event: StreamTerminal::CompletedClean,
+                    raw_line,
+                }) => {
+                    if exited.code == 0 {
+                        let effective_stdout = self.resolve_completed_stdout(
+                            exited.stdout,
+                            exited.stdout_truncated,
+                            observed.started_line.as_deref(),
+                            &raw_line,
+                        );
+                        return LocalOutcome::Completed {
+                            exit_code: 0,
+                            stdout: effective_stdout,
+                            stderr: exited.stderr,
+                            duration_ms: exited.duration_ms,
+                            reused: false,
+                            review_skipped: false,
+                        };
+                    }
+                    classify_failure(
+                        &[],
+                        &exited.stderr,
+                        exited.code,
+                        exited.stdout,
+                        exited.stdout_truncated,
+                        exited.stderr_truncated,
+                        exited.duration_ms,
+                        now,
+                        format!(
+                            "cubic-cli exited with status {} after clean review outcome",
+                            exited.code
+                        ),
+                    )
+                }
+                Some(ObservedTerminal {
+                    event: StreamTerminal::CompletedIssues,
+                    raw_line,
+                }) => {
+                    // WHY: `cubic review` exits `1` whenever it reports
+                    // review findings (P0-P3) and `0` when clean.
+                    // `secondchair run` maps completed findings to exit `0`
+                    // (`Completed`) so quota is debited and findings do not
+                    // trigger failover cascades or gate-error exits.
+                    if matches!(exited.code, 0 | 1) {
+                        let effective_stdout = self.resolve_completed_stdout(
+                            exited.stdout,
+                            exited.stdout_truncated,
+                            observed.started_line.as_deref(),
+                            &raw_line,
+                        );
+                        return LocalOutcome::Completed {
+                            exit_code: exited.code,
+                            stdout: effective_stdout,
+                            stderr: exited.stderr,
+                            duration_ms: exited.duration_ms,
+                            reused: false,
+                            review_skipped: false,
+                        };
+                    }
+                    classify_failure(
+                        &[],
+                        &exited.stderr,
+                        exited.code,
+                        exited.stdout,
+                        exited.stdout_truncated,
+                        exited.stderr_truncated,
+                        exited.duration_ms,
+                        now,
+                        format!("cubic-cli exited with status {}", exited.code),
+                    )
+                }
+                None => {
+                    // WHY: `StreamObserver` inspects every bounded line past
+                    // the 10 MiB retained-buffer cap, so missing a terminal
+                    // event on exit 0 indicates either an aborted stream or an
+                    // uncaptured >2 MiB terminal line; fail closed instead of
+                    // silently debiting quota with lost findings or masked
+                    // `review.failed` errors.
+                    if exited.code == 0 {
+                        return LocalOutcome::FailedTransient {
+                            reason:
+                                "cubic-cli exited 0 without emitting a terminal stream-json event"
+                                    .to_owned(),
+                            partial_stdout: non_empty(exited.stdout),
+                            partial_stdout_truncated: exited.stdout_truncated,
+                            stderr: non_empty(exited.stderr),
+                            stderr_truncated: exited.stderr_truncated,
+                        };
+                    }
+                    let fallback_messages = non_empty_lines(&exited.stdout);
+                    classify_failure(
+                        &fallback_messages,
+                        &exited.stderr,
+                        exited.code,
+                        exited.stdout,
+                        exited.stdout_truncated,
+                        exited.stderr_truncated,
+                        exited.duration_ms,
+                        now,
+                        format!("cubic-cli exited with status {}", exited.code),
+                    )
+                }
             }
-        }
+        })
     }
 
     fn resolve_completed_stdout(
@@ -537,239 +490,212 @@ impl CubicCliAdapter {
     }
 
     fn classify_json(&self, outcome: SubprocessOutcome) -> LocalOutcome {
-        match outcome {
-            SubprocessOutcome::TimedOut {
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
-                ..
-            } => LocalOutcome::FailedTransient {
-                reason: "cubic-cli timed out".to_owned(),
-                partial_stdout: non_empty(stdout),
-                partial_stdout_truncated: stdout_truncated,
-                stderr: non_empty(stderr),
-                stderr_truncated,
-            },
-            SubprocessOutcome::ConfigError { reason } => LocalOutcome::FailedConfig { reason },
-            SubprocessOutcome::IoError { reason } => LocalOutcome::FailedTransient {
-                reason,
-                partial_stdout: None,
-                partial_stdout_truncated: false,
-                stderr: None,
-                stderr_truncated: false,
-            },
-            SubprocessOutcome::Exited {
-                exit_code: None,
-                signal,
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
-                ..
-            } => LocalOutcome::FailedTransient {
-                reason: format_signal_reason("cubic-cli", signal),
-                partial_stdout: non_empty(stdout),
-                partial_stdout_truncated: stdout_truncated,
-                stderr: non_empty(stderr),
-                stderr_truncated,
-            },
-            SubprocessOutcome::Exited {
-                exit_code: Some(code),
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
-                duration_ms,
-                ..
-            } => {
-                let now = self.clock.now();
-                let trimmed = stdout.trim();
-                if let Ok(serde_json::Value::Object(map)) =
-                    serde_json::from_str::<serde_json::Value>(trimmed)
-                {
-                    let error_messages = extract_error_value_messages(map.get("error"));
-                    let outcome_str = map
-                        .get("outcome")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim);
-                    let has_error_field = map
-                        .get("error")
-                        .is_some_and(|v| !v.is_null() && !is_blank_json_string(v));
+        classify_subprocess_outcome(outcome, |exited| {
+            let now = self.clock.now();
+            let trimmed = exited.stdout.trim();
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(trimmed)
+            {
+                let error_messages = extract_error_value_messages(map.get("error"));
+                let outcome_str = map
+                    .get("outcome")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim);
+                let has_error_field = map
+                    .get("error")
+                    .is_some_and(|v| !v.is_null() && !is_blank_json_string(v));
 
-                    if has_error_field || matches!(outcome_str, Some("failed" | "error")) {
-                        return classify_failure(
-                            &error_messages,
-                            &stderr,
-                            code,
-                            stdout,
-                            stdout_truncated,
-                            stderr_truncated,
-                            duration_ms,
-                            now,
-                            if code == 0 {
-                                "cubic-cli emitted a JSON error payload".to_owned()
-                            } else {
-                                format!("cubic-cli exited with status {code}")
-                            },
-                        );
-                    }
-
-                    // Verified live: `cubic review --json` always includes
-                    // `"issues": [...]` (even on errors, checked above).
-                    let valid_outcome = match outcome_str {
-                        None => true,
-                        Some("clean") => code == 0,
-                        Some("issues") => matches!(code, 0 | 1),
-                        Some(_) => false,
-                    };
-                    if valid_outcome
-                        && matches!(code, 0 | 1)
-                        && map.get("issues").is_some_and(serde_json::Value::is_array)
-                    {
-                        return LocalOutcome::Completed {
-                            exit_code: code,
-                            stdout,
-                            stderr,
-                            duration_ms,
-                            reused: false,
-                            review_skipped: false,
-                        };
-                    }
-
+                if has_error_field || matches!(outcome_str, Some("failed" | "error")) {
                     return classify_failure(
-                        &[],
-                        &stderr,
-                        code,
-                        stdout,
-                        stdout_truncated,
-                        stderr_truncated,
-                        duration_ms,
+                        &error_messages,
+                        &exited.stderr,
+                        exited.code,
+                        exited.stdout,
+                        exited.stdout_truncated,
+                        exited.stderr_truncated,
+                        exited.duration_ms,
                         now,
-                        if code == 0 {
-                            "cubic-cli emitted a JSON payload missing an `issues` array".to_owned()
+                        if exited.code == 0 {
+                            "cubic-cli emitted a JSON error payload".to_owned()
                         } else {
-                            format!("cubic-cli exited with status {code}")
+                            format!("cubic-cli exited with status {}", exited.code)
                         },
                     );
                 }
 
-                if code == 0 {
-                    if stdout_truncated {
-                        warn!(
-                            profile = %self.profile_id,
-                            "cubic-cli JSON stdout was truncated at the 10 MiB cap; treating exit 0 as completed"
-                        );
-                        return LocalOutcome::Completed {
-                            exit_code: 0,
-                            stdout,
-                            stderr,
-                            duration_ms,
-                            reused: false,
-                            review_skipped: false,
-                        };
-                    }
-                    return LocalOutcome::FailedTransient {
-                        reason: "cubic-cli exited 0 without emitting valid JSON output".to_owned(),
-                        partial_stdout: non_empty(stdout),
-                        partial_stdout_truncated: stdout_truncated,
-                        stderr: non_empty(stderr),
-                        stderr_truncated,
+                // Verified live: `cubic review --json` always includes
+                // `"issues": [...]` (even on errors, checked above).
+                let valid_outcome = match outcome_str {
+                    None => true,
+                    Some("clean") => exited.code == 0,
+                    Some("issues") => matches!(exited.code, 0 | 1),
+                    Some(_) => false,
+                };
+                if valid_outcome
+                    && matches!(exited.code, 0 | 1)
+                    && map.get("issues").is_some_and(serde_json::Value::is_array)
+                {
+                    return LocalOutcome::Completed {
+                        exit_code: exited.code,
+                        stdout: exited.stdout,
+                        stderr: exited.stderr,
+                        duration_ms: exited.duration_ms,
+                        reused: false,
+                        review_skipped: false,
                     };
                 }
 
-                let fallback_messages = non_empty_lines(&stdout);
-                classify_failure(
-                    &fallback_messages,
-                    &stderr,
-                    code,
-                    stdout,
-                    stdout_truncated,
-                    stderr_truncated,
-                    duration_ms,
+                return classify_failure(
+                    &[],
+                    &exited.stderr,
+                    exited.code,
+                    exited.stdout,
+                    exited.stdout_truncated,
+                    exited.stderr_truncated,
+                    exited.duration_ms,
                     now,
-                    format!("cubic-cli exited with status {code}"),
-                )
+                    if exited.code == 0 {
+                        "cubic-cli emitted a JSON payload missing an `issues` array".to_owned()
+                    } else {
+                        format!("cubic-cli exited with status {}", exited.code)
+                    },
+                );
             }
-        }
+
+            if exited.code == 0 {
+                if exited.stdout_truncated {
+                    warn!(
+                        profile = %self.profile_id,
+                        "cubic-cli JSON stdout was truncated at the 10 MiB cap; treating exit 0 as completed"
+                    );
+                    return LocalOutcome::Completed {
+                        exit_code: 0,
+                        stdout: exited.stdout,
+                        stderr: exited.stderr,
+                        duration_ms: exited.duration_ms,
+                        reused: false,
+                        review_skipped: false,
+                    };
+                }
+                return LocalOutcome::FailedTransient {
+                    reason: "cubic-cli exited 0 without emitting valid JSON output".to_owned(),
+                    partial_stdout: non_empty(exited.stdout),
+                    partial_stdout_truncated: exited.stdout_truncated,
+                    stderr: non_empty(exited.stderr),
+                    stderr_truncated: exited.stderr_truncated,
+                };
+            }
+
+            let fallback_messages = non_empty_lines(&exited.stdout);
+            classify_failure(
+                &fallback_messages,
+                &exited.stderr,
+                exited.code,
+                exited.stdout,
+                exited.stdout_truncated,
+                exited.stderr_truncated,
+                exited.duration_ms,
+                now,
+                format!("cubic-cli exited with status {}", exited.code),
+            )
+        })
     }
 
     fn classify_plain_text(&self, outcome: SubprocessOutcome) -> LocalOutcome {
-        match outcome {
-            SubprocessOutcome::TimedOut {
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
-                ..
-            } => LocalOutcome::FailedTransient {
-                reason: "cubic-cli timed out".to_owned(),
-                partial_stdout: non_empty(stdout),
-                partial_stdout_truncated: stdout_truncated,
-                stderr: non_empty(stderr),
-                stderr_truncated,
-            },
-            SubprocessOutcome::ConfigError { reason } => LocalOutcome::FailedConfig { reason },
-            SubprocessOutcome::IoError { reason } => LocalOutcome::FailedTransient {
-                reason,
-                partial_stdout: None,
-                partial_stdout_truncated: false,
-                stderr: None,
-                stderr_truncated: false,
-            },
-            SubprocessOutcome::Exited {
-                exit_code: None,
-                signal,
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
-                ..
-            } => LocalOutcome::FailedTransient {
-                reason: format_signal_reason("cubic-cli", signal),
-                partial_stdout: non_empty(stdout),
-                partial_stdout_truncated: stdout_truncated,
-                stderr: non_empty(stderr),
-                stderr_truncated,
-            },
-            SubprocessOutcome::Exited {
-                exit_code: Some(0),
-                stdout,
-                stderr,
-                duration_ms,
-                ..
-            } => LocalOutcome::Completed {
-                exit_code: 0,
-                stdout,
-                stderr,
-                duration_ms,
-                reused: false,
-                review_skipped: false,
-            },
-            SubprocessOutcome::Exited {
-                exit_code: Some(code),
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
-                duration_ms,
-                ..
-            } => {
-                let now = self.clock.now();
-                let fallback_messages = non_empty_lines(&stdout);
-                classify_failure(
-                    &fallback_messages,
-                    &stderr,
-                    code,
-                    stdout,
-                    stdout_truncated,
-                    stderr_truncated,
-                    duration_ms,
-                    now,
-                    format!("cubic-cli exited with status {code}"),
-                )
+        classify_subprocess_outcome(outcome, |exited| {
+            if exited.code == 0 {
+                return LocalOutcome::Completed {
+                    exit_code: 0,
+                    stdout: exited.stdout,
+                    stderr: exited.stderr,
+                    duration_ms: exited.duration_ms,
+                    reused: false,
+                    review_skipped: false,
+                };
             }
-        }
+            let now = self.clock.now();
+            let fallback_messages = non_empty_lines(&exited.stdout);
+            classify_failure(
+                &fallback_messages,
+                &exited.stderr,
+                exited.code,
+                exited.stdout,
+                exited.stdout_truncated,
+                exited.stderr_truncated,
+                exited.duration_ms,
+                now,
+                format!("cubic-cli exited with status {}", exited.code),
+            )
+        })
+    }
+}
+
+struct ExitedProcess {
+    code: i32,
+    stdout: String,
+    stderr: String,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    duration_ms: u64,
+}
+
+fn classify_subprocess_outcome(
+    outcome: SubprocessOutcome,
+    on_exit: impl FnOnce(ExitedProcess) -> LocalOutcome,
+) -> LocalOutcome {
+    match outcome {
+        SubprocessOutcome::TimedOut {
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            ..
+        } => LocalOutcome::FailedTransient {
+            reason: "cubic-cli timed out".to_owned(),
+            partial_stdout: non_empty(stdout),
+            partial_stdout_truncated: stdout_truncated,
+            stderr: non_empty(stderr),
+            stderr_truncated,
+        },
+        SubprocessOutcome::ConfigError { reason } => LocalOutcome::FailedConfig { reason },
+        SubprocessOutcome::IoError { reason } => LocalOutcome::FailedTransient {
+            reason,
+            partial_stdout: None,
+            partial_stdout_truncated: false,
+            stderr: None,
+            stderr_truncated: false,
+        },
+        SubprocessOutcome::Exited {
+            exit_code: None,
+            signal,
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            ..
+        } => LocalOutcome::FailedTransient {
+            reason: format_signal_reason("cubic-cli", signal),
+            partial_stdout: non_empty(stdout),
+            partial_stdout_truncated: stdout_truncated,
+            stderr: non_empty(stderr),
+            stderr_truncated,
+        },
+        SubprocessOutcome::Exited {
+            exit_code: Some(code),
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            duration_ms,
+            ..
+        } => on_exit(ExitedProcess {
+            code,
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            duration_ms,
+        }),
     }
 }
 
@@ -1362,6 +1288,7 @@ mod tests {
         let input = concat!(
             "{\"type\":\"review.started\",\"schema_version\":1}\n",
             "{\"type\":\"item.started\",\"id\":1,\"tool\":\"read\"}\r\n",
+            "{\"type\":\"review.heartbeat\",\"elapsed_ms\":47364}\n",
             "{\"type\":\"heartbeat\"}\n",
             "{\"type\":\"item.completed\",\"id\":1}\n",
             "{\"type\":\"review.completed\",\"outcome\":\"issues\",\"issues\":[{\"priority\":\"P1\"}]}"

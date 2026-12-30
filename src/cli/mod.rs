@@ -290,8 +290,9 @@ pub struct RunArgs {
     pub include_stderr: bool,
 
     /// Preserve raw `coderabbit-cli` `"type": "heartbeat"` and `cubic-cli`
-    /// `stream-json` progress (`item.started`, `item.completed`, `heartbeat`)
-    /// NDJSON frames in `--json` `data.stdout` on successful runs.
+    /// `stream-json` progress (`item.started`, `item.completed`,
+    /// `review.heartbeat`, `heartbeat`) NDJSON frames in `--json` `data.stdout`
+    /// on successful runs.
     #[arg(long)]
     pub raw_stdout: bool,
 }
