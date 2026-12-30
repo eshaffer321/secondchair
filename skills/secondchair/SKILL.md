@@ -19,10 +19,12 @@ Use `secondchair` with `--json` for structured output (logs stay on `stderr`; st
   ```bash
   secondchair status --json
   ```
+  Reports per-bucket caps, `retained_runs_{1h,24h,7d}` (`>= now - window`), `next_slot_at` / `next_slot_in_seconds` across cooldown + rolling + monthly caps, and `last_dispatched_at` / `last_succeeded_at` ages.
 - **Check remote PR routing state (read-only):**
   ```bash
   secondchair status --repo <owner/repo> --json
   ```
+  Reports an ASCII byte-budget gauge, `reserve_headroom_bytes`, `submitting_limit_bytes`, integer basis-point usage (`submitting_usage_bps`, `max_usage_bps`), read-only dry-run `compaction_tier`, `consecutive_timeouts / timeout_breaker_threshold`, provider-wide `next_slot_at` (excluding per-author `author_cooldown_expires_in_seconds`), pending receipt age + `overdue` flag, and `last_dispatched_at` / `last_succeeded_at` ages. Emits early budget warnings at `>= 80%` and `>= 95%` of `submitting_limit_bytes` (also surfaced in `dispatch` and `reconcile`).
 - **Run read-only health check (local, repo, and optional remote GitHub):**
   ```bash
   secondchair doctor --json

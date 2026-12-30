@@ -19,6 +19,7 @@ use crate::config::detect::AutoReviewFinding;
 use crate::error::exit_code;
 use crate::local::state::{CooldownReason, LocalReservation, SkipReason};
 use crate::local::{LocalAttemptOutcome, LocalAttemptRecord, LocalRunReport, LocalSkippedProfile};
+use crate::pr::compact::{BudgetWarningLevel, CompactionTier};
 use crate::pr::state::{AuthorCooldown, PendingReceipt};
 use crate::pr::{
     AttemptDisposition, DispatchReport, PrSkipReason, ReconcileBatchReport, ReconcileOutcome,
@@ -31,6 +32,9 @@ use crate::types::{
 
 /// Current `schema_version` emitted in `--json` output envelopes.
 pub const JSON_OUTPUT_SCHEMA_VERSION: u32 = 1;
+
+/// Fixed cell width of the human-readable ASCII byte-budget gauge (`[####----]`).
+pub const ASCII_GAUGE_WIDTH: usize = 20;
 
 /// Structured error payload embedded in [`JsonEnvelope::error`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -125,6 +129,17 @@ pub struct BucketStatusEntry {
     pub last_dispatched_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_succeeded_at: Option<DateTime<Utc>>,
+    pub retained_runs_1h: usize,
+    pub retained_runs_24h: usize,
+    pub retained_runs_7d: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_slot_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_slot_in_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_dispatched_age_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_succeeded_age_seconds: Option<u64>,
 }
 
 /// Structured payload emitted by local `secondchair status`.
@@ -176,6 +191,7 @@ pub struct RemoteProviderStatusEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_day: Option<ResetDay>,
     pub consecutive_timeouts: u32,
+    pub timeout_breaker_threshold: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cooldown_until: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,9 +205,34 @@ pub struct RemoteProviderStatusEntry {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub author_cooldowns: BTreeMap<String, AuthorCooldown>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_cooldown_expires_in_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_slot_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_slot_in_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_dispatched_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_succeeded_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_dispatched_age_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_succeeded_age_seconds: Option<u64>,
+}
+
+/// Annotated pending dispatch receipt emitted in [`RemoteStatusReport`].
+///
+/// Flattens [`PendingReceipt`] verbatim so existing `schema_version = 1` JSON
+/// consumers remain compatible without modifying the persisted `PrState` schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemotePendingDispatchEntry {
+    #[serde(flatten)]
+    pub receipt: PendingReceipt,
+    pub age_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_progress_age_seconds: Option<u64>,
+    pub timeout_seconds: u64,
+    pub overdue: bool,
 }
 
 /// Structured payload emitted by remote `secondchair status --repo <owner/repo>`.
@@ -209,8 +250,16 @@ pub struct RemoteStatusReport {
     pub updated_at: Option<DateTime<Utc>>,
     pub state_bytes: usize,
     pub max_bytes: usize,
+    pub reserve_headroom_bytes: usize,
+    pub submitting_limit_bytes: usize,
+    pub submitting_usage_bps: u32,
+    pub max_usage_bps: u32,
+    pub budget_warning_level: BudgetWarningLevel,
+    pub compaction_tier: CompactionTier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_compacted_bytes: Option<usize>,
     pub providers: Vec<RemoteProviderStatusEntry>,
-    pub pending_dispatches: Vec<PendingReceipt>,
+    pub pending_dispatches: Vec<RemotePendingDispatchEntry>,
     pub findings: Vec<AutoReviewFinding>,
 }
 
@@ -486,9 +535,19 @@ pub fn write_human_status<W: Write>(out: &mut W, report: &StatusReport) -> io::R
         writeln!(out, "No local quota buckets found.")?;
     } else {
         let headers = [
-            "BUCKET", "PROFILES", "1H", "7D", "MONTHLY", "ACTIVE", "COOLDOWN",
+            "BUCKET",
+            "PROFILES",
+            "1H",
+            "7D",
+            "MONTHLY",
+            "RUNS (1H/24H/7D)",
+            "ACTIVE",
+            "NEXT SLOT",
+            "LAST DISPATCH",
+            "LAST OK",
+            "COOLDOWN",
         ];
-        let mut rows: Vec<[String; 7]> = Vec::with_capacity(report.buckets.len());
+        let mut rows: Vec<[String; 11]> = Vec::with_capacity(report.buckets.len());
         for entry in &report.buckets {
             let profiles = if entry.profiles.is_empty() {
                 "-".to_owned()
@@ -506,7 +565,14 @@ pub fn write_human_status<W: Write>(out: &mut W, report: &StatusReport) -> io::R
                 fmt_ratio(entry.hourly_count, entry.hourly_cap),
                 fmt_ratio(entry.rolling_7d_count, entry.rolling_7d_cap),
                 fmt_ratio(entry.monthly_count as usize, entry.monthly_cap),
+                format!(
+                    "{}/{}/{}",
+                    entry.retained_runs_1h, entry.retained_runs_24h, entry.retained_runs_7d
+                ),
                 entry.active_reservations.to_string(),
+                fmt_next_slot_cell(false, entry.next_slot_at, entry.next_slot_in_seconds),
+                fmt_age_cell(entry.last_dispatched_age_seconds),
+                fmt_age_cell(entry.last_succeeded_age_seconds),
                 fmt_cooldown(entry),
             ]);
         }
@@ -529,6 +595,10 @@ pub fn write_human_status<W: Write>(out: &mut W, report: &StatusReport) -> io::R
                 row[4].as_str(),
                 row[5].as_str(),
                 row[6].as_str(),
+                row[7].as_str(),
+                row[8].as_str(),
+                row[9].as_str(),
+                row[10].as_str(),
             ];
             write_table_row(out, &refs, &widths)?;
         }
@@ -619,13 +689,24 @@ pub fn write_human_remote_status<W: Write>(
         )?,
     }
 
+    writeln!(out, "{}", fmt_remote_budget_line(report))?;
+
     if report.providers.is_empty() {
         writeln!(out, "No PR providers found.")?;
     } else {
         let headers = [
-            "PROVIDER", "KIND", "1H", "7D", "MONTHLY", "TIMEOUTS", "BREAKER",
+            "PROVIDER",
+            "KIND",
+            "1H",
+            "7D",
+            "MONTHLY",
+            "TIMEOUTS",
+            "NEXT SLOT",
+            "LAST DISPATCH",
+            "LAST OK",
+            "BREAKER",
         ];
-        let mut rows: Vec<[String; 7]> = Vec::with_capacity(report.providers.len());
+        let mut rows: Vec<[String; 10]> = Vec::with_capacity(report.providers.len());
         for entry in &report.providers {
             let kind = match (entry.kind, entry.enabled) {
                 (Some(k), Some(false)) => format!("{} (off)", k.as_str()),
@@ -638,7 +719,17 @@ pub fn write_human_remote_status<W: Write>(
                 fmt_ratio(entry.hourly_count, entry.hourly_cap),
                 fmt_ratio(entry.rolling_7d_count, entry.rolling_7d_cap),
                 fmt_ratio(entry.monthly_count as usize, entry.monthly_cap),
-                entry.consecutive_timeouts.to_string(),
+                format!(
+                    "{}/{}",
+                    entry.consecutive_timeouts, entry.timeout_breaker_threshold
+                ),
+                fmt_next_slot_cell(
+                    entry.enabled == Some(false),
+                    entry.next_slot_at,
+                    entry.next_slot_in_seconds,
+                ),
+                fmt_age_cell(entry.last_dispatched_age_seconds),
+                fmt_age_cell(entry.last_succeeded_age_seconds),
                 fmt_remote_breaker(entry),
             ]);
         }
@@ -661,6 +752,9 @@ pub fn write_human_remote_status<W: Write>(
                 row[4].as_str(),
                 row[5].as_str(),
                 row[6].as_str(),
+                row[7].as_str(),
+                row[8].as_str(),
+                row[9].as_str(),
             ];
             write_table_row(out, &refs, &widths)?;
         }
@@ -669,17 +763,30 @@ pub fn write_human_remote_status<W: Write>(
     if !report.pending_dispatches.is_empty() {
         writeln!(out)?;
         writeln!(out, "Pending dispatches:")?;
-        for receipt in &report.pending_dispatches {
-            writeln!(
+        for pending in &report.pending_dispatches {
+            let receipt = &pending.receipt;
+            write!(
                 out,
-                "  PR #{}  {}  provider={}  status={:?}  attempt={}  dispatched={}",
+                "  PR #{}  {}  provider={}  status={:?}  attempt={}  dispatched={}  age={}",
                 receipt.pr_number,
                 receipt.sha.short(),
                 receipt.provider,
                 receipt.status,
                 receipt.attempt,
-                fmt_ts(receipt.dispatched_at)
+                fmt_ts(receipt.dispatched_at),
+                fmt_compact_duration(pending.age_seconds)
             )?;
+            if let Some(in_prog_age) = pending.in_progress_age_seconds {
+                write!(out, "  in_progress={}", fmt_compact_duration(in_prog_age))?;
+            }
+            if pending.overdue {
+                write!(
+                    out,
+                    "  OVERDUE (>= {})",
+                    fmt_compact_duration(pending.timeout_seconds)
+                )?;
+            }
+            writeln!(out)?;
         }
     }
 
@@ -1149,9 +1256,133 @@ fn fmt_remote_breaker(entry: &RemoteProviderStatusEntry) -> String {
         };
     }
     if !entry.author_cooldowns.is_empty() {
-        return format!("{} author cooldown(s)", entry.author_cooldowns.len());
+        return match entry.author_cooldown_expires_in_seconds {
+            Some(secs) => format!(
+                "{} author cooldown(s) (expires in {})",
+                entry.author_cooldowns.len(),
+                fmt_compact_duration(secs)
+            ),
+            None => format!("{} author cooldown(s)", entry.author_cooldowns.len()),
+        };
     }
     "ready".to_owned()
+}
+
+/// Renders a fixed-width pure-ASCII byte gauge (`[####----]`) using exact
+/// integer arithmetic (zero floating point).
+#[must_use]
+pub fn render_ascii_byte_gauge(used_bytes: usize, limit_bytes: usize, width: usize) -> String {
+    let filled = if width == 0 || used_bytes == 0 {
+        0
+    } else if limit_bytes == 0 {
+        width
+    } else {
+        let scaled = (used_bytes as u128).saturating_mul(width as u128) / (limit_bytes as u128);
+        usize::try_from(scaled.min(width as u128)).unwrap_or(width)
+    };
+    let mut bar = String::with_capacity(width + 2);
+    bar.push('[');
+    for _ in 0..filled {
+        bar.push('#');
+    }
+    for _ in filled..width {
+        bar.push('-');
+    }
+    bar.push(']');
+    bar
+}
+
+/// Formats integer basis points (`10_000` = `100.00%`) as a fixed-precision
+/// decimal percentage without floating-point arithmetic.
+#[must_use]
+pub fn fmt_bps_pct(bps: u32) -> String {
+    format!("{}.{:02}%", bps / 100, bps % 100)
+}
+
+/// Formats a whole-second duration compactly using up to two units
+/// (`45s`, `5m`, `12m30s`, `2h15m`, `3d4h`).
+#[must_use]
+pub fn fmt_compact_duration(seconds: u64) -> String {
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    if seconds < 3_600 {
+        let mins = seconds / 60;
+        let secs = seconds % 60;
+        return if secs == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m{secs}s")
+        };
+    }
+    if seconds < 86_400 {
+        let hours = seconds / 3_600;
+        let mins = (seconds % 3_600) / 60;
+        return if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h{mins}m")
+        };
+    }
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    if hours == 0 {
+        format!("{days}d")
+    } else {
+        format!("{days}d{hours}h")
+    }
+}
+
+fn fmt_remote_budget_line(report: &RemoteStatusReport) -> String {
+    let gauge = render_ascii_byte_gauge(
+        report.state_bytes,
+        report.submitting_limit_bytes,
+        ASCII_GAUGE_WIDTH,
+    );
+    let usage = if report.submitting_limit_bytes == 0 && report.state_bytes > 0 {
+        format!("over 0 B submitting limit ({} B used)", report.state_bytes)
+    } else {
+        format!(
+            "{} ({}/{} B submitting limit)",
+            fmt_bps_pct(report.submitting_usage_bps),
+            report.state_bytes,
+            report.submitting_limit_bytes
+        )
+    };
+    let compaction = match report.compaction_tier {
+        CompactionTier::None => "none".to_owned(),
+        CompactionTier::BudgetExceeded => "budget_exceeded (exceeds submitting limit)".to_owned(),
+        tier => match report.projected_compacted_bytes {
+            Some(bytes) => format!("{} (would compact to {bytes} B)", tier.as_str()),
+            None => tier.as_str().to_owned(),
+        },
+    };
+    format!(
+        "Budget: {gauge} {usage} (max {} B, reserve {} B) · compaction: {compaction}",
+        report.max_bytes, report.reserve_headroom_bytes
+    )
+}
+
+fn fmt_age_cell(age_secs: Option<u64>) -> String {
+    age_secs.map_or_else(
+        || "-".to_owned(),
+        |secs| format!("{} ago", fmt_compact_duration(secs)),
+    )
+}
+
+fn fmt_next_slot_cell(
+    disabled: bool,
+    next_slot_at: Option<DateTime<Utc>>,
+    next_slot_in_seconds: Option<u64>,
+) -> String {
+    if disabled {
+        return "-".to_owned();
+    }
+    match (next_slot_at, next_slot_in_seconds) {
+        (Some(at), Some(secs)) => format!("in {} ({})", fmt_compact_duration(secs), fmt_ts(at)),
+        (Some(at), None) => fmt_ts(at),
+        (None, _) => "now".to_owned(),
+    }
 }
 
 const fn disposition_label(disposition: &AttemptDisposition) -> &'static str {
@@ -1457,10 +1688,10 @@ fn fmt_cooldown(entry: &BucketStatusEntry) -> String {
     }
 }
 
-fn write_table_row<W: Write>(
+fn write_table_row<W: Write, const N: usize>(
     out: &mut W,
-    cells: &[&str; 7],
-    widths: &[usize; 7],
+    cells: &[&str; N],
+    widths: &[usize; N],
 ) -> io::Result<()> {
     for (idx, (&cell, &width)) in cells.iter().zip(widths.iter()).enumerate() {
         if idx + 1 == cells.len() {
@@ -1574,6 +1805,13 @@ mod tests {
                 cooldown_reason: None,
                 last_dispatched_at: Some(now),
                 last_succeeded_at: Some(now),
+                retained_runs_1h: 1,
+                retained_runs_24h: 2,
+                retained_runs_7d: 4,
+                next_slot_at: None,
+                next_slot_in_seconds: None,
+                last_dispatched_age_seconds: Some(0),
+                last_succeeded_age_seconds: Some(0),
             }],
             active_reservations: Vec::new(),
         };
@@ -1585,6 +1823,9 @@ mod tests {
         assert!(text.contains("1/3"));
         assert!(text.contains("4/-"));
         assert!(text.contains("10/50"));
+        assert!(text.contains("1/2/4"));
+        assert!(text.contains("0s ago"));
+        assert!(text.contains("now"));
         assert!(text.contains("ready"));
 
         let reset = ResetReport {
@@ -1736,5 +1977,468 @@ mod tests {
         assert!(
             dry_fail_err_text.contains("  - greptile: transient_failure (transient_failure)\n")
         );
+    }
+
+    #[test]
+    fn ascii_byte_gauge_and_compact_duration_formatting_cover_boundaries() {
+        assert_eq!(
+            render_ascii_byte_gauge(0, 41_952, 20),
+            "[--------------------]"
+        );
+        assert_eq!(
+            render_ascii_byte_gauge(500, 41_952, 20),
+            "[--------------------]"
+        );
+        assert_eq!(
+            render_ascii_byte_gauge(20_976, 41_952, 20),
+            "[##########----------]"
+        );
+        assert_eq!(
+            render_ascii_byte_gauge(33_562, 41_952, 20),
+            "[################----]"
+        );
+        assert_eq!(
+            render_ascii_byte_gauge(39_855, 41_952, 20),
+            "[###################-]"
+        );
+        assert_eq!(
+            render_ascii_byte_gauge(41_952, 41_952, 20),
+            "[####################]"
+        );
+        assert_eq!(
+            render_ascii_byte_gauge(43_562, 41_952, 20),
+            "[####################]"
+        );
+        assert_eq!(
+            render_ascii_byte_gauge(100, 0, 20),
+            "[####################]"
+        );
+        assert_eq!(render_ascii_byte_gauge(100, 41_952, 0), "[]");
+
+        assert_eq!(fmt_bps_pct(0), "0.00%");
+        assert_eq!(fmt_bps_pct(7_999), "79.99%");
+        assert_eq!(fmt_bps_pct(8_000), "80.00%");
+        assert_eq!(fmt_bps_pct(9_500), "95.00%");
+        assert_eq!(fmt_bps_pct(10_383), "103.83%");
+
+        assert_eq!(fmt_compact_duration(0), "0s");
+        assert_eq!(fmt_compact_duration(59), "59s");
+        assert_eq!(fmt_compact_duration(60), "1m");
+        assert_eq!(fmt_compact_duration(90), "1m30s");
+        assert_eq!(fmt_compact_duration(3_600), "1h");
+        assert_eq!(fmt_compact_duration(3_660), "1h1m");
+        assert_eq!(fmt_compact_duration(86_400), "1d");
+        assert_eq!(fmt_compact_duration(90_000), "1d1h");
+    }
+
+    #[test]
+    fn human_remote_status_renders_gauge_compaction_timeouts_next_slot_ages_and_overdue() {
+        use crate::pr::state::format_attempt_id;
+        use crate::types::{AttemptStatus, CommitSha, PrNumber, TriggerMode};
+
+        let now = utc(2026, 12, 18, 12, 0, 0);
+        let pr_12 = PrNumber::try_from(12u64).unwrap();
+        let sha_a: CommitSha = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
+        let pr_14 = PrNumber::try_from(14u64).unwrap();
+        let sha_b: CommitSha = "fedcba9876543210fedcba9876543210fedcba98".parse().unwrap();
+
+        let report = RemoteStatusReport {
+            backend: "github_actions_var",
+            repo: RepoSlug::try_from("acme/repo").unwrap(),
+            variable_name: "SECONDCHAIR_STATE".to_owned(),
+            state_exists: true,
+            schema_version: 1,
+            repository_id: Some(99),
+            revision: 42,
+            updated_at: Some(now),
+            state_bytes: 43_562,
+            max_bytes: 44_000,
+            reserve_headroom_bytes: 2_048,
+            submitting_limit_bytes: 41_952,
+            submitting_usage_bps: 10_383,
+            max_usage_bps: 9_900,
+            budget_warning_level: BudgetWarningLevel::Critical,
+            compaction_tier: CompactionTier::TrimTimestamps,
+            projected_compacted_bytes: Some(41_940),
+            providers: vec![
+                RemoteProviderStatusEntry {
+                    provider: ProviderName::try_from("coderabbit").unwrap(),
+                    kind: Some(ProviderKind::CodeRabbit),
+                    enabled: Some(true),
+                    configured: true,
+                    hourly_count: 2,
+                    hourly_cap: Some(5),
+                    rolling_7d_count: 10,
+                    rolling_7d_cap: None,
+                    monthly_count: 0,
+                    monthly_cap: None,
+                    monthly_window_start: None,
+                    reset_day: None,
+                    consecutive_timeouts: 2,
+                    timeout_breaker_threshold: 3,
+                    cooldown_until: None,
+                    cooldown_kind: None,
+                    cooldown_reason: None,
+                    exhausted_until: None,
+                    exhausted_reason: None,
+                    author_cooldowns: BTreeMap::from([(
+                        "secret-author-login".to_owned(),
+                        AuthorCooldown {
+                            cooldown_until: utc(2026, 12, 18, 12, 15, 0),
+                            reason: "rate_limited".to_owned(),
+                        },
+                    )]),
+                    author_cooldown_expires_in_seconds: Some(900),
+                    next_slot_at: None,
+                    next_slot_in_seconds: None,
+                    last_dispatched_at: Some(utc(2026, 12, 18, 11, 50, 0)),
+                    last_succeeded_at: Some(utc(2026, 12, 18, 11, 0, 0)),
+                    last_dispatched_age_seconds: Some(600),
+                    last_succeeded_age_seconds: Some(3_600),
+                },
+                RemoteProviderStatusEntry {
+                    provider: ProviderName::try_from("greptile").unwrap(),
+                    kind: Some(ProviderKind::Greptile),
+                    enabled: Some(false),
+                    configured: true,
+                    hourly_count: 0,
+                    hourly_cap: None,
+                    rolling_7d_count: 0,
+                    rolling_7d_cap: None,
+                    monthly_count: 10,
+                    monthly_cap: Some(10),
+                    monthly_window_start: Some(utc(2026, 12, 1, 0, 0, 0)),
+                    reset_day: Some(ResetDay::default()),
+                    consecutive_timeouts: 0,
+                    timeout_breaker_threshold: 3,
+                    cooldown_until: None,
+                    cooldown_kind: None,
+                    cooldown_reason: None,
+                    exhausted_until: None,
+                    exhausted_reason: None,
+                    author_cooldowns: BTreeMap::new(),
+                    author_cooldown_expires_in_seconds: None,
+                    next_slot_at: None,
+                    next_slot_in_seconds: None,
+                    last_dispatched_at: None,
+                    last_succeeded_at: None,
+                    last_dispatched_age_seconds: None,
+                    last_succeeded_age_seconds: None,
+                },
+            ],
+            pending_dispatches: vec![
+                RemotePendingDispatchEntry {
+                    receipt: PendingReceipt {
+                        attempt_id: format_attempt_id(pr_12, &sha_a, 1),
+                        pr_number: pr_12,
+                        sha: sha_a,
+                        provider: ProviderName::try_from("coderabbit").unwrap(),
+                        provider_kind: ProviderKind::CodeRabbit,
+                        trigger_mode: TriggerMode::Comment,
+                        attempt: 1,
+                        status: AttemptStatus::Pending,
+                        pr_author: "octocat".to_owned(),
+                        dispatched_at: utc(2026, 12, 18, 11, 50, 0),
+                        first_in_progress_at: None,
+                        trigger_comment_id: Some(501),
+                        baseline_check_run_id: None,
+                        baseline_status_id: None,
+                        baseline_review_id: None,
+                        remote_review_id: None,
+                        charged_window_start: None,
+                        charged_credits: 0,
+                        reservation_settled: false,
+                    },
+                    age_seconds: 600,
+                    in_progress_age_seconds: None,
+                    timeout_seconds: 300,
+                    overdue: true,
+                },
+                RemotePendingDispatchEntry {
+                    receipt: PendingReceipt {
+                        attempt_id: format_attempt_id(pr_14, &sha_b, 1),
+                        pr_number: pr_14,
+                        sha: sha_b,
+                        provider: ProviderName::try_from("coderabbit").unwrap(),
+                        provider_kind: ProviderKind::CodeRabbit,
+                        trigger_mode: TriggerMode::Comment,
+                        attempt: 1,
+                        status: AttemptStatus::Pending,
+                        pr_author: "octocat".to_owned(),
+                        dispatched_at: utc(2026, 12, 18, 11, 58, 0),
+                        first_in_progress_at: Some(utc(2026, 12, 18, 11, 59, 0)),
+                        trigger_comment_id: Some(502),
+                        baseline_check_run_id: None,
+                        baseline_status_id: None,
+                        baseline_review_id: None,
+                        remote_review_id: None,
+                        charged_window_start: None,
+                        charged_credits: 0,
+                        reservation_settled: false,
+                    },
+                    age_seconds: 120,
+                    in_progress_age_seconds: Some(60),
+                    timeout_seconds: 900,
+                    overdue: false,
+                },
+            ],
+            findings: Vec::new(),
+        };
+
+        let mut out = Vec::new();
+        write_human_remote_status(&mut out, &report).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(
+            "Budget: [####################] 103.83% (43562/41952 B submitting limit) (max 44000 B, reserve 2048 B) · compaction: trim_timestamps (would compact to 41940 B)"
+        ));
+        assert!(text.contains("2/3"));
+        assert!(text.contains("10m ago"));
+        assert!(text.contains("1h ago"));
+        assert!(text.contains("1 author cooldown(s) (expires in 15m)"));
+        assert!(!text.contains("secret-author-login"));
+        assert!(text.contains("age=10m  OVERDUE (>= 5m)"));
+        assert!(text.contains("age=2m  in_progress=1m\n"));
+    }
+
+    #[test]
+    fn status_reports_preserve_v1_json_backward_compatibility() {
+        use serde::Deserialize;
+
+        use crate::pr::state::format_attempt_id;
+        use crate::types::{AttemptStatus, CommitSha, PrNumber, TriggerMode};
+
+        #[derive(Deserialize)]
+        struct LegacyLocalStatus {
+            backend: String,
+            state_file: String,
+            state_exists: bool,
+            schema_version: u32,
+            updated_at: Option<DateTime<Utc>>,
+            default_order: Vec<String>,
+            buckets: Vec<LegacyBucket>,
+            active_reservations: Vec<Value>,
+        }
+        #[derive(Deserialize)]
+        struct LegacyBucket {
+            bucket: String,
+            profiles: Vec<String>,
+            configured: bool,
+            hourly_count: usize,
+            hourly_cap: Option<u32>,
+            rolling_7d_count: usize,
+            monthly_count: u32,
+            active_reservations: usize,
+            last_dispatched_at: Option<DateTime<Utc>>,
+            last_succeeded_at: Option<DateTime<Utc>>,
+        }
+
+        #[derive(Deserialize)]
+        struct LegacyRemoteStatus {
+            backend: String,
+            repo: String,
+            variable_name: String,
+            state_exists: bool,
+            schema_version: u32,
+            revision: u64,
+            state_bytes: usize,
+            max_bytes: usize,
+            providers: Vec<LegacyRemoteProvider>,
+            pending_dispatches: Vec<LegacyPending>,
+            findings: Vec<Value>,
+        }
+        #[derive(Deserialize)]
+        struct LegacyRemoteProvider {
+            provider: String,
+            configured: bool,
+            hourly_count: usize,
+            rolling_7d_count: usize,
+            monthly_count: u32,
+            consecutive_timeouts: u32,
+            last_dispatched_at: Option<DateTime<Utc>>,
+            last_succeeded_at: Option<DateTime<Utc>>,
+        }
+        #[derive(Deserialize)]
+        struct LegacyPending {
+            attempt_id: String,
+            pr_number: u64,
+            sha: String,
+            provider: String,
+            attempt: u32,
+            status: String,
+            dispatched_at: DateTime<Utc>,
+        }
+
+        let now = utc(2026, 12, 18, 12, 0, 0);
+        let local_report = StatusReport {
+            backend: "file",
+            state_file: "/tmp/local-state.json".to_owned(),
+            state_exists: true,
+            schema_version: 1,
+            updated_at: Some(now),
+            default_order: vec![ProviderName::try_from("cr").unwrap()],
+            buckets: vec![BucketStatusEntry {
+                bucket: BucketId::try_from("b-cr").unwrap(),
+                profiles: vec![ProviderName::try_from("cr").unwrap()],
+                configured: true,
+                hourly_count: 1,
+                hourly_cap: Some(3),
+                rolling_7d_count: 2,
+                rolling_7d_cap: None,
+                monthly_count: 0,
+                monthly_cap: None,
+                monthly_window_start: None,
+                reset_day: None,
+                active_reservations: 0,
+                cooldown_until: None,
+                cooldown_kind: None,
+                cooldown_reason: None,
+                last_dispatched_at: Some(now),
+                last_succeeded_at: Some(now),
+                retained_runs_1h: 1,
+                retained_runs_24h: 2,
+                retained_runs_7d: 2,
+                next_slot_at: None,
+                next_slot_in_seconds: None,
+                last_dispatched_age_seconds: Some(0),
+                last_succeeded_age_seconds: Some(0),
+            }],
+            active_reservations: Vec::new(),
+        };
+        let local_json = serde_json::to_string(&local_report).unwrap();
+        let legacy_local: LegacyLocalStatus = serde_json::from_str(&local_json).unwrap();
+        assert_eq!(legacy_local.backend, "file");
+        assert_eq!(legacy_local.schema_version, 1);
+        assert_eq!(legacy_local.state_file, "/tmp/local-state.json");
+        assert!(legacy_local.state_exists);
+        assert_eq!(legacy_local.updated_at, Some(now));
+        assert_eq!(legacy_local.default_order, vec!["cr"]);
+        assert!(legacy_local.active_reservations.is_empty());
+        assert_eq!(legacy_local.buckets[0].bucket, "b-cr");
+        assert_eq!(legacy_local.buckets[0].profiles, vec!["cr"]);
+        assert!(legacy_local.buckets[0].configured);
+        assert_eq!(legacy_local.buckets[0].hourly_count, 1);
+        assert_eq!(legacy_local.buckets[0].hourly_cap, Some(3));
+        assert_eq!(legacy_local.buckets[0].rolling_7d_count, 2);
+        assert_eq!(legacy_local.buckets[0].monthly_count, 0);
+        assert_eq!(legacy_local.buckets[0].active_reservations, 0);
+        assert_eq!(legacy_local.buckets[0].last_dispatched_at, Some(now));
+        assert_eq!(legacy_local.buckets[0].last_succeeded_at, Some(now));
+
+        let pr_1 = PrNumber::try_from(1u64).unwrap();
+        let sha: CommitSha = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
+        let remote_report = RemoteStatusReport {
+            backend: "github_actions_var",
+            repo: RepoSlug::try_from("acme/repo").unwrap(),
+            variable_name: "SECONDCHAIR_STATE".to_owned(),
+            state_exists: true,
+            schema_version: 1,
+            repository_id: Some(7),
+            revision: 3,
+            updated_at: Some(now),
+            state_bytes: 1_000,
+            max_bytes: 44_000,
+            reserve_headroom_bytes: 2_048,
+            submitting_limit_bytes: 41_952,
+            submitting_usage_bps: 238,
+            max_usage_bps: 227,
+            budget_warning_level: BudgetWarningLevel::None,
+            compaction_tier: CompactionTier::None,
+            projected_compacted_bytes: Some(1_000),
+            providers: vec![RemoteProviderStatusEntry {
+                provider: ProviderName::try_from("coderabbit").unwrap(),
+                kind: Some(ProviderKind::CodeRabbit),
+                enabled: Some(true),
+                configured: true,
+                hourly_count: 1,
+                hourly_cap: Some(5),
+                rolling_7d_count: 2,
+                rolling_7d_cap: None,
+                monthly_count: 0,
+                monthly_cap: None,
+                monthly_window_start: None,
+                reset_day: None,
+                consecutive_timeouts: 1,
+                timeout_breaker_threshold: 3,
+                cooldown_until: None,
+                cooldown_kind: None,
+                cooldown_reason: None,
+                exhausted_until: None,
+                exhausted_reason: None,
+                author_cooldowns: BTreeMap::new(),
+                author_cooldown_expires_in_seconds: None,
+                next_slot_at: None,
+                next_slot_in_seconds: None,
+                last_dispatched_at: Some(now),
+                last_succeeded_at: None,
+                last_dispatched_age_seconds: Some(0),
+                last_succeeded_age_seconds: None,
+            }],
+            pending_dispatches: vec![RemotePendingDispatchEntry {
+                receipt: PendingReceipt {
+                    attempt_id: format_attempt_id(pr_1, &sha, 1),
+                    pr_number: pr_1,
+                    sha: sha.clone(),
+                    provider: ProviderName::try_from("coderabbit").unwrap(),
+                    provider_kind: ProviderKind::CodeRabbit,
+                    trigger_mode: TriggerMode::Comment,
+                    attempt: 1,
+                    status: AttemptStatus::Pending,
+                    pr_author: "octocat".to_owned(),
+                    dispatched_at: now,
+                    first_in_progress_at: None,
+                    trigger_comment_id: Some(9),
+                    baseline_check_run_id: None,
+                    baseline_status_id: None,
+                    baseline_review_id: None,
+                    remote_review_id: None,
+                    charged_window_start: None,
+                    charged_credits: 0,
+                    reservation_settled: false,
+                },
+                age_seconds: 0,
+                in_progress_age_seconds: None,
+                timeout_seconds: 300,
+                overdue: false,
+            }],
+            findings: Vec::new(),
+        };
+        let remote_json = serde_json::to_string(&remote_report).unwrap();
+        let legacy_remote: LegacyRemoteStatus = serde_json::from_str(&remote_json).unwrap();
+        assert_eq!(legacy_remote.backend, "github_actions_var");
+        assert_eq!(legacy_remote.repo, "acme/repo");
+        assert_eq!(legacy_remote.variable_name, "SECONDCHAIR_STATE");
+        assert!(legacy_remote.state_exists);
+        assert_eq!(legacy_remote.schema_version, 1);
+        assert_eq!(legacy_remote.revision, 3);
+        assert_eq!(legacy_remote.state_bytes, 1_000);
+        assert_eq!(legacy_remote.max_bytes, 44_000);
+        assert!(legacy_remote.findings.is_empty());
+        assert_eq!(legacy_remote.providers[0].provider, "coderabbit");
+        assert!(legacy_remote.providers[0].configured);
+        assert_eq!(legacy_remote.providers[0].hourly_count, 1);
+        assert_eq!(legacy_remote.providers[0].rolling_7d_count, 2);
+        assert_eq!(legacy_remote.providers[0].monthly_count, 0);
+        assert_eq!(legacy_remote.providers[0].consecutive_timeouts, 1);
+        assert_eq!(legacy_remote.providers[0].last_dispatched_at, Some(now));
+        assert_eq!(legacy_remote.providers[0].last_succeeded_at, None);
+        assert_eq!(legacy_remote.pending_dispatches[0].pr_number, 1);
+        assert_eq!(
+            legacy_remote.pending_dispatches[0].attempt_id,
+            format_attempt_id(pr_1, &sha, 1)
+        );
+        assert_eq!(legacy_remote.pending_dispatches[0].sha, sha.as_str());
+        assert_eq!(legacy_remote.pending_dispatches[0].provider, "coderabbit");
+        assert_eq!(legacy_remote.pending_dispatches[0].attempt, 1);
+        assert_eq!(legacy_remote.pending_dispatches[0].status, "pending");
+        assert_eq!(legacy_remote.pending_dispatches[0].dispatched_at, now);
+
+        // Verify additive fields are present alongside legacy fields on the flattened element.
+        let raw_val: Value = serde_json::from_str(&remote_json).unwrap();
+        assert_eq!(raw_val["pending_dispatches"][0]["age_seconds"], 0);
+        assert_eq!(raw_val["pending_dispatches"][0]["timeout_seconds"], 300);
+        assert_eq!(raw_val["pending_dispatches"][0]["overdue"], false);
+        assert_eq!(raw_val["reserve_headroom_bytes"], 2_048);
+        assert_eq!(raw_val["submitting_limit_bytes"], 41_952);
+        assert_eq!(raw_val["compaction_tier"], "none");
     }
 }

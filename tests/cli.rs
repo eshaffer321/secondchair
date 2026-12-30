@@ -4972,3 +4972,255 @@ argv = ["{fake_cmd}"]
             .contains("max_stdin_bytes")
     );
 }
+
+#[tokio::test]
+async fn local_status_reports_next_slot_precedence_ages_and_retained_run_boundaries() {
+    use chrono::TimeZone as _;
+    use secondchair::cli::{Cli, execute, render_outcome};
+    use secondchair::clock::Clock;
+    use secondchair::env::EnvLookup;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    struct FixedClock(chrono::DateTime<Utc>);
+    impl Clock for FixedClock {
+        fn now(&self) -> chrono::DateTime<Utc> {
+            self.0
+        }
+    }
+    struct EmptyEnv;
+    impl EnvLookup for EmptyEnv {
+        fn get(&self, _key: &str) -> Option<String> {
+            None
+        }
+        fn vars_with_prefix(&self, _prefix: &str) -> BTreeMap<String, String> {
+            BTreeMap::new()
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let state_path = dir.path().join("local-state.json");
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            r#"
+schema_version = 1
+default_order = ["hourly-blocked", "monthly-blocked", "shared-low", "shared-high"]
+state_file = {state_path}
+
+[profiles.hourly-blocked]
+kind = "command"
+bucket = "b-hourly"
+hourly_cap = 2
+rolling_7d_cap = 10
+monthly_cap = 50
+argv = ["claude"]
+
+[profiles.monthly-blocked]
+kind = "command"
+bucket = "b-monthly"
+hourly_cap = 2
+rolling_7d_cap = 3
+monthly_cap = 5
+reset_day = 1
+argv = ["claude"]
+
+[profiles.shared-low]
+kind = "command"
+bucket = "b-shared"
+monthly_cap = 10
+credits_per_dispatch = 1
+reset_day = 1
+argv = ["claude"]
+
+[profiles.shared-high]
+kind = "command"
+bucket = "b-shared"
+monthly_cap = 10
+credits_per_dispatch = 3
+reset_day = 1
+argv = ["claude"]
+"#,
+            state_path = toml_path(&state_path),
+        ),
+    )
+    .unwrap();
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap();
+    let dec_start = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let jan_start = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+
+    let mut state = LocalState::empty(now);
+    // `b-hourly`: exact timestamp boundaries for retained_runs_{1h,24h,7d}, plus
+    // hourly_cap=2 blocking at +45m > cooldown (+15m).
+    state.buckets.insert(
+        BucketId::try_from("b-hourly").unwrap(),
+        LocalBucketState {
+            cooldown_until: Some(now + TimeDelta::minutes(15)),
+            cooldown_kind: Some(CooldownKind::RateLimit),
+            cooldown_reason: Some(CooldownReason::RateLimited),
+            dispatch_timestamps: vec![
+                now - TimeDelta::minutes(15), // in 1h (expires +45m)
+                now - TimeDelta::minutes(5),  // in 1h (expires +55m)
+                now - TimeDelta::hours(1),    // exact 1h boundary: retained_1h only
+                now - TimeDelta::hours(1) - TimeDelta::seconds(1), // past 1h, in 24h
+                now - TimeDelta::hours(24),   // exact 24h boundary: retained_24h
+                now - TimeDelta::hours(24) - TimeDelta::seconds(1), // past 24h, in 7d
+                now - TimeDelta::days(7),     // exact 7d boundary: retained_7d only
+                now - TimeDelta::days(7) - TimeDelta::seconds(1), // past 7d: excluded everywhere
+            ],
+            monthly_window_start: Some(dec_start),
+            monthly_count: 8,
+            last_dispatched_at: Some(now - TimeDelta::minutes(5)),
+            last_succeeded_at: Some(now - TimeDelta::minutes(15)),
+        },
+    );
+    // `b-monthly`: cooldown (+20m), hourly (+50m), 7d (+4d), AND monthly (Jan 1) all active -> monthly wins.
+    state.buckets.insert(
+        BucketId::try_from("b-monthly").unwrap(),
+        LocalBucketState {
+            cooldown_until: Some(now + TimeDelta::minutes(20)),
+            cooldown_kind: Some(CooldownKind::RateLimit),
+            cooldown_reason: Some(CooldownReason::RateLimited),
+            dispatch_timestamps: vec![
+                now - TimeDelta::days(3),
+                now - TimeDelta::minutes(10),
+                now - TimeDelta::minutes(2),
+            ],
+            monthly_window_start: Some(dec_start),
+            monthly_count: 5,
+            last_dispatched_at: Some(now - TimeDelta::minutes(2)),
+            last_succeeded_at: None,
+        },
+    );
+    // `b-shared`: monthly_count=9/10; `shared-low` (1 credit) still fits, so bucket next_slot_at is None.
+    state.buckets.insert(
+        BucketId::try_from("b-shared").unwrap(),
+        LocalBucketState {
+            monthly_window_start: Some(dec_start),
+            monthly_count: 9,
+            ..Default::default()
+        },
+    );
+    fs::write(&state_path, state.to_json_bytes().unwrap()).unwrap();
+
+    let clock = Arc::new(FixedClock(now));
+    let env = Arc::new(EmptyEnv);
+
+    let json_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "--user-config",
+        user_cfg.to_str().unwrap(),
+        "status",
+    ])
+    .unwrap();
+    let exec = execute(&json_cli, dir.path(), env.clone(), clock.clone())
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        render_outcome(&json_cli, now, Ok(exec), &mut out, &mut err).unwrap(),
+        0
+    );
+    let parsed: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    let buckets = parsed["data"]["buckets"].as_array().unwrap();
+
+    let b_hourly = buckets.iter().find(|b| b["bucket"] == "b-hourly").unwrap();
+    assert_eq!(b_hourly["hourly_count"], 2);
+    assert_eq!(b_hourly["rolling_7d_count"], 6);
+    assert_eq!(b_hourly["retained_runs_1h"], 3);
+    assert_eq!(b_hourly["retained_runs_24h"], 5);
+    assert_eq!(b_hourly["retained_runs_7d"], 7);
+    assert_eq!(
+        b_hourly["next_slot_at"],
+        (now + TimeDelta::minutes(45)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    assert_eq!(b_hourly["next_slot_in_seconds"], 45 * 60);
+    assert_eq!(b_hourly["last_dispatched_age_seconds"], 5 * 60);
+    assert_eq!(b_hourly["last_succeeded_age_seconds"], 15 * 60);
+
+    let b_monthly = buckets.iter().find(|b| b["bucket"] == "b-monthly").unwrap();
+    assert_eq!(
+        b_monthly["next_slot_at"],
+        jan_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    assert_eq!(
+        b_monthly["next_slot_in_seconds"],
+        (jan_start - now).num_seconds()
+    );
+    assert_eq!(b_monthly["last_dispatched_age_seconds"], 120);
+    assert!(b_monthly.get("last_succeeded_age_seconds").is_none());
+
+    let b_shared = buckets.iter().find(|b| b["bucket"] == "b-shared").unwrap();
+    assert!(b_shared.get("next_slot_at").is_none());
+    assert!(b_shared.get("next_slot_in_seconds").is_none());
+
+    // Human mode surfaces retained runs, next slot countdown, and last dispatch/success ages.
+    let human_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--user-config",
+        user_cfg.to_str().unwrap(),
+        "status",
+    ])
+    .unwrap();
+    let human_exec = execute(&human_cli, dir.path(), env, clock).await.unwrap();
+    let mut hout = Vec::new();
+    let mut herr = Vec::new();
+    assert_eq!(
+        render_outcome(&human_cli, now, Ok(human_exec), &mut hout, &mut herr).unwrap(),
+        0
+    );
+    let human_text = String::from_utf8(hout).unwrap();
+    assert!(human_text.contains("RUNS (1H/24H/7D)"));
+    assert!(human_text.contains("3/5/7"));
+    assert!(human_text.contains("in 45m (2026-12-18T12:45:00Z)"));
+    assert!(human_text.contains("5m ago"));
+    assert!(human_text.contains("15m ago"));
+
+    // End-to-end compiled binary smoke test with current wall-clock margins.
+    let wall_now = truncate_seconds(Utc::now());
+    let wall_state_path = dir.path().join("wall-state.json");
+    let mut wall_state = LocalState::empty(wall_now);
+    wall_state.buckets.insert(
+        BucketId::try_from("b-hourly").unwrap(),
+        LocalBucketState {
+            dispatch_timestamps: vec![
+                wall_now - TimeDelta::minutes(10),
+                wall_now - TimeDelta::hours(6),
+                wall_now - TimeDelta::days(3),
+            ],
+            last_dispatched_at: Some(wall_now - TimeDelta::minutes(10)),
+            last_succeeded_at: Some(wall_now - TimeDelta::minutes(10)),
+            ..Default::default()
+        },
+    );
+    fs::write(&wall_state_path, wall_state.to_json_bytes().unwrap()).unwrap();
+
+    let bin_out = bin()
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            wall_state_path.to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&bin_out), 0);
+    let bin_env = parse_envelope(&bin_out);
+    let bin_b = bin_env["data"]["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["bucket"] == "b-hourly")
+        .unwrap();
+    assert_eq!(bin_b["retained_runs_1h"], 1);
+    assert_eq!(bin_b["retained_runs_24h"], 2);
+    assert_eq!(bin_b["retained_runs_7d"], 3);
+    assert!(bin_b["last_dispatched_age_seconds"].as_u64().unwrap() >= 600);
+}
