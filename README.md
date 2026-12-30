@@ -200,7 +200,7 @@ Global: `--config <PATH>` · `--user-config <PATH>` · `--state-file <PATH>` · 
 
 | Command | Flags |
 | :--- | :--- |
-| `run` | `[--base <BRANCH>] [--dry-run] [--fresh] [--instructions <PATH>...] [--include-stderr] [--raw-stdout]` |
+| `run` | `[--base <BRANCH>] [--dry-run] [--fresh] [--instructions <PATH>...] [--profile <ID>...] [--exclude <ID>...] [--include-stderr] [--raw-stdout]` |
 | `status` | `[--repo <OWNER/REPO>]` |
 | `reset` | `[--bucket <ID>] [--clear-reservations] [--repo <OWNER/REPO>] [--provider <NAME>] [--clear-pending]` |
 | `dispatch` | `--repo <OWNER/REPO> --pr <NUMBER> [--event-action <ACTION>] [--dry-run] [--fail-on-exhausted]` |
