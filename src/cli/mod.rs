@@ -8,6 +8,7 @@
 pub mod doctor;
 pub mod init;
 pub mod output;
+pub mod step_summary;
 pub mod workflow;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +37,7 @@ use crate::cli::output::{
     write_human_reset, write_human_run, write_human_status, write_human_sync,
     write_human_sync_check, write_human_sync_dry_run, write_json_envelope,
 };
+use crate::cli::step_summary::{StepSummaryOutcome, write_step_summary_if_ci};
 use crate::clock::Clock;
 use crate::compiler::lockfile::{
     TargetFileState, canonicalize_repo_root, inspect_rel_path_readonly,
@@ -80,12 +82,15 @@ use crate::pr::compact::{
     CompactionConfig, CompactionMode, CompactionTier, classify_budget_warning,
     dry_run_compaction_tier, state_budget_warning, usage_basis_points,
 };
-use crate::pr::dispatch::{DispatchOptions, dispatch_pr};
+use crate::pr::dispatch::{DispatchOptions, dispatch_pr_with_state};
 use crate::pr::github_var::{
     DEFAULT_STATE_VARIABLE_NAME, GithubActionsVarStore, is_github_actions,
     require_ci_for_remote_write,
 };
-use crate::pr::reconcile::{ReconcileOptions, reconcile_all_pending, reconcile_pr, reconcile_sha};
+use crate::pr::reconcile::{
+    ReconcileOptions, reconcile_all_pending_with_state, reconcile_pr_with_state,
+    reconcile_sha_with_state,
+};
 use crate::pr::state::{AuthorCooldown, PR_STATE_SCHEMA_VERSION, PrState};
 use crate::pr::transitions::{PrResetOptions, RoutingPolicy, TransitionContext, reset_providers};
 use crate::pr::{DispatchReport, PrRuntime, ReconcileBatchReport, ReconcileOutcome};
@@ -252,6 +257,10 @@ pub struct StatusArgs {
     /// Target GitHub repository (`owner/repo`) for read-only remote PR state.
     #[arg(long, value_name = "OWNER/REPO")]
     pub repo: Option<RepoSlug>,
+
+    /// Append a sanitized Markdown summary to `GITHUB_STEP_SUMMARY` when running in GitHub Actions.
+    #[arg(long, requires = "repo")]
+    pub step_summary: bool,
 }
 
 /// Arguments for `secondchair run`.
@@ -329,11 +338,11 @@ pub struct RunArgs {
 #[derive(Debug, Args)]
 pub struct ResetArgs {
     /// Restrict reset to a single local quota bucket ID.
-    #[arg(long, value_name = "ID", conflicts_with_all = ["repo", "provider", "clear_pending"])]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["repo", "provider", "clear_pending", "step_summary"])]
     pub bucket: Option<BucketId>,
 
     /// Also remove matching active reservations (retaining existing debits).
-    #[arg(long, conflicts_with_all = ["repo", "provider", "clear_pending"])]
+    #[arg(long, conflicts_with_all = ["repo", "provider", "clear_pending", "step_summary"])]
     pub clear_reservations: bool,
 
     /// Target GitHub repository (`owner/repo`) for remote PR state reset (CI-only).
@@ -347,6 +356,10 @@ pub struct ResetArgs {
     /// Also clear matching active remote pending receipts and advance `cleared_before_attempt`.
     #[arg(long, requires = "repo")]
     pub clear_pending: bool,
+
+    /// Append a sanitized Markdown summary to `GITHUB_STEP_SUMMARY` when running in GitHub Actions.
+    #[arg(long, requires = "repo")]
+    pub step_summary: bool,
 }
 
 /// Arguments for `secondchair dispatch`.
@@ -371,6 +384,10 @@ pub struct DispatchArgs {
     /// Exit with code `6` when all configured providers are exhausted.
     #[arg(long)]
     pub fail_on_exhausted: bool,
+
+    /// Append a sanitized Markdown summary to `GITHUB_STEP_SUMMARY` when running in GitHub Actions.
+    #[arg(long)]
+    pub step_summary: bool,
 }
 
 /// Arguments for `secondchair reconcile`.
@@ -400,6 +417,10 @@ pub struct ReconcileArgs {
     /// Evaluate pending receipts without posting comments or mutating remote state.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Append a sanitized Markdown summary to `GITHUB_STEP_SUMMARY` when running in GitHub Actions.
+    #[arg(long)]
+    pub step_summary: bool,
 }
 
 /// Arguments for `secondchair sync`.
@@ -1520,6 +1541,7 @@ async fn execute_inner(
                 execute_remote_status(
                     &paths,
                     repo,
+                    args.step_summary,
                     cwd,
                     env.as_ref(),
                     clock,
@@ -2305,6 +2327,7 @@ async fn execute_sync(
 async fn execute_remote_status(
     paths: &ResolvedPathFlags,
     repo: &RepoSlug,
+    step_summary: bool,
     cwd: &Path,
     env: &dyn EnvLookup,
     clock: Arc<dyn Clock>,
@@ -2366,6 +2389,9 @@ async fn execute_remote_status(
     ) {
         warnings.push(budget_warning);
     }
+    if step_summary && is_github_actions(env) {
+        write_step_summary_if_ci(env, &report, StepSummaryOutcome::Status);
+    }
     Ok(CommandExecution {
         command: "status",
         report: CommandReport::RemoteStatus(Box::new(report)),
@@ -2409,11 +2435,11 @@ async fn execute_dispatch(
         &args.repo,
         &repo_cfg.state.variable_name,
         &gh_cfg,
-        env,
+        Arc::clone(&env),
         Arc::clone(&clock),
     )?;
 
-    let report = dispatch_pr(
+    let (report, final_state) = dispatch_pr_with_state(
         &args.repo,
         args.pr,
         &engine_cfg,
@@ -2435,6 +2461,30 @@ async fn execute_dispatch(
         repo_cfg.state.reserve_headroom_bytes,
     ) {
         warnings.push(budget_warning);
+    }
+
+    if args.step_summary && is_github_actions(env.as_ref()) {
+        let compaction = repo_cfg.state.to_compaction_config();
+        let summary_report = build_remote_status_report(
+            &args.repo,
+            &repo_cfg.state.variable_name,
+            &compaction,
+            store.exists(),
+            store.last_state_bytes(),
+            &final_state,
+            Some(&repo_cfg),
+            Vec::new(),
+            truncate_seconds(clock.now()),
+        );
+        write_step_summary_if_ci(
+            env.as_ref(),
+            &summary_report,
+            StepSummaryOutcome::Dispatch {
+                report: &report,
+                fail_on_exhausted: args.fail_on_exhausted,
+                dry_run: args.dry_run,
+            },
+        );
     }
 
     Ok(CommandExecution {
@@ -2480,15 +2530,15 @@ async fn execute_reconcile(
         &args.repo,
         &repo_cfg.state.variable_name,
         &gh_cfg,
-        env,
+        Arc::clone(&env),
         Arc::clone(&clock),
     )?;
     let options = ReconcileOptions {
         dry_run: args.dry_run,
     };
 
-    let report = if let Some(pr_number) = args.pr {
-        let outcome = reconcile_pr(
+    let (report, final_state) = if let Some(pr_number) = args.pr {
+        let (outcome, state) = reconcile_pr_with_state(
             &args.repo,
             pr_number,
             &engine_cfg,
@@ -2498,9 +2548,9 @@ async fn execute_reconcile(
             options,
         )
         .await?;
-        CommandReport::Reconcile(Box::new(outcome))
+        (CommandReport::Reconcile(Box::new(outcome)), state)
     } else if let Some(ref sha) = args.sha {
-        let batch = reconcile_sha(
+        let (batch, state) = reconcile_sha_with_state(
             &args.repo,
             sha,
             &engine_cfg,
@@ -2510,9 +2560,9 @@ async fn execute_reconcile(
             options,
         )
         .await?;
-        CommandReport::ReconcileBatch(batch)
+        (CommandReport::ReconcileBatch(batch), state)
     } else {
-        let batch = reconcile_all_pending(
+        let (batch, state) = reconcile_all_pending_with_state(
             &args.repo,
             &engine_cfg,
             &store,
@@ -2521,7 +2571,7 @@ async fn execute_reconcile(
             options,
         )
         .await?;
-        CommandReport::ReconcileBatch(batch)
+        (CommandReport::ReconcileBatch(batch), state)
     };
 
     if let Some(budget_warning) = state_budget_warning(
@@ -2532,6 +2582,33 @@ async fn execute_reconcile(
         repo_cfg.state.reserve_headroom_bytes,
     ) {
         warnings.push(budget_warning);
+    }
+
+    if args.step_summary && is_github_actions(env.as_ref()) {
+        let compaction = repo_cfg.state.to_compaction_config();
+        let summary_report = build_remote_status_report(
+            &args.repo,
+            &repo_cfg.state.variable_name,
+            &compaction,
+            store.exists(),
+            store.last_state_bytes(),
+            &final_state,
+            Some(&repo_cfg),
+            Vec::new(),
+            truncate_seconds(clock.now()),
+        );
+        let outcome = match &report {
+            CommandReport::Reconcile(outcome) => StepSummaryOutcome::Reconcile {
+                outcome,
+                dry_run: args.dry_run,
+            },
+            CommandReport::ReconcileBatch(batch) => StepSummaryOutcome::ReconcileBatch {
+                report: batch,
+                dry_run: args.dry_run,
+            },
+            _ => unreachable!("execute_reconcile only produces Reconcile or ReconcileBatch"),
+        };
+        write_step_summary_if_ci(env.as_ref(), &summary_report, outcome);
     }
 
     Ok(CommandExecution {
@@ -2618,6 +2695,21 @@ async fn execute_remote_reset(
         cleared_breakers: update.outcome.cleared_breakers,
         cleared_pending: update.outcome.cleared_pending,
     };
+    if args.step_summary && is_github_actions(env) {
+        let final_state = update.next_state.as_ref().unwrap_or(&state);
+        let summary_report = build_remote_status_report(
+            repo,
+            variable_name,
+            &compaction,
+            store.exists(),
+            store.last_state_bytes(),
+            final_state,
+            repo_cfg.as_ref(),
+            Vec::new(),
+            truncate_seconds(clock.now()),
+        );
+        write_step_summary_if_ci(env, &summary_report, StepSummaryOutcome::Reset(&report));
+    }
     Ok(CommandExecution {
         command: "reset",
         report: CommandReport::RemoteReset(Box::new(report)),
@@ -3522,6 +3614,70 @@ mod tests {
         assert!(Cli::try_parse_from_checked(["secondchair"]).is_err());
         assert!(Cli::try_parse_from_checked(["secondchair", "dispatch"]).is_err());
         assert!(Cli::try_parse_from_checked(["secondchair", "status", "--repo", "a/b"]).is_ok());
+        assert!(
+            Cli::try_parse_from_checked([
+                "secondchair",
+                "status",
+                "--repo",
+                "a/b",
+                "--step-summary"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from_checked(["secondchair", "status", "--step-summary"]).is_err());
+        assert!(Cli::try_parse_from_checked(["secondchair", "reset", "--step-summary"]).is_err());
+        assert!(
+            Cli::try_parse_from_checked([
+                "secondchair",
+                "reset",
+                "--bucket",
+                "foo",
+                "--step-summary"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from_checked([
+                "secondchair",
+                "reset",
+                "--clear-reservations",
+                "--step-summary"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from_checked([
+                "secondchair",
+                "reset",
+                "--repo",
+                "a/b",
+                "--step-summary"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from_checked([
+                "secondchair",
+                "dispatch",
+                "--repo",
+                "a/b",
+                "--pr",
+                "1",
+                "--step-summary"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from_checked([
+                "secondchair",
+                "reconcile",
+                "--repo",
+                "a/b",
+                "--all-pending",
+                "--step-summary"
+            ])
+            .is_ok()
+        );
         assert!(Cli::try_parse_from_checked(["secondchair", "init", "--force"]).is_ok());
         assert!(Cli::try_parse_from_checked(["secondchair", "reset", "--bucket", "none"]).is_err());
 
@@ -3608,6 +3764,19 @@ mod tests {
         assert_eq!(
             infer_json_and_command(to_os(&["secondchair", "status", "--json", "--bogus"])),
             (true, "status")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&[
+                "secondchair",
+                "dispatch",
+                "--repo",
+                "a/b",
+                "--pr",
+                "1",
+                "--step-summary",
+                "--json"
+            ])),
+            (true, "dispatch")
         );
         // Hyphen-prefixed tokens are never consumed as flag values by `clap`.
         assert_eq!(
@@ -4057,10 +4226,14 @@ mod tests {
             include_stderr: false,
             raw_stdout: false,
         });
-        let status_cmd = Commands::Status(StatusArgs { repo: None });
+        let status_cmd = Commands::Status(StatusArgs {
+            repo: None,
+            step_summary: false,
+        });
         let repo: RepoSlug = "acme/secondchair".parse().unwrap();
         let remote_status_cmd = Commands::Status(StatusArgs {
             repo: Some(repo.clone()),
+            step_summary: false,
         });
         let init_cmd = Commands::Init(InitArgs::default());
         let reset_cmd = Commands::Reset(ResetArgs {
@@ -4069,6 +4242,7 @@ mod tests {
             repo: None,
             provider: None,
             clear_pending: false,
+            step_summary: false,
         });
         let pr = PrNumber::try_from(42).unwrap();
         let remote_reset = Commands::Reset(ResetArgs {
@@ -4077,6 +4251,7 @@ mod tests {
             repo: Some(repo.clone()),
             provider: None,
             clear_pending: false,
+            step_summary: false,
         });
         let dispatch_write = Commands::Dispatch(DispatchArgs {
             repo: repo.clone(),
@@ -4084,6 +4259,7 @@ mod tests {
             event_action: None,
             dry_run: false,
             fail_on_exhausted: false,
+            step_summary: false,
         });
         let dispatch_dry = Commands::Dispatch(DispatchArgs {
             repo: repo.clone(),
@@ -4091,6 +4267,7 @@ mod tests {
             event_action: None,
             dry_run: true,
             fail_on_exhausted: false,
+            step_summary: false,
         });
         let reconcile_write = Commands::Reconcile(ReconcileArgs {
             repo: repo.clone(),
@@ -4098,6 +4275,7 @@ mod tests {
             sha: None,
             all_pending: false,
             dry_run: false,
+            step_summary: false,
         });
         let reconcile_dry = Commands::Reconcile(ReconcileArgs {
             repo,
@@ -4105,6 +4283,7 @@ mod tests {
             sha: None,
             all_pending: true,
             dry_run: true,
+            step_summary: false,
         });
 
         assert!(check_backend_and_ci(&run_cmd, StateBackendArg::Auto, &local_env).is_ok());

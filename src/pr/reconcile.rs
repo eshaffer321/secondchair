@@ -47,19 +47,38 @@ pub async fn reconcile_pr(
     clock: &dyn Clock,
     options: ReconcileOptions,
 ) -> Result<ReconcileOutcome, EngineError> {
+    reconcile_pr_with_state(repo, pr_number, config, store, rt, clock, options)
+        .await
+        .map(|(outcome, _)| outcome)
+}
+
+/// Internal variant of [`reconcile_pr`] returning the post-run [`PrState`]
+/// alongside the outcome with zero extra API calls, clones, or locks.
+pub(crate) async fn reconcile_pr_with_state(
+    repo: &RepoSlug,
+    pr_number: PrNumber,
+    config: &PrEngineConfig,
+    store: &GithubActionsVarStore,
+    rt: &PrRuntime,
+    clock: &dyn Clock,
+    options: ReconcileOptions,
+) -> Result<(ReconcileOutcome, PrState), EngineError> {
     config.validate()?;
     validate_store_repo(repo, store)?;
     let mut state = store.load().await?;
     if !state.pending_dispatches.contains_key(&pr_number) {
-        return Ok(ReconcileOutcome {
-            settlement: ReconcileSettlement::NoPending,
-            cascade: None,
-        });
+        return Ok((
+            ReconcileOutcome {
+                settlement: ReconcileSettlement::NoPending,
+                cascade: None,
+            },
+            state,
+        ));
     }
 
     let configured_limits = config.quota_limits_map();
     let mut trust_cache = MarkerTrustCache::default();
-    reconcile_one_pending(
+    let outcome = reconcile_one_pending(
         repo,
         pr_number,
         &mut state,
@@ -71,7 +90,8 @@ pub async fn reconcile_pr(
         &mut trust_cache,
         options.dry_run,
     )
-    .await
+    .await?;
+    Ok((outcome, state))
 }
 
 /// Reconciles all pending receipts matching `sha` in deterministic [`PrNumber`]
@@ -89,6 +109,22 @@ pub async fn reconcile_sha(
     clock: &dyn Clock,
     options: ReconcileOptions,
 ) -> Result<ReconcileBatchReport, EngineError> {
+    reconcile_sha_with_state(repo, sha, config, store, rt, clock, options)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// Internal variant of [`reconcile_sha`] returning the post-run [`PrState`]
+/// alongside the batch report with zero extra API calls, clones, or locks.
+pub(crate) async fn reconcile_sha_with_state(
+    repo: &RepoSlug,
+    sha: &CommitSha,
+    config: &PrEngineConfig,
+    store: &GithubActionsVarStore,
+    rt: &PrRuntime,
+    clock: &dyn Clock,
+    options: ReconcileOptions,
+) -> Result<(ReconcileBatchReport, PrState), EngineError> {
     config.validate()?;
     validate_store_repo(repo, store)?;
     let mut state = store.load().await?;
@@ -97,7 +133,9 @@ pub async fn reconcile_sha(
         .iter()
         .filter_map(|(&pr, receipt)| (&receipt.sha == sha).then_some(pr))
         .collect();
-    reconcile_batch(repo, targets, &mut state, config, store, rt, clock, options).await
+    let report =
+        reconcile_batch(repo, targets, &mut state, config, store, rt, clock, options).await?;
+    Ok((report, state))
 }
 
 /// Reconciles every pending receipt in deterministic [`PrNumber`] order.
@@ -113,11 +151,29 @@ pub async fn reconcile_all_pending(
     clock: &dyn Clock,
     options: ReconcileOptions,
 ) -> Result<ReconcileBatchReport, EngineError> {
+    reconcile_all_pending_with_state(repo, config, store, rt, clock, options)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// Internal variant of [`reconcile_all_pending`] returning the post-run
+/// [`PrState`] alongside the batch report with zero extra API calls, clones, or
+/// locks.
+pub(crate) async fn reconcile_all_pending_with_state(
+    repo: &RepoSlug,
+    config: &PrEngineConfig,
+    store: &GithubActionsVarStore,
+    rt: &PrRuntime,
+    clock: &dyn Clock,
+    options: ReconcileOptions,
+) -> Result<(ReconcileBatchReport, PrState), EngineError> {
     config.validate()?;
     validate_store_repo(repo, store)?;
     let mut state = store.load().await?;
     let targets: Vec<PrNumber> = state.pending_dispatches.keys().copied().collect();
-    reconcile_batch(repo, targets, &mut state, config, store, rt, clock, options).await
+    let report =
+        reconcile_batch(repo, targets, &mut state, config, store, rt, clock, options).await?;
+    Ok((report, state))
 }
 
 #[allow(clippy::too_many_arguments)]

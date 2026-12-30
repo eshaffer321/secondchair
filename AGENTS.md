@@ -76,6 +76,7 @@ src/
   cli/
     mod.rs                  # clap CLI (`run` incl. `--raw-stdout`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`, `sync` incl. `--fail-on-obsolete`, `doctor`, `after_long_help` exit-code table), backend/CI matrix guards, default `--base` resolution, `#[cfg(any(test, feature = "test-support"))]` loopback override entrypoint
     output.rs               # Uniform `--json` envelope (schema_version = 1) & human formatters for local/remote/init/sync reports
+    step_summary.rs         # (#53) Pure-Rust `GITHUB_STEP_SUMMARY` Markdown renderer & fail-open verified appender
     init.rs                 # (1B.5/3.2/#46) `secondchair init` starter `.secondchair.toml` (or preserved `--config`), rendered v2 `.github/workflows/secondchair.yml` (`7,22,37,52 * * * *`), `--upgrade-workflow`/`--check-workflow`/`--dry-run` non-destructive lifecycle, and `sync` hook
     workflow.rs             # (#46/#45) Fail-closed linear workflow scanner, managed-anchor validator, SemVer tag helpers, and shared fork-safety lint (used by `init` and `doctor`)
     doctor.rs               # (#45) Strictly read-only `secondchair doctor` health check (local config/PATH/`--version`/state/lock, repo config/`sync`/`detect`/workflow, opt-in `--repo [--pr]` GitHub `GET` probes & budget tier)

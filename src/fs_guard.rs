@@ -374,6 +374,193 @@ fn read_verified_bounded_inner(
     })
 }
 
+/// Appends `contents` to `path` after verifying the leaf path is not a symlink
+/// or non-regular file, without rejecting symlinked ancestor directories (such
+/// as macOS `/var -> /private/var` tempdirs or Linux `/tmp` symlinks).
+// WHY: Pure-`std` `symlink_metadata`, `create_new(true)` when absent, and
+// `append(true)` without `create` plus post-open `File::metadata` and Unix
+// `(dev, ino)` equality prevent writing to swapped symlinks across Linux,
+// macOS, and Windows while checking only the leaf rather than ancestor dirs.
+// Adding `libc` or enabling `rustix/fs` / hardcoded `O_NOFOLLOW` constants was
+// rejected as unnecessary dependency growth or platform fragility.
+pub(crate) fn append_verified_file(path: &Path, contents: &[u8]) -> Result<(), FsGuardError> {
+    append_verified_file_inner(
+        path,
+        contents,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Test-only variant of [`append_verified_file`] invoking `before_open_hook`
+/// between pre-open `symlink_metadata` and `OpenOptions::open` for
+/// deterministic TOCTOU symlink-swap tests.
+#[cfg(test)]
+pub(crate) fn append_verified_file_with_hook(
+    path: &Path,
+    contents: &[u8],
+    before_open_hook: &dyn Fn(),
+) -> Result<(), FsGuardError> {
+    append_verified_file_inner(path, contents, Some(before_open_hook))
+}
+
+fn append_verified_file_inner(
+    path: &Path,
+    contents: &[u8],
+    #[cfg(test)] before_open_hook: Option<&dyn Fn()>,
+) -> Result<(), FsGuardError> {
+    if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        return Err(FsGuardError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(source) if source.kind() == ErrorKind::NotFound => None,
+        Err(source) if source.kind() == ErrorKind::NotADirectory => {
+            return Err(FsGuardError::NotDirectory {
+                path: path.parent().unwrap_or(path).to_path_buf(),
+            });
+        }
+        Err(source) => {
+            return Err(FsGuardError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let mut file = match pre_meta {
+        None => {
+            let parent = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => {
+                    return Err(FsGuardError::NotDirectory {
+                        path: path.to_path_buf(),
+                    });
+                }
+            };
+            let parent_meta = fs::metadata(parent).map_err(|source| {
+                if source.kind() == ErrorKind::NotFound {
+                    FsGuardError::NotFound {
+                        path: parent.to_path_buf(),
+                    }
+                } else {
+                    FsGuardError::Io {
+                        path: parent.to_path_buf(),
+                        source,
+                    }
+                }
+            })?;
+            if !parent_meta.is_dir() {
+                return Err(FsGuardError::NotDirectory {
+                    path: parent.to_path_buf(),
+                });
+            }
+
+            #[cfg(test)]
+            if let Some(hook) = before_open_hook {
+                hook();
+            }
+
+            let created = OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|source| {
+                    if source.kind() == ErrorKind::AlreadyExists
+                        && let Ok(recheck) = fs::symlink_metadata(path)
+                        && recheck.file_type().is_symlink()
+                    {
+                        return FsGuardError::SymlinkRefused {
+                            path: path.to_path_buf(),
+                        };
+                    }
+                    FsGuardError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    }
+                })?;
+            let opened_meta = created.metadata().map_err(|source| FsGuardError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            if !opened_meta.file_type().is_file() {
+                return Err(FsGuardError::NotRegularFile {
+                    path: path.to_path_buf(),
+                });
+            }
+            created
+        }
+        Some(pre_meta) => {
+            if pre_meta.file_type().is_symlink() {
+                return Err(FsGuardError::SymlinkRefused {
+                    path: path.to_path_buf(),
+                });
+            }
+            if !pre_meta.file_type().is_file() {
+                return Err(FsGuardError::NotRegularFile {
+                    path: path.to_path_buf(),
+                });
+            }
+
+            #[cfg(test)]
+            if let Some(hook) = before_open_hook {
+                hook();
+            }
+
+            let opened = match OpenOptions::new().append(true).open(path) {
+                Ok(file) => file,
+                Err(source) if source.kind() == ErrorKind::NotFound => {
+                    // Re-check `symlink_metadata` so a dangling-symlink swap
+                    // between pre-open verification and `open` yields
+                    // `SymlinkRefused` without creating any target file.
+                    if let Ok(recheck) = fs::symlink_metadata(path)
+                        && recheck.file_type().is_symlink()
+                    {
+                        return Err(FsGuardError::SymlinkRefused {
+                            path: path.to_path_buf(),
+                        });
+                    }
+                    return Err(FsGuardError::NotFound {
+                        path: path.to_path_buf(),
+                    });
+                }
+                Err(source) => {
+                    return Err(FsGuardError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            };
+            let opened_meta = opened.metadata().map_err(|source| FsGuardError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            if !opened_meta.file_type().is_file() {
+                return Err(FsGuardError::SymlinkRefused {
+                    path: path.to_path_buf(),
+                });
+            }
+            #[cfg(unix)]
+            if file_id(&opened_meta) != file_id(&pre_meta) {
+                return Err(FsGuardError::SymlinkRefused {
+                    path: path.to_path_buf(),
+                });
+            }
+            opened
+        }
+    };
+
+    file.write_all(contents)
+        .and_then(|()| file.flush())
+        .map_err(|source| FsGuardError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
 /// Writes `contents` into a synced [`NamedTempFile`] in `path`'s parent
 /// directory and applies `unix_mode` on Unix before returning.
 pub(crate) fn stage_temp_file(
@@ -589,6 +776,109 @@ mod tests {
             read_verified_bounded_with_hook(&dangling_swap, 64, &swap_to_dangling),
             Err(FsGuardError::SymlinkRefused { .. })
         ));
+    }
+
+    #[test]
+    fn append_verified_file_creates_appends_and_validates_parent() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("summary.md");
+        append_verified_file(&target, b"first\n").unwrap();
+        append_verified_file(&target, b"second\n").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first\nsecond\n");
+
+        let missing_parent = dir.path().join("nope").join("summary.md");
+        assert!(matches!(
+            append_verified_file(&missing_parent, b"x"),
+            Err(FsGuardError::NotFound { .. })
+        ));
+
+        let file_as_parent = dir.path().join("not_a_dir");
+        fs::write(&file_as_parent, b"file").unwrap();
+        assert!(matches!(
+            append_verified_file(&file_as_parent.join("summary.md"), b"x"),
+            Err(FsGuardError::NotDirectory { .. })
+        ));
+
+        let trailing_slash = PathBuf::from(format!("{}/", dir.path().join("foo").display()));
+        assert!(matches!(
+            append_verified_file(&trailing_slash, b"x"),
+            Err(FsGuardError::NotRegularFile { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_verified_file_rejects_symlink_dir_fifo_and_toctou_swaps() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let dir = tempdir().unwrap();
+
+        // Symlink leaf refused; victim untouched.
+        let victim = dir.path().join("victim.md");
+        fs::write(&victim, b"untouched").unwrap();
+        let link = dir.path().join("link.md");
+        symlink(&victim, &link).unwrap();
+        assert!(matches!(
+            append_verified_file(&link, b"pwned"),
+            Err(FsGuardError::SymlinkRefused { .. })
+        ));
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        // Directory refused.
+        let sub = dir.path().join("subdir");
+        fs::create_dir(&sub).unwrap();
+        assert!(matches!(
+            append_verified_file(&sub, b"x"),
+            Err(FsGuardError::NotRegularFile { .. })
+        ));
+
+        // FIFO refused without blocking.
+        let fifo = dir.path().join("pipe");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+        assert!(matches!(
+            append_verified_file(&fifo, b"x"),
+            Err(FsGuardError::NotRegularFile { .. })
+        ));
+
+        // Regular -> symlink-to-victim TOCTOU swap refused; zero bytes written to victim.
+        let swapped = dir.path().join("swapped.md");
+        fs::write(&swapped, b"orig\n").unwrap();
+        let swap_to_victim = || {
+            fs::remove_file(&swapped).unwrap();
+            symlink(&victim, &swapped).unwrap();
+        };
+        assert!(matches!(
+            append_verified_file_with_hook(&swapped, b"pwned", &swap_to_victim),
+            Err(FsGuardError::SymlinkRefused { .. })
+        ));
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        // Regular -> dangling-symlink TOCTOU swap refused; target not created.
+        let dangling_target = dir.path().join("should-not-exist.md");
+        let dangling_swap = dir.path().join("dangling.md");
+        fs::write(&dangling_swap, b"orig\n").unwrap();
+        let swap_to_dangling = || {
+            fs::remove_file(&dangling_swap).unwrap();
+            symlink(&dangling_target, &dangling_swap).unwrap();
+        };
+        assert!(matches!(
+            append_verified_file_with_hook(&dangling_swap, b"pwned", &swap_to_dangling),
+            Err(FsGuardError::SymlinkRefused { .. })
+        ));
+        assert!(!dangling_target.exists());
+
+        // Missing -> symlink-to-victim race between lstat and create_new refused; victim untouched.
+        let raced = dir.path().join("raced.md");
+        let create_symlink_race = || {
+            symlink(&victim, &raced).unwrap();
+        };
+        assert!(matches!(
+            append_verified_file_with_hook(&raced, b"pwned", &create_symlink_race),
+            Err(FsGuardError::SymlinkRefused { .. })
+        ));
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
     }
 
     #[cfg(unix)]
