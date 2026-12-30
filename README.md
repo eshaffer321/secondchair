@@ -160,6 +160,8 @@ secondchair dispatch --repo owner/repo --pr 42 --dry-run
 secondchair reconcile --repo owner/repo --all-pending --dry-run
 ```
 
+Inside GitHub Actions (`GITHUB_ACTIONS=true`), the composite action automatically passes `--step-summary` for `dispatch`, `reconcile`, `reset`, and `status` when `GITHUB_STEP_SUMMARY` is a safe absolute non-symlink non-directory path. The summary appends a sanitized four-section Markdown report (state budget, providers, active pending receipts, and execution/cascade trace) without raw PR author logins, secrets, or extra GitHub API calls, and fails open with sanitized warnings on write errors without altering CLI exit codes or `--json` output.
+
 ## Unified Config Sync
 
 Compile `[review]`, `[[review.rules]]`, `[triggers.vendor_native]`, `[sync]`, and `[overrides.<vendor>]` from `.secondchair.toml` into deterministic native files (sorted keys, preserved array order, 2-space indent, LF, no timestamps):
@@ -201,10 +203,10 @@ Global: `--config <PATH>` · `--user-config <PATH>` · `--state-file <PATH>` · 
 | Command | Flags |
 | :--- | :--- |
 | `run` | `[--base <BRANCH>] [--dry-run] [--fresh] [--instructions <PATH>...] [--profile <ID>...] [--exclude <ID>...] [--include-stderr] [--raw-stdout]` |
-| `status` | `[--repo <OWNER/REPO>]` |
-| `reset` | `[--bucket <ID>] [--clear-reservations] [--repo <OWNER/REPO>] [--provider <NAME>] [--clear-pending]` |
-| `dispatch` | `--repo <OWNER/REPO> --pr <NUMBER> [--event-action <ACTION>] [--dry-run] [--fail-on-exhausted]` |
-| `reconcile` | `--repo <OWNER/REPO> (--pr <NUMBER> \| --sha <SHA> \| --all-pending) [--dry-run]` |
+| `status` | `[--repo <OWNER/REPO> [--step-summary]]` |
+| `reset` | `[--bucket <ID>] [--clear-reservations] [--repo <OWNER/REPO>] [--provider <NAME>] [--clear-pending] [--step-summary]` |
+| `dispatch` | `--repo <OWNER/REPO> --pr <NUMBER> [--event-action <ACTION>] [--dry-run] [--fail-on-exhausted] [--step-summary]` |
+| `reconcile` | `--repo <OWNER/REPO> (--pr <NUMBER> \| --sha <SHA> \| --all-pending) [--dry-run] [--step-summary]` |
 | `init` | `[--force] [--no-workflow] [--upgrade-workflow [--dry-run]] [--check-workflow] [--action-repo <OWNER/REPO>] [--action-ref <REF>]` |
 | `sync` | `[--check [--fail-on-obsolete]] [--dry-run] [--force [--backup]] [--prune]` |
 | `doctor` | `[--repo <OWNER/REPO> [--pr <NUMBER>]] [--skip-versions]` |

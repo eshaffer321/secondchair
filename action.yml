@@ -658,4 +658,13 @@ runs:
             ;;
         esac
 
+        if [[ "${GITHUB_ACTIONS:-}" == "true" \
+          && -n "${GITHUB_STEP_SUMMARY:-}" \
+          && "$GITHUB_STEP_SUMMARY" == /* \
+          && ! -L "$GITHUB_STEP_SUMMARY" \
+          && ! -d "$GITHUB_STEP_SUMMARY" ]] \
+          && ! has_newline_or_cr "$GITHUB_STEP_SUMMARY"; then
+          args+=(--step-summary)
+        fi
+
         exec "$SECONDCHAIR_BIN" "${args[@]}"

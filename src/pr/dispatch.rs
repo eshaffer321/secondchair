@@ -124,6 +124,22 @@ pub async fn dispatch_pr(
     clock: &dyn Clock,
     options: DispatchOptions<'_>,
 ) -> Result<DispatchReport, EngineError> {
+    dispatch_pr_with_state(repo, pr_number, config, store, rt, clock, options)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// Internal variant of [`dispatch_pr`] returning the post-run [`PrState`]
+/// alongside the report with zero extra API calls, clones, or locks.
+pub(crate) async fn dispatch_pr_with_state(
+    repo: &RepoSlug,
+    pr_number: PrNumber,
+    config: &PrEngineConfig,
+    store: &GithubActionsVarStore,
+    rt: &PrRuntime,
+    clock: &dyn Clock,
+    options: DispatchOptions<'_>,
+) -> Result<(DispatchReport, PrState), EngineError> {
     config.validate()?;
     validate_store_repo(repo, store)?;
     if config.providers.is_empty() {
@@ -136,7 +152,7 @@ pub async fn dispatch_pr(
     state.verify_repository_id(pr.repo_id)?;
 
     let mut trust_cache = MarkerTrustCache::default();
-    dispatch_loaded(
+    let report = dispatch_loaded(
         repo,
         &pr,
         &mut state,
@@ -150,7 +166,8 @@ pub async fn dispatch_pr(
         },
         options.dry_run,
     )
-    .await
+    .await?;
+    Ok((report, state))
 }
 
 /// Shared continuation used by both [`dispatch_pr`] and

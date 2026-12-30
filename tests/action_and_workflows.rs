@@ -2753,6 +2753,124 @@ done
     }
 
     #[test]
+    fn route_forwards_step_summary_only_when_github_step_summary_is_safe() {
+        let h = RouteHarness::new();
+        let safe_summary = h.root.path().join("summary.md");
+        let safe_str = safe_summary.to_str().unwrap();
+
+        let modes = [
+            RouteCase {
+                overrides: &[
+                    ("SC_EVENT_NAME", "pull_request"),
+                    ("SC_EVENT_ACTION", "opened"),
+                    ("SC_PR_NUMBER", "42"),
+                ],
+                expected: &[
+                    "dispatch",
+                    "--repo",
+                    "acme/widgets",
+                    "--pr",
+                    "42",
+                    "--event-action",
+                    "opened",
+                    "--step-summary",
+                ],
+                expect_read_token: true,
+            },
+            RouteCase {
+                overrides: &[("SC_EVENT_NAME", "schedule")],
+                expected: &[
+                    "reconcile",
+                    "--repo",
+                    "acme/widgets",
+                    "--all-pending",
+                    "--step-summary",
+                ],
+                expect_read_token: true,
+            },
+            RouteCase {
+                overrides: &[
+                    ("SC_EVENT_NAME", "workflow_dispatch"),
+                    ("SC_DISPATCH_MODE", "status"),
+                    ("GITHUB_TOKEN", ""),
+                ],
+                expected: &["status", "--repo", "acme/widgets", "--step-summary"],
+                expect_read_token: false,
+            },
+            RouteCase {
+                overrides: &[
+                    ("SC_EVENT_NAME", "workflow_dispatch"),
+                    ("SC_DISPATCH_MODE", "reset"),
+                    ("GITHUB_TOKEN", ""),
+                ],
+                expected: &["reset", "--repo", "acme/widgets", "--step-summary"],
+                expect_read_token: false,
+            },
+        ];
+
+        for case in modes {
+            let mut overrides = case.overrides.to_vec();
+            overrides.push(("GITHUB_STEP_SUMMARY", safe_str));
+            let out = h.run(&overrides);
+            assert!(
+                out.status.success(),
+                "mode {:?} failed: stderr={}",
+                case.overrides,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let actual = parse_recorded_args(&out.stdout);
+            let expected_vec: Vec<String> = case.expected.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(actual, expected_vec);
+
+            let mut full_argv = vec!["secondchair".to_owned()];
+            full_argv.extend(actual);
+            Cli::try_parse_from_checked(&full_argv)
+                .unwrap_or_else(|e| panic!("clap rejected {full_argv:?}: {e}"));
+        }
+
+        // Negative cases omit `--step-summary`.
+        let dir_target = h.root.path().join("summary-dir");
+        fs::create_dir(&dir_target).unwrap();
+        let file_target = h.root.path().join("real.md");
+        fs::write(&file_target, "x").unwrap();
+        let link_target = h.root.path().join("link.md");
+        symlink(&file_target, &link_target).unwrap();
+        let dangling_link = h.root.path().join("dangling.md");
+        symlink(h.root.path().join("missing.md"), &dangling_link).unwrap();
+        let crlf_path = format!("{safe_str}\r\n");
+
+        let negative_cases: [(&str, &str); 7] = [
+            ("GITHUB_STEP_SUMMARY", ""),
+            ("GITHUB_STEP_SUMMARY", "relative/summary.md"),
+            ("GITHUB_STEP_SUMMARY", dir_target.to_str().unwrap()),
+            ("GITHUB_STEP_SUMMARY", link_target.to_str().unwrap()),
+            ("GITHUB_STEP_SUMMARY", dangling_link.to_str().unwrap()),
+            ("GITHUB_STEP_SUMMARY", &crlf_path),
+            ("GITHUB_ACTIONS", "false"),
+        ];
+
+        for (k, v) in negative_cases {
+            let mut overrides = vec![("SC_EVENT_NAME", "schedule")];
+            if k != "GITHUB_STEP_SUMMARY" {
+                overrides.push(("GITHUB_STEP_SUMMARY", safe_str));
+            }
+            overrides.push((k, v));
+            let out = h.run(&overrides);
+            assert!(
+                out.status.success(),
+                "negative case ({k}={v:?}) failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let actual = parse_recorded_args(&out.stdout);
+            assert_eq!(
+                actual,
+                vec!["reconcile", "--repo", "acme/widgets", "--all-pending"],
+                "unexpected --step-summary for ({k}={v:?})"
+            );
+        }
+    }
+
+    #[test]
     fn route_rejects_shell_injection_and_invalid_inputs_without_invoking_binary() {
         let h = RouteHarness::new();
         let bad_cases: Vec<&[(&str, &str)]> = vec![
