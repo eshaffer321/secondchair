@@ -304,22 +304,26 @@ impl CubicCliAdapter {
             let now = self.clock.now();
             // WHY: `feed_line_observer` skips any single line exceeding
             // `MAX_OBSERVED_LINE_BYTES` (2 MiB), whereas retained `exited.stdout`
-            // holds up to `MAX_OUTPUT_BYTES` (10 MiB). Fall back to scanning
-            // retained `exited.stdout` when the observer saw no terminal event
-            // (matching `agy_cli.rs`) so valid 2–10 MiB terminal NDJSON lines
-            // are never lost.
-            let mut observed = observed;
-            if observed.terminal.is_none() {
-                let mut retained = StreamObserver::default();
-                for line in exited.stdout.lines() {
-                    retained.observe_line(line, now);
-                }
-                let retained = retained.finish();
-                if observed.started_line.is_none() {
-                    observed.started_line = retained.started_line;
-                }
-                observed.terminal = retained.terminal;
+            // holds up to `MAX_OUTPUT_BYTES` (10 MiB). Scan retained
+            // `exited.stdout` unconditionally and merge any tail event observed
+            // past `10 MiB` via `record_terminal` so:
+            // - A valid 2–10 MiB `review.completed` or `review.failed` line is
+            //   never missed (even if preceded by a smaller `review.completed`).
+            // - A terminal event observed past `10 MiB` still overrides an
+            //   earlier prefix completion while keeping `Failed` sticky.
+            let mut merged = StreamObserver::default();
+            for line in exited.stdout.lines() {
+                merged.observe_line(line, now);
             }
+            if exited.stdout_truncated {
+                if merged.started_line.is_none() {
+                    merged.started_line = observed.started_line;
+                }
+                if let Some(obs_term) = observed.terminal {
+                    merged.record_terminal(obs_term.event, &obs_term.raw_line, now);
+                }
+            }
+            let observed = merged.finish();
             match observed.terminal {
                 Some(ObservedTerminal {
                     event: StreamTerminal::Failed { messages },
@@ -485,18 +489,20 @@ impl CubicCliAdapter {
         if !stdout_truncated {
             return stdout;
         }
-        // Check if retained `stdout` still contains a valid `review.completed`
-        // event; if the 10 MiB cap truncated it, synthesize a clean NDJSON
-        // stream from the observed `review.started` + `review.completed` lines
-        // so callers never lose findings (including after `--json` stripping).
+        // Check if retained `stdout` contains the exact selected terminal line;
+        // if the 10 MiB cap truncated it (or retained only an earlier completion
+        // event), synthesize a clean NDJSON stream from the observed
+        // `review.started` + selected `review.completed` lines so callers never
+        // lose findings (including after `--json` stripping).
         let mut retained = StreamObserver::default();
         for line in stdout.lines() {
             retained.observe_line(line, self.clock.now());
         }
-        if matches!(
-            retained.terminal.as_ref().map(|t| &t.event),
-            Some(StreamTerminal::CompletedClean | StreamTerminal::CompletedIssues)
-        ) {
+        if retained
+            .terminal
+            .as_ref()
+            .is_some_and(|t| t.raw_line == terminal_raw_line)
+        {
             return stdout;
         }
         warn!(

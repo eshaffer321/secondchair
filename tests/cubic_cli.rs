@@ -498,6 +498,90 @@ exit 1
             panic!("expected Completed for 2.2 MiB single-line review.completed, got {other:?}")
         }
     }
+
+    // Pass-2 review regression 1: small `review.completed` (`clean`) followed by
+    // >10 MiB of progress frames followed by `review.completed` (`issues`) + exit 1
+    // must synthesize output containing the selected `issues` completion (not the
+    // earlier retained `clean` completion).
+    let two_completions_script = write_script(
+        dir.path(),
+        "two_completions_past_10mib",
+        r#"
+printf '%s\n' '{"type":"review.started","schema_version":1,"review_id":"two-1"}'
+printf '%s\n' '{"type":"review.completed","outcome":"clean","issues":[]}'
+pad="$(printf '%01024d' 0)"
+i=0
+while [ "$i" -lt 10500 ]; do
+  printf '{"type":"item.started","id":%d,"label":"%s"}\n' "$i" "$pad"
+  i=$((i + 1))
+done
+printf '%s\n' '{"type":"review.completed","outcome":"issues","issues":[{"priority":"P1","file":"src/late.rs","line":9,"title":"Late issues preserved"}]}'
+exit 1
+"#,
+    );
+    let two_comp_adapter = CubicCliAdapter::new(
+        ProviderName::try_from("cubic-cli").unwrap(),
+        cubic_profile(
+            "cubic-cli",
+            vec![
+                two_completions_script,
+                "review".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+            ],
+        ),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 20, 0, 0))),
+    );
+    match two_comp_adapter.run(&rt, Duration::from_secs(30)).await {
+        LocalOutcome::Completed {
+            exit_code: code,
+            stdout,
+            ..
+        } => {
+            assert_eq!(code, 1);
+            assert!(
+                stdout.contains("Late issues preserved"),
+                "expected selected later issues completion, got: {stdout}"
+            );
+            assert!(
+                !stdout.contains("\"outcome\":\"clean\""),
+                "should reconstruct from selected completion instead of returning earlier clean completion"
+            );
+        }
+        other => panic!("expected Completed with late issues, got {other:?}"),
+    }
+
+    // Pass-2 review regression 2: small `review.completed` followed by a >2 MiB
+    // `review.failed` event and exit 0 must still fail closed (not return Completed).
+    let completed_then_wide_fail = write_script(
+        dir.path(),
+        "completed_then_wide_fail",
+        r#"
+printf '%s\n' '{"type":"review.started","schema_version":1}'
+printf '%s\n' '{"type":"review.completed","outcome":"clean","issues":[]}'
+printf '{"type":"review.failed","outcome":"failed","error":{"code":"review_failed","message":"boom '
+dd if=/dev/zero bs=1024 count=2200 2>/dev/null | tr '\0' 'z'
+printf '"}}\n'
+exit 0
+"#,
+    );
+    let wide_fail_adapter = CubicCliAdapter::new(
+        ProviderName::try_from("cubic-cli").unwrap(),
+        cubic_profile(
+            "cubic-cli",
+            vec![
+                completed_then_wide_fail,
+                "review".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+            ],
+        ),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 20, 0, 0))),
+    );
+    assert!(matches!(
+        wide_fail_adapter.run(&rt, Duration::from_secs(30)).await,
+        LocalOutcome::FailedTransient { .. }
+    ));
 }
 
 #[tokio::test]
