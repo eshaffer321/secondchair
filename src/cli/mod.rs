@@ -28,13 +28,13 @@ use crate::cli::doctor::{
 };
 use crate::cli::init::{InitArgs, check_config_not_sync_target, run_init_with_context};
 use crate::cli::output::{
-    BucketStatusEntry, InitReport, JsonEnvelope, JsonError, RemotePendingDispatchEntry,
-    RemoteProviderStatusEntry, RemoteResetReport, RemoteStatusReport, ResetReport, StatusReport,
-    dispatch_report_error, reconcile_batch_error, run_report_error, write_human_dispatch,
-    write_human_error, write_human_init, write_human_reconcile, write_human_reconcile_batch,
-    write_human_remote_reset, write_human_remote_status, write_human_reset, write_human_run,
-    write_human_status, write_human_sync, write_human_sync_check, write_human_sync_dry_run,
-    write_json_envelope,
+    BucketStatusEntry, InitReport, JsonEnvelope, JsonError, JsonRemediation,
+    RemotePendingDispatchEntry, RemoteProviderStatusEntry, RemoteResetReport, RemoteStatusReport,
+    ResetReport, StatusReport, dispatch_report_error, reconcile_batch_error, run_report_error,
+    write_human_dispatch, write_human_error, write_human_init, write_human_reconcile,
+    write_human_reconcile_batch, write_human_remote_reset, write_human_remote_status,
+    write_human_reset, write_human_run, write_human_status, write_human_sync,
+    write_human_sync_check, write_human_sync_dry_run, write_json_envelope,
 };
 use crate::clock::Clock;
 use crate::compiler::lockfile::{
@@ -574,14 +574,300 @@ impl CliError {
         }
     }
 
-    /// Converts this error into a [`JsonError`] payload.
+    /// Converts this error into a [`JsonError`] payload with no repository
+    /// context.
     #[must_use]
     pub fn to_json_error(&self) -> JsonError {
-        JsonError {
-            code: self.code(),
-            exit_code: self.exit_code(),
-            message: self.to_string(),
+        self.to_json_error_with_repo(None)
+    }
+
+    /// Converts this error into a [`JsonError`] payload, attaching
+    /// repo-scoped remediation commands when `repo` is known.
+    #[must_use]
+    pub fn to_json_error_with_repo(&self, repo: Option<&RepoSlug>) -> JsonError {
+        let meta = match self {
+            Self::Validation(err) => validation_error_meta(err),
+            Self::Config(err) => config_error_meta(err),
+            Self::State(err) => state_error_meta(err, repo),
+            Self::Engine(err) => engine_error_meta(err, repo),
+            Self::Sync(err) => sync_error_meta(err),
+            Self::WorkflowDrift { .. } => ErrorMeta {
+                retryable: Some(false),
+                retry_at: None,
+                remediation: Some(JsonRemediation::preview_workflow_upgrade()),
+            },
+            Self::MissingAuthToken { .. }
+            | Self::OverwriteRefused { .. }
+            | Self::SymlinkRefused { .. }
+            | Self::UnmanagedWorkflow { .. }
+            | Self::UnsafeWorkflow { .. } => ErrorMeta::permanent(),
+            Self::InitIo { .. }
+            | Self::InitRollbackFailed { .. }
+            | Self::InitPartialFailure { .. } => ErrorMeta::unknown(),
+        };
+        JsonError::new(self.code(), self.exit_code(), self.to_string())
+            .with_retryable(meta.retryable)
+            .with_retry_at(meta.retry_at)
+            .with_remediation(meta.remediation)
+    }
+}
+
+struct ErrorMeta {
+    retryable: Option<bool>,
+    retry_at: Option<DateTime<Utc>>,
+    remediation: Option<JsonRemediation>,
+}
+
+impl ErrorMeta {
+    const fn permanent() -> Self {
+        Self {
+            retryable: Some(false),
+            retry_at: None,
+            remediation: None,
         }
+    }
+
+    const fn retryable_now() -> Self {
+        Self {
+            retryable: Some(true),
+            retry_at: None,
+            remediation: None,
+        }
+    }
+
+    const fn unknown() -> Self {
+        Self {
+            retryable: None,
+            retry_at: None,
+            remediation: None,
+        }
+    }
+}
+
+fn validation_error_meta(err: &ValidationError) -> ErrorMeta {
+    match err {
+        ValidationError::RemoteWriteRequiresCi { target } => match target {
+            RemoteWriteTarget::Dispatch { .. } => ErrorMeta {
+                retryable: Some(false),
+                retry_at: None,
+                remediation: Some(JsonRemediation::run_workflow_dispatch(
+                    "run this dispatch through GitHub Actions workflow_dispatch",
+                    target.workflow_command(),
+                )),
+            },
+            RemoteWriteTarget::Reconcile { pr, sha, .. } => {
+                let hint = match (pr, sha) {
+                    (Some(n), _) => format!(
+                        "run reconcile-all through GitHub Actions workflow_dispatch (note: reconciles all pending PRs, not only PR #{n})"
+                    ),
+                    (None, Some(s)) => format!(
+                        "run reconcile-all through GitHub Actions workflow_dispatch (note: reconciles all pending PRs, not only commit {})",
+                        s.short()
+                    ),
+                    (None, None) => {
+                        "run reconcile-all through GitHub Actions workflow_dispatch".to_owned()
+                    }
+                };
+                ErrorMeta {
+                    retryable: Some(false),
+                    retry_at: None,
+                    remediation: Some(JsonRemediation::run_workflow_dispatch(
+                        hint,
+                        target.workflow_command(),
+                    )),
+                }
+            }
+            RemoteWriteTarget::Reset { .. } => ErrorMeta::permanent(),
+        },
+        ValidationError::InvalidRepoSlug(_)
+        | ValidationError::InvalidSha(_)
+        | ValidationError::InvalidPrNumber(_)
+        | ValidationError::InvalidProviderName(_)
+        | ValidationError::InvalidBucketId(_)
+        | ValidationError::InvalidResetDay(_)
+        | ValidationError::UnsupportedSchemaVersion { .. }
+        | ValidationError::ZeroCap { .. }
+        | ValidationError::CapTooLarge { .. }
+        | ValidationError::InvalidCooldownRange { .. }
+        | ValidationError::InvalidTimeoutRange { .. }
+        | ValidationError::InvalidMaxStdinBytes { .. }
+        | ValidationError::EmptyArgv { .. }
+        | ValidationError::InvalidArgv { .. }
+        | ValidationError::ShellCommandForbidden { .. }
+        | ValidationError::InvalidEnvVarName { .. }
+        | ValidationError::ZeroRateLimitExitCode { .. }
+        | ValidationError::EmptyRateLimitPattern { .. }
+        | ValidationError::InvalidAgyBinary { .. }
+        | ValidationError::InvalidAgyModel { .. }
+        | ValidationError::InvalidAgyPrompt { .. }
+        | ValidationError::InvalidAgyAllowPermission { .. }
+        | ValidationError::UninferredAgyQuotaGroup { .. }
+        | ValidationError::InvalidMinRemainingFraction { .. }
+        | ValidationError::InvalidStateFilePath
+        | ValidationError::UnknownProfile { .. }
+        | ValidationError::DuplicateProfileInOrder { .. }
+        | ValidationError::IncompatibleBucketQuota { .. }
+        | ValidationError::UnsupportedBackendForCommand { .. }
+        | ValidationError::RunDisallowedInCi
+        | ValidationError::InvalidVariableName
+        | ValidationError::InvalidGithubApiBaseUrl { .. }
+        | ValidationError::InvalidGithubApiVersion
+        | ValidationError::InvalidMaxGithubPages { .. }
+        | ValidationError::InvalidClientTimeout { .. }
+        | ValidationError::EmptyPathFlag { .. }
+        | ValidationError::InvalidStateFileFlag
+        | ValidationError::UnresolvableUserConfigPath
+        | ValidationError::UnresolvableStateFilePath
+        | ValidationError::UnresolvableBaseRef
+        | ValidationError::InvalidBaseRef
+        | ValidationError::InvalidInstructionsPath { .. }
+        | ValidationError::NoCodeRabbitCliProfile
+        | ValidationError::NoInstructionsCapableProfile
+        | ValidationError::CodeRabbitProfileConfigConflict { .. }
+        | ValidationError::GreptileProfileInstructionsConflict { .. }
+        | ValidationError::CubicProfilePromptConflict { .. }
+        | ValidationError::UnknownProfileFilter { .. }
+        | ValidationError::ConflictingProfileFilter { .. }
+        | ValidationError::EmptyFilteredProfiles
+        | ValidationError::ConflictingVerbosityFlags
+        | ValidationError::DuplicateProviderName { .. }
+        | ValidationError::ProviderAdapterMismatch { .. }
+        | ValidationError::LocalProviderNotAllowedInPrEngine { .. }
+        | ValidationError::InvalidProviderField { .. }
+        | ValidationError::InvalidTimeoutBreakerThreshold { .. }
+        | ValidationError::InvalidStateMaxBytes { .. }
+        | ValidationError::InvalidReserveHeadroomBytes { .. }
+        | ValidationError::NoProvidersConfigured
+        | ValidationError::StoreRepositoryMismatch { .. }
+        | ValidationError::InvalidStateRetention { .. }
+        | ValidationError::UntrustedApiOrigin { .. }
+        | ValidationError::UntrustedApiKeyEnv { .. }
+        | ValidationError::ForbiddenRemoteApiKeyEnv { .. }
+        | ValidationError::InitConfigWithNoWorkflow
+        | ValidationError::InitConfigConflictsWithWorkflow
+        | ValidationError::ConfigConflictsWithSyncTarget
+        | ValidationError::InvalidActionRepo
+        | ValidationError::InvalidActionRef
+        | ValidationError::ToneInstructionsTooLong { .. }
+        | ValidationError::UnsupportedCodeRabbitSchemaVersion { .. }
+        | ValidationError::InvalidReviewRuleId { .. }
+        | ValidationError::DuplicateReviewRuleId { .. }
+        | ValidationError::InvalidOverride { .. } => ErrorMeta::permanent(),
+    }
+}
+
+fn config_error_meta(err: &ConfigError) -> ErrorMeta {
+    match err {
+        ConfigError::Validation(v) => validation_error_meta(v),
+        ConfigError::NotFound { .. }
+        | ConfigError::SymlinkRefused { .. }
+        | ConfigError::TomlParse { .. } => ErrorMeta::permanent(),
+        ConfigError::Io { .. } => ErrorMeta::unknown(),
+    }
+}
+
+fn github_error_meta(err: &GitHubError) -> ErrorMeta {
+    match err {
+        GitHubError::RateLimited { reset_at } => {
+            let retry_at = reset_at.map(truncate_seconds);
+            ErrorMeta {
+                retryable: Some(true),
+                retry_at,
+                remediation: Some(JsonRemediation::wait_until_retry_api(retry_at)),
+            }
+        }
+        GitHubError::Transport {
+            reason, is_timeout, ..
+        } => {
+            // Deterministic request-builder, URL/path, header, size-limit, and
+            // response-contract mismatches are not transient network failures.
+            let non_retryable_reason = matches!(
+                *reason,
+                "failed to build HTTP request"
+                    | "invalid GitHub API base URL path"
+                    | "exceeded maximum same-host redirect hops"
+                    | "GitHub API pull request number did not match request"
+                    | "GitHub API Actions variable name did not match request"
+                    | "non-ASCII GitHub pagination Link header"
+                    | "malformed GitHub pagination Link header"
+                    | "malformed URL in GitHub pagination Link header"
+                    | "GitHub API response body exceeded size limit"
+                    | "failed to decode HTTP response body"
+                    | "failed to decode GitHub API JSON response"
+                    | "invalid commit SHA in GitHub API response"
+            );
+            if non_retryable_reason && !is_timeout {
+                ErrorMeta::permanent()
+            } else {
+                ErrorMeta::retryable_now()
+            }
+        }
+        GitHubError::HttpStatus { status } if *status >= 500 || *status == 429 => {
+            ErrorMeta::retryable_now()
+        }
+        GitHubError::HttpStatus { .. }
+        | GitHubError::Unauthorized
+        | GitHubError::Forbidden { .. }
+        | GitHubError::NotFound
+        | GitHubError::CrossHostRedirect => ErrorMeta::permanent(),
+    }
+}
+
+fn state_error_meta(err: &StateError, repo: Option<&RepoSlug>) -> ErrorMeta {
+    match err {
+        StateError::Conflict => ErrorMeta::retryable_now(),
+        StateError::BudgetExceeded { .. } => ErrorMeta {
+            retryable: Some(false),
+            retry_at: None,
+            remediation: repo.map(JsonRemediation::check_status),
+        },
+        StateError::SymlinkRefused { .. }
+        | StateError::Serialize { .. }
+        | StateError::UnsupportedSchemaVersion(_)
+        | StateError::RepositoryMismatch { .. } => ErrorMeta::permanent(),
+        StateError::Io { .. } | StateError::Lock { .. } | StateError::BlockingTask { .. } => {
+            ErrorMeta::unknown()
+        }
+        StateError::GitHub(g) => github_error_meta(g),
+    }
+}
+
+fn sync_error_meta(err: &SyncError) -> ErrorMeta {
+    match err {
+        SyncError::Validation(v) => validation_error_meta(v),
+        SyncError::DriftDetected { .. } => ErrorMeta {
+            retryable: Some(false),
+            retry_at: None,
+            remediation: Some(JsonRemediation::preview_sync()),
+        },
+        SyncError::OverwriteRefused { .. }
+        | SyncError::SymlinkRefused { .. }
+        | SyncError::Render { .. }
+        | SyncError::Lockfile { .. } => ErrorMeta::permanent(),
+        SyncError::Io { .. } => ErrorMeta::unknown(),
+    }
+}
+
+fn engine_error_meta(err: &EngineError, repo: Option<&RepoSlug>) -> ErrorMeta {
+    match err {
+        EngineError::Config(c) => config_error_meta(c),
+        EngineError::State(s) => state_error_meta(s, repo),
+        EngineError::GitHub(g) => github_error_meta(g),
+        EngineError::AllExhausted | EngineError::AllProvidersFailed => ErrorMeta::retryable_now(),
+        EngineError::AuthFailed | EngineError::AttemptLimitExceeded { .. } => {
+            ErrorMeta::permanent()
+        }
+    }
+}
+
+fn command_repo(command: &Commands) -> Option<&RepoSlug> {
+    match command {
+        Commands::Status(args) => args.repo.as_ref(),
+        Commands::Reset(args) => args.repo.as_ref(),
+        Commands::Dispatch(args) => Some(&args.repo),
+        Commands::Reconcile(args) => Some(&args.repo),
+        Commands::Doctor(args) => args.repo.as_ref(),
+        Commands::Run(_) | Commands::Init(_) | Commands::Sync(_) => None,
     }
 }
 
@@ -623,10 +909,10 @@ impl CommandExecution {
             CommandReport::Dispatch {
                 report,
                 fail_on_exhausted,
-            } => dispatch_report_error(report, *fail_on_exhausted)
+            } => dispatch_report_error(report, *fail_on_exhausted, None)
                 .map_or(exit_code::SUCCESS, |err| err.exit_code),
             CommandReport::ReconcileBatch(report) => {
-                reconcile_batch_error(report).map_or(exit_code::SUCCESS, |err| err.exit_code)
+                reconcile_batch_error(report, None).map_or(exit_code::SUCCESS, |err| err.exit_code)
             }
             CommandReport::Doctor(report) => {
                 doctor_report_error(report).map_or(exit_code::SUCCESS, |err| err.exit_code)
@@ -659,7 +945,14 @@ pub fn render_outcome<WO: Write, WE: Write>(
             if cli.json {
                 match exec.report {
                     CommandReport::Run(report) => {
-                        let json_err = run_report_error(&report);
+                        let mut json_err = run_report_error(&report);
+                        if let Some(err) = json_err.as_mut() {
+                            err.omit_remediation_command_if_custom_context(
+                                cli.config.is_some(),
+                                cli.user_config.is_some(),
+                                cli.state_file.is_some(),
+                            );
+                        }
                         let envelope = JsonEnvelope::with_data(
                             exec.command,
                             timestamp,
@@ -713,7 +1006,18 @@ pub fn render_outcome<WO: Write, WE: Write>(
                         report,
                         fail_on_exhausted,
                     } => {
-                        let json_err = dispatch_report_error(&report, fail_on_exhausted);
+                        let mut json_err = dispatch_report_error(
+                            &report,
+                            fail_on_exhausted,
+                            command_repo(&cli.command),
+                        );
+                        if let Some(err) = json_err.as_mut() {
+                            err.omit_remediation_command_if_custom_context(
+                                cli.config.is_some(),
+                                cli.user_config.is_some(),
+                                cli.state_file.is_some(),
+                            );
+                        }
                         let envelope = JsonEnvelope::with_data(
                             exec.command,
                             timestamp,
@@ -734,7 +1038,15 @@ pub fn render_outcome<WO: Write, WE: Write>(
                         write_json_envelope(out, &envelope)?;
                     }
                     CommandReport::ReconcileBatch(report) => {
-                        let json_err = reconcile_batch_error(&report);
+                        let mut json_err =
+                            reconcile_batch_error(&report, command_repo(&cli.command));
+                        if let Some(err) = json_err.as_mut() {
+                            err.omit_remediation_command_if_custom_context(
+                                cli.config.is_some(),
+                                cli.user_config.is_some(),
+                                cli.state_file.is_some(),
+                            );
+                        }
                         let envelope = JsonEnvelope::with_data(
                             exec.command,
                             timestamp,
@@ -858,12 +1170,14 @@ pub fn render_outcome<WO: Write, WE: Write>(
         Err(cli_err) => {
             let code = cli_err.exit_code();
             if cli.json {
-                let envelope = JsonEnvelope::error(
-                    cli.command.name(),
-                    timestamp,
-                    Vec::new(),
-                    cli_err.to_json_error(),
+                let mut json_err = cli_err.to_json_error_with_repo(command_repo(&cli.command));
+                json_err.omit_remediation_command_if_custom_context(
+                    cli.config.is_some(),
+                    cli.user_config.is_some(),
+                    cli.state_file.is_some(),
                 );
+                let envelope =
+                    JsonEnvelope::error(cli.command.name(), timestamp, Vec::new(), json_err);
                 write_json_envelope(out, &envelope)?;
             } else {
                 write_human_error(err, &cli_err.to_string(), &[], cli.quiet)?;
@@ -3979,6 +4293,296 @@ mod tests {
                 assert!(!report.state_exists);
             }
             other => panic!("expected Status report, got {other:?}"),
+        }
+    }
+
+    fn assert_safe_remediation_command(err: &JsonError) {
+        let Some(cmd) = err.remediation.as_ref().and_then(|r| r.command.as_deref()) else {
+            return;
+        };
+        for forbidden in ["reset", "--force", "--prune", "--backup"] {
+            assert!(
+                !cmd.contains(forbidden),
+                "forbidden token `{forbidden}` in remediation command `{cmd}` for error `{}`",
+                err.code
+            );
+        }
+        if cmd.contains("--upgrade-workflow") {
+            assert!(
+                cmd.contains("--dry-run"),
+                "`--upgrade-workflow` must include `--dry-run`: `{cmd}`"
+            );
+        }
+        if cmd.contains("secondchair sync") {
+            assert!(
+                cmd.contains("--dry-run") || cmd.contains("--check"),
+                "`secondchair sync` remediation must be read-only: `{cmd}`"
+            );
+        }
+        assert!(
+            !cmd.contains("doctor") || err.code != "doctor_failed",
+            "doctor_failed must never emit doctor self-loop: `{cmd}`"
+        );
+    }
+
+    #[test]
+    fn cli_error_to_json_error_delegates_metadata_and_enforces_safety_and_redaction() {
+        use chrono::TimeZone;
+
+        use crate::cli::output::RemediationAction;
+
+        let repo = RepoSlug::try_from("acme/repo").unwrap();
+        let pr = PrNumber::try_from(42u64).unwrap();
+        let reset_ts = Utc.with_ymd_and_hms(2026, 12, 18, 13, 0, 0).unwrap();
+        let sentinel = "sk-secret-sentinel-json-meta-999";
+
+        // GitHub RateLimited via StateError and EngineError.
+        let rl_state = CliError::State(StateError::GitHub(GitHubError::RateLimited {
+            reset_at: Some(reset_ts + chrono::TimeDelta::milliseconds(400)),
+        }))
+        .to_json_error();
+        assert_eq!(rl_state.retryable, Some(true));
+        assert_eq!(rl_state.retry_at, Some(reset_ts));
+        assert_eq!(
+            rl_state.remediation.as_ref().map(|r| r.action),
+            Some(RemediationAction::WaitUntilRetry)
+        );
+        assert!(rl_state.remediation.as_ref().unwrap().command.is_none());
+
+        let rl_engine = CliError::Engine(EngineError::GitHub(GitHubError::RateLimited {
+            reset_at: Some(reset_ts),
+        }))
+        .to_json_error();
+        assert_eq!(rl_engine.retryable, Some(true));
+        assert_eq!(rl_engine.retry_at, Some(reset_ts));
+
+        // HTTP status & transport classifications.
+        for (gh, expected) in [
+            (GitHubError::HttpStatus { status: 503 }, Some(true)),
+            (GitHubError::HttpStatus { status: 429 }, Some(true)),
+            (
+                GitHubError::Transport {
+                    reason: "request timed out",
+                    is_connect: false,
+                    is_timeout: true,
+                },
+                Some(true),
+            ),
+            (
+                GitHubError::Transport {
+                    reason: "failed to build HTTP request",
+                    is_connect: true,
+                    is_timeout: false,
+                },
+                Some(false),
+            ),
+            (
+                GitHubError::Transport {
+                    reason: "GitHub API response body exceeded size limit",
+                    is_connect: false,
+                    is_timeout: false,
+                },
+                Some(false),
+            ),
+            (GitHubError::Unauthorized, Some(false)),
+            (
+                GitHubError::Forbidden {
+                    hint: "missing permission",
+                },
+                Some(false),
+            ),
+            (GitHubError::NotFound, Some(false)),
+            (GitHubError::HttpStatus { status: 422 }, Some(false)),
+            (GitHubError::CrossHostRedirect, Some(false)),
+        ] {
+            let je = CliError::Engine(EngineError::GitHub(gh)).to_json_error();
+            assert_eq!(je.retryable, expected);
+            assert_safe_remediation_command(&je);
+        }
+
+        // RemoteWriteRequiresCi: dispatch/reconcile emit workflow_command; reset omits remediation.
+        let dispatch_ci = CliError::Validation(ValidationError::RemoteWriteRequiresCi {
+            target: RemoteWriteTarget::Dispatch {
+                repo: repo.clone(),
+                pr,
+            },
+        })
+        .to_json_error();
+        assert_eq!(dispatch_ci.retryable, Some(false));
+        assert_eq!(
+            dispatch_ci
+                .remediation
+                .as_ref()
+                .and_then(|r| r.command.as_deref()),
+            Some("gh workflow run secondchair.yml -R acme/repo -f mode=dispatch -f pr=42")
+        );
+        assert_safe_remediation_command(&dispatch_ci);
+
+        let reconcile_ci = CliError::Validation(ValidationError::RemoteWriteRequiresCi {
+            target: RemoteWriteTarget::Reconcile {
+                repo: repo.clone(),
+                pr: Some(pr),
+                sha: None,
+            },
+        })
+        .to_json_error();
+        assert_eq!(
+            reconcile_ci
+                .remediation
+                .as_ref()
+                .and_then(|r| r.command.as_deref()),
+            Some("gh workflow run secondchair.yml -R acme/repo -f mode=reconcile-all")
+        );
+        assert!(
+            reconcile_ci
+                .remediation
+                .as_ref()
+                .unwrap()
+                .hint
+                .contains("all pending PRs, not only PR #42")
+        );
+        assert_safe_remediation_command(&reconcile_ci);
+
+        let reset_ci = CliError::Validation(ValidationError::RemoteWriteRequiresCi {
+            target: RemoteWriteTarget::Reset {
+                repo: repo.clone(),
+                provider: Some(ProviderName::try_from("coderabbit").unwrap()),
+                clear_pending: true,
+            },
+        })
+        .to_json_error();
+        assert_eq!(reset_ci.retryable, Some(false));
+        assert!(reset_ci.remediation.is_none());
+
+        // WorkflowDrift & SyncError::DriftDetected emit read-only preview commands.
+        let wf_drift = CliError::WorkflowDrift {
+            path: PathBuf::from(".github/workflows/secondchair.yml"),
+            reason: "outdated template",
+        }
+        .to_json_error();
+        assert_eq!(wf_drift.retryable, Some(false));
+        assert_eq!(
+            wf_drift
+                .remediation
+                .as_ref()
+                .and_then(|r| r.command.as_deref()),
+            Some("secondchair init --upgrade-workflow --dry-run --json")
+        );
+        assert_safe_remediation_command(&wf_drift);
+
+        let sync_drift = CliError::Sync(SyncError::DriftDetected {
+            paths: vec![PathBuf::from(".coderabbit.yaml")],
+        })
+        .to_json_error();
+        assert_eq!(sync_drift.retryable, Some(false));
+        assert_eq!(
+            sync_drift
+                .remediation
+                .as_ref()
+                .and_then(|r| r.command.as_deref()),
+            Some("secondchair sync --dry-run --json")
+        );
+        assert_safe_remediation_command(&sync_drift);
+
+        // StateError variants.
+        let conflict = CliError::State(StateError::Conflict).to_json_error();
+        assert_eq!(conflict.retryable, Some(true));
+        let budget = CliError::State(StateError::BudgetExceeded {
+            bytes: 45_000,
+            max_bytes: 44_000,
+        })
+        .to_json_error_with_repo(Some(&repo));
+        assert_eq!(budget.retryable, Some(false));
+        assert_eq!(
+            budget
+                .remediation
+                .as_ref()
+                .and_then(|r| r.command.as_deref()),
+            Some("secondchair status --repo acme/repo --json")
+        );
+        assert_safe_remediation_command(&budget);
+        assert!(
+            CliError::State(StateError::BudgetExceeded {
+                bytes: 45_000,
+                max_bytes: 44_000,
+            })
+            .to_json_error()
+            .remediation
+            .is_none()
+        );
+        let serialize = CliError::State(StateError::Serialize {
+            path: None,
+            line: None,
+            column: None,
+            message: "invalid JSON syntax",
+        })
+        .to_json_error();
+        assert_eq!(serialize.retryable, Some(false));
+
+        // Safety sweep & redaction across representative remaining variants.
+        let sweep = [
+            CliError::Validation(ValidationError::InvalidEnvVarName {
+                field: "profiles.claude.api_key_env".to_owned(),
+            }),
+            CliError::Validation(ValidationError::UnknownProfileFilter {
+                flag: "--profile",
+                profile: ProviderName::try_from("missing").unwrap(),
+            }),
+            CliError::Validation(ValidationError::ConflictingProfileFilter {
+                profile: ProviderName::try_from("claude").unwrap(),
+            }),
+            CliError::Validation(ValidationError::EmptyFilteredProfiles),
+            CliError::Config(ConfigError::NotFound {
+                path: PathBuf::from(format!("/tmp/{sentinel}")),
+            }),
+            CliError::Config(ConfigError::Io {
+                path: PathBuf::from(format!("https://example.invalid/{sentinel}")),
+                source: io::Error::other("io"),
+            }),
+            CliError::Engine(EngineError::AllExhausted),
+            CliError::Engine(EngineError::AllProvidersFailed),
+            CliError::Engine(EngineError::AuthFailed),
+            CliError::Engine(EngineError::AttemptLimitExceeded {
+                pr_number: pr,
+                attempt: 10,
+                max: 9,
+            }),
+            CliError::Sync(SyncError::OverwriteRefused {
+                path: PathBuf::from(".coderabbit.yaml"),
+            }),
+            CliError::Sync(SyncError::Io {
+                path: PathBuf::from(".coderabbit.yaml"),
+                source: io::Error::other("io"),
+            }),
+            CliError::MissingAuthToken {
+                env_var: "GITHUB_TOKEN",
+            },
+            CliError::UnmanagedWorkflow {
+                path: PathBuf::from(".github/workflows/secondchair.yml"),
+                reason: "custom job",
+            },
+            CliError::UnsafeWorkflow {
+                path: PathBuf::from(".github/workflows/secondchair.yml"),
+                message: format!("https://evil.example/{sentinel}"),
+            },
+            CliError::InitIo {
+                path: PathBuf::from(".secondchair.toml"),
+                source: io::Error::other("io"),
+            },
+        ];
+        for err in &sweep {
+            let je = err.to_json_error_with_repo(Some(&repo));
+            assert_safe_remediation_command(&je);
+            if let Some(rem) = &je.remediation {
+                let hay = format!("{} {:?}", rem.hint, rem.command);
+                assert!(!hay.contains(sentinel), "secret leaked in {hay}");
+                assert!(!hay.contains("https://"), "URL leaked in {hay}");
+                assert!(!hay.contains("api_key_env"), "api_key_env leaked in {hay}");
+                assert!(
+                    !hay.contains("env_passthrough"),
+                    "env_passthrough leaked in {hay}"
+                );
+            }
         }
     }
 }

@@ -380,6 +380,9 @@ async fn user_config_permissions_dotfile_symlink_and_state_symlink_refusal() {
     let json = parse_json_stdout(&stdout);
     assert_eq!(json["ok"], false);
     assert_eq!(json["error"]["code"], "doctor_failed");
+    assert_eq!(json["error"]["retryable"], false);
+    assert!(json["error"].get("retry_at").is_none());
+    assert!(json["error"].get("remediation").is_none());
     assert_eq!(
         json["data"]["local"]["local_state"]["symlink_refused"],
         true
@@ -571,6 +574,9 @@ async fn corrupt_local_state_and_repo_config_reported_clearly_with_zero_writes()
     let json = parse_json_stdout(&stdout);
     assert_eq!(json["ok"], false);
     assert_eq!(json["error"]["code"], "doctor_failed");
+    assert_eq!(json["error"]["retryable"], false);
+    assert!(json["error"].get("retry_at").is_none());
+    assert!(json["error"].get("remediation").is_none());
     assert_eq!(json["data"]["local"]["local_state"]["valid"], false);
     assert_eq!(json["data"]["repo"]["config_exists"], true);
     assert_eq!(json["data"]["repo"]["config_valid"], false);
