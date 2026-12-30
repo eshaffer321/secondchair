@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
+use serde::Serialize;
 
 use crate::error::StateError;
 use crate::pr::state::{AttemptLedgerEntry, PrState, ledger_key};
@@ -34,6 +35,14 @@ pub const MAX_MAX_BYTES: usize = 48_000;
 /// Default headroom reserved when persisting a new `Submitting` receipt so
 /// subsequent settlement writes cannot overflow `max_bytes`.
 pub const DEFAULT_RESERVE_HEADROOM_BYTES: usize = 2_048;
+
+/// Early budget-warning threshold in integer basis points (`80.00%` of
+/// `submitting_limit_bytes`).
+pub const BUDGET_WARN_BPS: u32 = 8_000;
+
+/// Critical budget-warning threshold in integer basis points (`95.00%` of
+/// `submitting_limit_bytes`).
+pub const BUDGET_CRITICAL_BPS: u32 = 9_500;
 
 /// Default retention horizon for unreferenced `attempt_ledger` entries.
 pub const DEFAULT_LEDGER_TTL_DAYS: u32 = 30;
@@ -629,10 +638,403 @@ fn prune_watermarks_for_keys(state: &mut PrState, keys: &[String], report: &mut 
     }
 }
 
+/// Severity tier for remote `PrState` byte-budget warnings against
+/// `submitting_limit_bytes = max_bytes.saturating_sub(reserve_headroom_bytes)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetWarningLevel {
+    /// Below `80.00%` of `submitting_limit_bytes` (or state not yet created).
+    None,
+    /// At or above `80.00%` and below `95.00%` of `submitting_limit_bytes`.
+    Warning,
+    /// At or above `95.00%` of `submitting_limit_bytes` (including `> 100%`).
+    Critical,
+}
+
+/// Highest step of the 4-step [`PrState`] compaction ladder triggered by a
+/// read-only dry-run under [`CompactionMode::ReserveSubmitting`] (`03 §4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionTier {
+    /// No compaction work needed; state already fits within `submitting_limit_bytes`.
+    None,
+    /// Step 1 (and routine TTL/cap maintenance): expired timestamps/breakers/watermarks,
+    /// rolled monthly windows, idle orphan providers, or routine ledger TTL/cap expiry
+    /// without byte-budget pressure.
+    RoutinePrune,
+    /// Step 2 (byte pressure): trims disposable `> 1h` timestamps to fit within
+    /// `submitting_limit_bytes` while preserving non-expired ledger entries.
+    TrimTimestamps,
+    /// Step 3 (byte pressure): evicts unreferenced `attempt_ledger` entries to fit
+    /// within `submitting_limit_bytes`.
+    EvictLedger,
+    /// Step 4 (hard fail): state exceeds `submitting_limit_bytes` even after full
+    /// compaction and would return [`StateError::BudgetExceeded`] on next `Submitting`.
+    BudgetExceeded,
+}
+
+impl CompactionTier {
+    /// Returns the canonical snake_case label for this compaction tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::RoutinePrune => "routine_prune",
+            Self::TrimTimestamps => "trim_timestamps",
+            Self::EvictLedger => "evict_ledger",
+            Self::BudgetExceeded => "budget_exceeded",
+        }
+    }
+}
+
+/// Outcome of a read-only [`dry_run_compaction_tier`] evaluation on a cloned [`PrState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionDryRun {
+    pub tier: CompactionTier,
+    pub compacted_bytes: Option<usize>,
+}
+
+/// Computes `used_bytes / limit_bytes` in integer basis points (`10_000` = `100.00%`)
+/// using exact `u128` arithmetic (no floating point, preserving `Eq`).
+///
+/// Returns `0` when `used_bytes == 0`, and `u32::MAX` when `used_bytes > 0`
+/// and `limit_bytes == 0`.
+#[must_use]
+pub fn usage_basis_points(used_bytes: usize, limit_bytes: usize) -> u32 {
+    if used_bytes == 0 {
+        return 0;
+    }
+    if limit_bytes == 0 {
+        return u32::MAX;
+    }
+    let bps = (used_bytes as u128).saturating_mul(10_000) / (limit_bytes as u128);
+    u32::try_from(bps.min(u128::from(u32::MAX))).unwrap_or(u32::MAX)
+}
+
+/// Classifies remote state byte utilization against
+/// `submitting_limit_bytes = max_bytes.saturating_sub(reserve_headroom_bytes)`.
+#[must_use]
+pub fn classify_budget_warning(
+    state_exists: bool,
+    state_bytes: usize,
+    max_bytes: usize,
+    reserve_headroom_bytes: usize,
+) -> BudgetWarningLevel {
+    if !state_exists || state_bytes == 0 {
+        return BudgetWarningLevel::None;
+    }
+    let submitting_limit = max_bytes.saturating_sub(reserve_headroom_bytes);
+    if submitting_limit == 0 {
+        return BudgetWarningLevel::Critical;
+    }
+    let bps = usage_basis_points(state_bytes, submitting_limit);
+    if bps >= BUDGET_CRITICAL_BPS {
+        BudgetWarningLevel::Critical
+    } else if bps >= BUDGET_WARN_BPS {
+        BudgetWarningLevel::Warning
+    } else {
+        BudgetWarningLevel::None
+    }
+}
+
+/// Shared budget-warning formatter used by `status --repo`, `dispatch`, and
+/// `reconcile` (`>= 80%` and `>= 95%` of `max_bytes - reserve_headroom_bytes`).
+///
+/// Never embeds raw PR author logins or secrets.
+#[must_use]
+pub fn state_budget_warning(
+    variable_name: &str,
+    state_exists: bool,
+    state_bytes: usize,
+    max_bytes: usize,
+    reserve_headroom_bytes: usize,
+) -> Option<String> {
+    let level =
+        classify_budget_warning(state_exists, state_bytes, max_bytes, reserve_headroom_bytes);
+    if level == BudgetWarningLevel::None {
+        return None;
+    }
+    let submitting_limit = max_bytes.saturating_sub(reserve_headroom_bytes);
+    if submitting_limit == 0 {
+        return Some(format!(
+            "remote state `{variable_name}` ({state_bytes} B) exceeds the 0-byte Submitting limit (max_bytes={max_bytes}, reserve={reserve_headroom_bytes} B) — approaching BudgetExceeded; consider lowering `state.ledger_ttl_days` or `state.max_ledger_entries`"
+        ));
+    }
+    let bps = usage_basis_points(state_bytes, submitting_limit);
+    let pct_whole = bps / 100;
+    let pct_frac = bps % 100;
+    match level {
+        BudgetWarningLevel::None => None,
+        BudgetWarningLevel::Warning => Some(format!(
+            "remote state `{variable_name}` is at {pct_whole}.{pct_frac:02}% of the {submitting_limit}-byte Submitting limit ({state_bytes}/{submitting_limit} B; max_bytes={max_bytes}, reserve={reserve_headroom_bytes} B); compaction will trim old timestamps and ledger entries as needed"
+        )),
+        BudgetWarningLevel::Critical => Some(format!(
+            "remote state `{variable_name}` is at {pct_whole}.{pct_frac:02}% of the {submitting_limit}-byte Submitting limit ({state_bytes}/{submitting_limit} B; max_bytes={max_bytes}, reserve={reserve_headroom_bytes} B) — approaching BudgetExceeded; consider lowering `state.ledger_ttl_days` or `state.max_ledger_entries`"
+        )),
+    }
+}
+
+/// Evaluates [`CompactionTier`] without mutating `state` by running
+/// [`compact_pr_state`] on a read-only clone in
+/// [`CompactionMode::ReserveSubmitting`].
+#[must_use]
+pub fn dry_run_compaction_tier(
+    state: &PrState,
+    configured_providers: &BTreeMap<ProviderName, QuotaLimits>,
+    config: &CompactionConfig,
+    now: DateTime<Utc>,
+) -> CompactionDryRun {
+    let mut preview = state.clone();
+    match compact_pr_state(
+        &mut preview,
+        configured_providers,
+        config,
+        CompactionMode::ReserveSubmitting,
+        now,
+    ) {
+        Ok(report) => {
+            let tier = if report.dropped_ledger_budget > 0 {
+                CompactionTier::EvictLedger
+            } else if report.trimmed_timestamps_over_1h > 0 {
+                CompactionTier::TrimTimestamps
+            } else if report.pruned_timestamps_7d > 0
+                || report.cleared_cooldowns > 0
+                || report.cleared_exhausted > 0
+                || report.cleared_author_cooldowns > 0
+                || report.pruned_cleared_watermarks > 0
+                || report.rolled_monthly_windows > 0
+                || report.dropped_orphan_providers > 0
+                || report.dropped_ledger_ttl > 0
+                || report.dropped_ledger_cap > 0
+            {
+                CompactionTier::RoutinePrune
+            } else {
+                CompactionTier::None
+            };
+            CompactionDryRun {
+                tier,
+                compacted_bytes: Some(report.serialized_bytes),
+            }
+        }
+        Err(StateError::BudgetExceeded { .. }) => CompactionDryRun {
+            tier: CompactionTier::BudgetExceeded,
+            compacted_bytes: None,
+        },
+        Err(_) => CompactionDryRun {
+            tier: CompactionTier::None,
+            compacted_bytes: None,
+        },
+    }
+}
+
 fn encoded_len(state: &PrState) -> Result<usize, StateError> {
     state.to_json_bytes().map(|bytes| bytes.len())
 }
 
 fn json_encoded_len<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone as _;
+
+    use super::*;
+    use crate::pr::state::{
+        AttemptLedgerEntry, PendingReceipt, PrProviderState, format_attempt_id,
+    };
+    use crate::types::{AttemptStatus, ProviderKind, TriggerMode};
+
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, m, d, h, min, s).unwrap()
+    }
+
+    fn sha_n(n: usize) -> CommitSha {
+        format!("{n:040x}").parse().unwrap()
+    }
+
+    #[test]
+    fn budget_warning_thresholds_match_exact_80_and_95_percent_of_41952() {
+        let max_bytes = DEFAULT_MAX_BYTES;
+        let reserve = DEFAULT_RESERVE_HEADROOM_BYTES;
+        let limit = max_bytes - reserve;
+        assert_eq!(limit, 41_952);
+
+        // Missing state never warns.
+        assert_eq!(
+            classify_budget_warning(false, 41_952, max_bytes, reserve),
+            BudgetWarningLevel::None
+        );
+        assert!(
+            state_budget_warning("SECONDCHAIR_STATE", false, 41_952, max_bytes, reserve).is_none()
+        );
+
+        // 79.99% (33,561 B) -> None; 80.00% (33,562 B) -> Warning.
+        assert_eq!(usage_basis_points(33_561, limit), 7_999);
+        assert_eq!(
+            classify_budget_warning(true, 33_561, max_bytes, reserve),
+            BudgetWarningLevel::None
+        );
+        assert!(
+            state_budget_warning("SECONDCHAIR_STATE", true, 33_561, max_bytes, reserve).is_none()
+        );
+
+        assert_eq!(usage_basis_points(33_562, limit), 8_000);
+        assert_eq!(
+            classify_budget_warning(true, 33_562, max_bytes, reserve),
+            BudgetWarningLevel::Warning
+        );
+        let warn_msg =
+            state_budget_warning("SECONDCHAIR_STATE", true, 33_562, max_bytes, reserve).unwrap();
+        assert!(warn_msg.contains("80.00%"));
+        assert!(warn_msg.contains("33562/41952 B"));
+
+        // 94.99% (39,854 B) -> Warning; 95.00% (39,855 B) -> Critical.
+        assert_eq!(usage_basis_points(39_854, limit), 9_499);
+        assert_eq!(
+            classify_budget_warning(true, 39_854, max_bytes, reserve),
+            BudgetWarningLevel::Warning
+        );
+        assert_eq!(usage_basis_points(39_855, limit), 9_500);
+        assert_eq!(
+            classify_budget_warning(true, 39_855, max_bytes, reserve),
+            BudgetWarningLevel::Critical
+        );
+        let crit_msg =
+            state_budget_warning("SECONDCHAIR_STATE", true, 39_855, max_bytes, reserve).unwrap();
+        assert!(crit_msg.contains("95.00%"));
+        assert!(crit_msg.contains("BudgetExceeded"));
+
+        // M0.6 raw 43,562 B (> 100% of submitting limit) -> Critical (103.83%).
+        assert_eq!(usage_basis_points(43_562, limit), 10_383);
+        let m06_msg =
+            state_budget_warning("SECONDCHAIR_STATE", true, 43_562, max_bytes, reserve).unwrap();
+        assert!(m06_msg.contains("103.83%"));
+
+        // Degenerate zero submitting limit with non-zero bytes fails closed cleanly.
+        assert_eq!(
+            classify_budget_warning(true, 100, 1_000, 1_000),
+            BudgetWarningLevel::Critical
+        );
+        let zero_msg = state_budget_warning("SECONDCHAIR_STATE", true, 100, 1_000, 1_000).unwrap();
+        assert!(zero_msg.contains("0-byte Submitting limit"));
+    }
+
+    #[test]
+    fn dry_run_compaction_tier_covers_all_five_tiers_without_mutating_source() {
+        let now = utc(2026, 12, 17, 12, 0, 0);
+        let cr = ProviderName::try_from("coderabbit").unwrap();
+        let cfg_map = BTreeMap::from([(cr.clone(), QuotaLimits::default())]);
+        let small_cfg = CompactionConfig {
+            max_bytes: 1_500,
+            reserve_headroom_bytes: 200,
+            ledger_ttl_days: 30,
+            max_ledger_entries: 200,
+        };
+
+        // 1. Clean state -> None.
+        let clean = PrState::empty_for_repo(1, now);
+        let res = dry_run_compaction_tier(&clean, &cfg_map, &small_cfg, now);
+        assert_eq!(res.tier, CompactionTier::None);
+        assert_eq!(
+            res.compacted_bytes,
+            Some(clean.to_json_bytes().unwrap().len())
+        );
+
+        // 2. Expired timestamp (> 7d) with plenty of headroom -> RoutinePrune.
+        let mut routine = PrState::empty_for_repo(1, now);
+        routine.providers.insert(
+            cr.clone(),
+            PrProviderState {
+                dispatch_timestamps: vec![now - TimeDelta::days(8)],
+                ..PrProviderState::default()
+            },
+        );
+        let routine_before = routine.to_json_bytes().unwrap();
+        let res = dry_run_compaction_tier(&routine, &cfg_map, &small_cfg, now);
+        assert_eq!(res.tier, CompactionTier::RoutinePrune);
+        assert_eq!(routine.to_json_bytes().unwrap(), routine_before);
+
+        // 3. Over submitting limit (1,300 B) due to > 1h uncapped timestamps -> TrimTimestamps.
+        let mut trim = PrState::empty_for_repo(1, now);
+        let mut p = PrProviderState::default();
+        for i in 0..60i64 {
+            p.dispatch_timestamps
+                .push(now - TimeDelta::hours(2) - TimeDelta::seconds(i));
+        }
+        trim.providers.insert(cr.clone(), p);
+        let trim_before = trim.to_json_bytes().unwrap();
+        assert!(trim_before.len() > small_cfg.effective_limit(CompactionMode::ReserveSubmitting));
+        let res = dry_run_compaction_tier(&trim, &cfg_map, &small_cfg, now);
+        assert_eq!(res.tier, CompactionTier::TrimTimestamps);
+        assert!(res.compacted_bytes.unwrap() <= 1_300);
+        assert_eq!(trim.to_json_bytes().unwrap(), trim_before);
+
+        // 4. Over submitting limit due to unreferenced ledger entries -> EvictLedger.
+        let mut evict = PrState::empty_for_repo(1, now);
+        for i in 1..=10usize {
+            evict.attempt_ledger.push(AttemptLedgerEntry {
+                pr_number: PrNumber::try_from(i as u64).unwrap(),
+                sha: sha_n(i),
+                last_attempt: 1,
+                attempted_providers: vec![cr.clone()],
+                completed_provider: Some(cr.clone()),
+                terminal_state: None,
+                exhausted_notified: false,
+                updated_at: now - TimeDelta::minutes(i as i64),
+            });
+        }
+        let evict_before = evict.to_json_bytes().unwrap();
+        assert!(evict_before.len() > 1_300);
+        let res = dry_run_compaction_tier(&evict, &cfg_map, &small_cfg, now);
+        assert_eq!(res.tier, CompactionTier::EvictLedger);
+        assert!(res.compacted_bytes.unwrap() <= 1_300);
+        assert_eq!(evict.to_json_bytes().unwrap(), evict_before);
+
+        // 5. Over submitting limit due to un-evictable pending receipts -> BudgetExceeded.
+        let mut over = PrState::empty_for_repo(1, now);
+        for i in 1..=6usize {
+            let pr_num = PrNumber::try_from(i as u64).unwrap();
+            let sha = sha_n(i);
+            over.attempt_ledger.push(AttemptLedgerEntry {
+                pr_number: pr_num,
+                sha: sha.clone(),
+                last_attempt: 1,
+                attempted_providers: vec![cr.clone()],
+                completed_provider: None,
+                terminal_state: None,
+                exhausted_notified: false,
+                updated_at: now - TimeDelta::minutes(i as i64),
+            });
+            over.pending_dispatches.insert(
+                pr_num,
+                PendingReceipt {
+                    attempt_id: format_attempt_id(pr_num, &sha, 1),
+                    pr_number: pr_num,
+                    sha,
+                    provider: cr.clone(),
+                    provider_kind: ProviderKind::CodeRabbit,
+                    trigger_mode: TriggerMode::Comment,
+                    attempt: 1,
+                    status: AttemptStatus::Pending,
+                    pr_author: "octocat".to_owned(),
+                    dispatched_at: now - TimeDelta::minutes(i as i64),
+                    first_in_progress_at: None,
+                    trigger_comment_id: Some(100 + i as u64),
+                    baseline_check_run_id: None,
+                    baseline_status_id: None,
+                    baseline_review_id: None,
+                    remote_review_id: None,
+                    charged_window_start: None,
+                    charged_credits: 0,
+                    reservation_settled: false,
+                },
+            );
+        }
+        let over_before = over.to_json_bytes().unwrap();
+        let res = dry_run_compaction_tier(&over, &cfg_map, &small_cfg, now);
+        assert_eq!(res.tier, CompactionTier::BudgetExceeded);
+        assert_eq!(res.compacted_bytes, None);
+        assert_eq!(over.to_json_bytes().unwrap(), over_before);
+    }
 }

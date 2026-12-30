@@ -15,6 +15,9 @@ use crate::types::{LimitScope, MAX_COOLDOWN_MINUTES, ResetDay};
 /// Duration of the rolling 1-hour quota window (`3_600` seconds).
 pub const ONE_HOUR: TimeDelta = TimeDelta::hours(1);
 
+/// Duration of the rolling 24-hour analytics window (`86_400` seconds).
+pub const TWENTY_FOUR_HOURS: TimeDelta = TimeDelta::hours(24);
+
 /// Duration of the rolling 7-day quota window (`604_800` seconds).
 pub const SEVEN_DAYS: TimeDelta = TimeDelta::days(7);
 
@@ -188,6 +191,124 @@ pub fn count_in_rolling_window(
         .iter()
         .filter(|&&ts| is_in_rolling_window(ts, now, window))
         .count()
+}
+
+/// Counts retained timestamps at or after `now - window` (whole-second UTC,
+/// inclusive `ts >= now - window`).
+///
+/// If subtracting `window` from `now` underflows `DateTime::<Utc>::MIN_UTC`,
+/// every timestamp is conservatively counted as inside the window.
+#[must_use]
+pub fn count_retained_in_window(
+    timestamps: &[DateTime<Utc>],
+    now: DateTime<Utc>,
+    window: TimeDelta,
+) -> usize {
+    let now_sec = truncate_seconds(now);
+    let cutoff = now_sec.checked_sub_signed(window);
+    timestamps
+        .iter()
+        .filter(|&&ts| {
+            let ts_sec = truncate_seconds(ts);
+            cutoff.is_none_or(|c| ts_sec >= c)
+        })
+        .count()
+}
+
+/// Returns the non-negative whole-second elapsed age from `ts` to `now`
+/// (clamping future timestamps to `0` under backward clock skew).
+#[must_use]
+pub fn age_seconds(ts: DateTime<Utc>, now: DateTime<Utc>) -> u64 {
+    let delta = truncate_seconds(now).signed_duration_since(truncate_seconds(ts));
+    u64::try_from(delta.num_seconds().max(0)).unwrap_or(u64::MAX)
+}
+
+/// Returns the positive whole-second countdown from `now` until `target`, or
+/// `None` when `target <= now` (after whole-second truncation).
+#[must_use]
+pub fn seconds_until(target: DateTime<Utc>, now: DateTime<Utc>) -> Option<u64> {
+    let delta = truncate_seconds(target).signed_duration_since(truncate_seconds(now));
+    let secs = delta.num_seconds();
+    (secs > 0).then(|| u64::try_from(secs).ok()).flatten()
+}
+
+/// Inputs for computing the earliest whole-second UTC timestamp at which all
+/// provider-wide (or bucket-wide) constraints clear.
+///
+/// Per-author `author_cooldowns` are intentionally excluded by type so
+/// single-author rate limits never block provider-wide `next_slot_at`
+/// (`ADR-009`).
+#[derive(Debug, Clone, Copy)]
+pub struct NextSlotInput<'a> {
+    pub now: DateTime<Utc>,
+    pub cooldown_until: Option<DateTime<Utc>>,
+    pub exhausted_until: Option<DateTime<Utc>>,
+    pub dispatch_timestamps: &'a [DateTime<Utc>],
+    pub monthly_window_start: Option<DateTime<Utc>>,
+    pub monthly_count: u32,
+    pub limits: Option<QuotaLimits>,
+}
+
+/// Computes the earliest whole-second UTC timestamp at which ALL currently
+/// blocking provider-wide constraints (`cooldown_until`, `exhausted_until`,
+/// `hourly_cap`, `rolling_7d_cap`, and `monthly_cap`) will have cleared.
+///
+/// Returns `None` when the provider/bucket is ready immediately at `now`, or
+/// when a blocking cap cannot compute a representable future reset (for
+/// example `DateTime<Utc>` overflow or `credits_per_dispatch > monthly_cap`).
+#[must_use]
+pub fn compute_next_slot_at(input: &NextSlotInput<'_>) -> Option<DateTime<Utc>> {
+    let now_sec = truncate_seconds(input.now);
+    let mut latest_blocker: Option<DateTime<Utc>> = None;
+
+    let mut observe = |ready_at: DateTime<Utc>| {
+        let ready_sec = truncate_seconds(ready_at);
+        if ready_sec > now_sec {
+            latest_blocker = Some(match latest_blocker {
+                Some(existing) => existing.max(ready_sec),
+                None => ready_sec,
+            });
+        }
+    };
+
+    if let Some(until) = input.cooldown_until {
+        observe(until);
+    }
+    if let Some(until) = input.exhausted_until {
+        observe(until);
+    }
+
+    if let Some(limits) = input.limits {
+        if let Some(cap) = limits.hourly_cap
+            && let RollingWindowStatus::Exhausted { ready_at, .. } =
+                check_rolling_window(input.dispatch_timestamps, now_sec, ONE_HOUR, cap)
+        {
+            observe(ready_at?);
+        }
+        if let Some(cap) = limits.rolling_7d_cap
+            && let RollingWindowStatus::Exhausted { ready_at, .. } =
+                check_rolling_window(input.dispatch_timestamps, now_sec, SEVEN_DAYS, cap)
+        {
+            observe(ready_at?);
+        }
+        if let Some(cap) = limits.monthly_cap
+            && limits.credits_per_dispatch.get() > cap.get()
+        {
+            return None;
+        }
+        if let MonthlyQuotaStatus::Exhausted { ready_at, .. } = check_monthly_quota(
+            input.monthly_window_start,
+            input.monthly_count,
+            now_sec,
+            limits.monthly_cap,
+            limits.reset_day,
+            limits.credits_per_dispatch.get(),
+        ) {
+            observe(ready_at?);
+        }
+    }
+
+    latest_blocker
 }
 
 /// Retains only timestamps strictly after `now - window` (whole-second UTC),
@@ -993,5 +1114,172 @@ mod tests {
             &mut settled
         ));
         assert_eq!(count, u32::MAX);
+    }
+
+    #[test]
+    fn count_retained_in_window_uses_inclusive_boundary_and_handles_underflow() {
+        let now = utc(2026, 12, 17, 12, 0, 0)
+            .with_nanosecond(750_000_000)
+            .unwrap();
+        let timestamps = vec![
+            now - TimeDelta::minutes(10),
+            utc(2026, 12, 17, 11, 0, 0), // exact 1h boundary -> included
+            utc(2026, 12, 17, 10, 59, 59), // 1s past 1h -> excluded from 1h, in 24h
+            utc(2026, 12, 16, 12, 0, 0), // exact 24h boundary -> included in 24h
+            utc(2026, 12, 16, 11, 59, 59), // 1s past 24h -> excluded from 24h, in 7d
+            utc(2026, 12, 10, 12, 0, 0), // exact 7d boundary -> included in 7d
+            utc(2026, 12, 10, 11, 59, 59), // 1s past 7d -> excluded from 7d
+        ];
+
+        assert_eq!(count_retained_in_window(&timestamps, now, ONE_HOUR), 2);
+        assert_eq!(
+            count_retained_in_window(&timestamps, now, TWENTY_FOUR_HOURS),
+            4
+        );
+        assert_eq!(count_retained_in_window(&timestamps, now, SEVEN_DAYS), 6);
+
+        let min = DateTime::<Utc>::MIN_UTC;
+        assert_eq!(count_retained_in_window(&[min], min, SEVEN_DAYS), 1);
+    }
+
+    #[test]
+    fn age_and_countdown_helpers_truncate_and_clamp_clock_skew() {
+        let now = utc(2026, 12, 17, 12, 0, 30);
+        assert_eq!(age_seconds(utc(2026, 12, 17, 11, 55, 0), now), 330);
+        assert_eq!(age_seconds(now, now), 0);
+        assert_eq!(age_seconds(utc(2026, 12, 17, 12, 5, 0), now), 0);
+
+        assert_eq!(seconds_until(utc(2026, 12, 17, 12, 10, 30), now), Some(600));
+        assert_eq!(seconds_until(now, now), None);
+        assert_eq!(seconds_until(utc(2026, 12, 17, 11, 59, 59), now), None);
+    }
+
+    #[test]
+    fn compute_next_slot_at_picks_latest_blocking_constraint() {
+        let now = utc(2026, 12, 17, 12, 0, 0);
+        let dec = utc(2026, 12, 1, 0, 0, 0);
+        let jan = utc(2027, 1, 1, 0, 0, 0);
+
+        // Ready now -> None (expired cooldowns ignored).
+        assert_eq!(
+            compute_next_slot_at(&NextSlotInput {
+                now,
+                cooldown_until: Some(now),
+                exhausted_until: Some(now - TimeDelta::seconds(1)),
+                dispatch_timestamps: &[now - TimeDelta::minutes(10)],
+                monthly_window_start: Some(dec),
+                monthly_count: 1,
+                limits: Some(QuotaLimits {
+                    hourly_cap: Some(nz(2)),
+                    rolling_7d_cap: Some(nz(10)),
+                    monthly_cap: Some(nz(20)),
+                    reset_day: ResetDay::default(),
+                    credits_per_dispatch: nz(1),
+                }),
+            }),
+            None
+        );
+
+        // Cooldown (+20m) vs hourly (+45m) -> hourly wins (+45m).
+        let t_recent_1 = now - TimeDelta::minutes(15); // expires at +45m
+        let t_recent_2 = now - TimeDelta::minutes(5); // expires at +55m
+        assert_eq!(
+            compute_next_slot_at(&NextSlotInput {
+                now,
+                cooldown_until: Some(now + TimeDelta::minutes(20)),
+                exhausted_until: None,
+                dispatch_timestamps: &[t_recent_1, t_recent_2],
+                monthly_window_start: Some(dec),
+                monthly_count: 2,
+                limits: Some(QuotaLimits {
+                    hourly_cap: Some(nz(2)),
+                    rolling_7d_cap: Some(nz(10)),
+                    monthly_cap: Some(nz(20)),
+                    reset_day: ResetDay::default(),
+                    credits_per_dispatch: nz(1),
+                }),
+            }),
+            Some(now + TimeDelta::minutes(45))
+        );
+
+        // Rolling 7d (+3d) beats cooldown (+20m) and hourly (+45m).
+        let t_old = now - TimeDelta::days(4); // expires at +3d
+        assert_eq!(
+            compute_next_slot_at(&NextSlotInput {
+                now,
+                cooldown_until: Some(now + TimeDelta::minutes(20)),
+                exhausted_until: None,
+                dispatch_timestamps: &[t_old, t_recent_1, t_recent_2],
+                monthly_window_start: Some(dec),
+                monthly_count: 3,
+                limits: Some(QuotaLimits {
+                    hourly_cap: Some(nz(2)),
+                    rolling_7d_cap: Some(nz(3)),
+                    monthly_cap: Some(nz(20)),
+                    reset_day: ResetDay::default(),
+                    credits_per_dispatch: nz(1),
+                }),
+            }),
+            Some(now + TimeDelta::days(3))
+        );
+
+        // Monthly cap (Jan 1) beats rolling 7d (+3d).
+        assert_eq!(
+            compute_next_slot_at(&NextSlotInput {
+                now,
+                cooldown_until: Some(now + TimeDelta::minutes(20)),
+                exhausted_until: None,
+                dispatch_timestamps: &[t_old, t_recent_1, t_recent_2],
+                monthly_window_start: Some(dec),
+                monthly_count: 20,
+                limits: Some(QuotaLimits {
+                    hourly_cap: Some(nz(2)),
+                    rolling_7d_cap: Some(nz(3)),
+                    monthly_cap: Some(nz(20)),
+                    reset_day: ResetDay::default(),
+                    credits_per_dispatch: nz(1),
+                }),
+            }),
+            Some(jan)
+        );
+
+        // Exhausted_until beyond monthly reset wins.
+        let later = jan + TimeDelta::days(5);
+        assert_eq!(
+            compute_next_slot_at(&NextSlotInput {
+                now,
+                cooldown_until: Some(now + TimeDelta::minutes(20)),
+                exhausted_until: Some(later),
+                dispatch_timestamps: &[],
+                monthly_window_start: Some(dec),
+                monthly_count: 20,
+                limits: Some(QuotaLimits {
+                    monthly_cap: Some(nz(20)),
+                    reset_day: ResetDay::default(),
+                    credits_per_dispatch: nz(1),
+                    ..QuotaLimits::default()
+                }),
+            }),
+            Some(later)
+        );
+
+        // Unsatisfiable credits_per_dispatch > monthly_cap returns None (no finite next slot).
+        assert_eq!(
+            compute_next_slot_at(&NextSlotInput {
+                now,
+                cooldown_until: None,
+                exhausted_until: None,
+                dispatch_timestamps: &[],
+                monthly_window_start: Some(dec),
+                monthly_count: 0,
+                limits: Some(QuotaLimits {
+                    monthly_cap: Some(nz(5)),
+                    reset_day: ResetDay::default(),
+                    credits_per_dispatch: nz(10),
+                    ..QuotaLimits::default()
+                }),
+            }),
+            None
+        );
     }
 }
