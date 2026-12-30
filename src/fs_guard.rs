@@ -409,6 +409,12 @@ fn append_verified_file_inner(
     contents: &[u8],
     #[cfg(test)] before_open_hook: Option<&dyn Fn()>,
 ) -> Result<(), FsGuardError> {
+    if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        return Err(FsGuardError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
+    }
+
     let pre_meta = match fs::symlink_metadata(path) {
         Ok(meta) => Some(meta),
         Err(source) if source.kind() == ErrorKind::NotFound => None,
@@ -459,7 +465,7 @@ fn append_verified_file_inner(
             }
 
             let created = OpenOptions::new()
-                .write(true)
+                .append(true)
                 .create_new(true)
                 .open(path)
                 .map_err(|source| {
@@ -791,6 +797,12 @@ mod tests {
         assert!(matches!(
             append_verified_file(&file_as_parent.join("summary.md"), b"x"),
             Err(FsGuardError::NotDirectory { .. })
+        ));
+
+        let trailing_slash = PathBuf::from(format!("{}/", dir.path().join("foo").display()));
+        assert!(matches!(
+            append_verified_file(&trailing_slash, b"x"),
+            Err(FsGuardError::NotRegularFile { .. })
         ));
     }
 

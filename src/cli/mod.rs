@@ -2482,6 +2482,7 @@ async fn execute_dispatch(
             StepSummaryOutcome::Dispatch {
                 report: &report,
                 fail_on_exhausted: args.fail_on_exhausted,
+                dry_run: args.dry_run,
             },
         );
     }

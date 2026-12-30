@@ -2822,10 +2822,13 @@ async fn step_summary_preserves_exit_6_and_exit_1_and_handles_symlink_fail_open(
         )
         .mount(&gh_rec)
         .await;
-    // PR #10 errors (500 on GET pull); PR #11 succeeds as Waiting.
+    // PR #10 errors (500 carrying a credential sentinel in the body); PR #11 succeeds as Waiting.
     Mock::given(method("GET"))
         .and(path("/repos/acme/repo/pulls/10"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string(format!("internal error leaking {WRITE_TOKEN_SENTINEL}")),
+        )
         .mount(&gh_rec)
         .await;
     Mock::given(method("GET"))

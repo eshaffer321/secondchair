@@ -2837,14 +2837,22 @@ done
         symlink(&file_target, &link_target).unwrap();
         let dangling_link = h.root.path().join("dangling.md");
         symlink(h.root.path().join("missing.md"), &dangling_link).unwrap();
+        let trailing_slash = format!("{}/", safe_str);
+        let trailing_link_slash = format!("{}/", link_target.display());
+        let fifo_target = h.root.path().join("summary.fifo");
+        let fifo_status = Command::new("mkfifo").arg(&fifo_target).status().unwrap();
+        assert!(fifo_status.success(), "mkfifo failed");
         let crlf_path = format!("{safe_str}\r\n");
 
-        let negative_cases: [(&str, &str); 7] = [
+        let negative_cases: [(&str, &str); 10] = [
             ("GITHUB_STEP_SUMMARY", ""),
             ("GITHUB_STEP_SUMMARY", "relative/summary.md"),
             ("GITHUB_STEP_SUMMARY", dir_target.to_str().unwrap()),
             ("GITHUB_STEP_SUMMARY", link_target.to_str().unwrap()),
             ("GITHUB_STEP_SUMMARY", dangling_link.to_str().unwrap()),
+            ("GITHUB_STEP_SUMMARY", &trailing_slash),
+            ("GITHUB_STEP_SUMMARY", &trailing_link_slash),
+            ("GITHUB_STEP_SUMMARY", fifo_target.to_str().unwrap()),
             ("GITHUB_STEP_SUMMARY", &crlf_path),
             ("GITHUB_ACTIONS", "false"),
         ];

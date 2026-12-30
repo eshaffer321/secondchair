@@ -36,6 +36,7 @@ pub enum StepSummaryOutcome<'a> {
     Dispatch {
         report: &'a DispatchReport,
         fail_on_exhausted: bool,
+        dry_run: bool,
     },
     Reconcile {
         outcome: &'a ReconcileOutcome,
@@ -61,10 +62,16 @@ impl StepSummaryOutcome<'_> {
 
     const fn is_dry_run(self) -> bool {
         match self {
-            Self::Dispatch { report, .. } => matches!(
-                report,
-                DispatchReport::DryRunSelected { .. } | DispatchReport::DryRunAllExhausted { .. }
-            ),
+            Self::Dispatch {
+                report, dry_run, ..
+            } => {
+                dry_run
+                    || matches!(
+                        report,
+                        DispatchReport::DryRunSelected { .. }
+                            | DispatchReport::DryRunAllExhausted { .. }
+                    )
+            }
             Self::Reconcile { dry_run, .. } | Self::ReconcileBatch { dry_run, .. } => dry_run,
             Self::Reset(_) | Self::Status => false,
         }
@@ -285,6 +292,12 @@ fn write_budget_section(out: &mut String, report: &RemoteStatusReport, dry_run: 
     };
     let dry_run_line = if dry_run { " · mode: dry-run" } else { "" };
 
+    let usage_text = if report.submitting_limit_bytes == 0 && report.state_bytes > 0 {
+        format!("over 0 B submitting limit ({} B used)", report.state_bytes)
+    } else {
+        fmt_bps_pct(report.submitting_usage_bps)
+    };
+
     let _ = writeln!(
         out,
         "- Variable: `{}` · {revision_text}{dry_run_line}",
@@ -296,7 +309,7 @@ fn write_budget_section(out: &mut String, report: &RemoteStatusReport, dry_run: 
         report.state_bytes,
         report.max_bytes,
         report.submitting_limit_bytes,
-        escape_markdown_cell(&fmt_bps_pct(report.submitting_usage_bps)),
+        escape_markdown_cell(&usage_text),
         budget_warning_label(report.budget_warning_level)
     );
     let _ = writeln!(
@@ -415,6 +428,7 @@ fn write_outcome_section(out: &mut String, outcome: StepSummaryOutcome<'_>) {
         StepSummaryOutcome::Dispatch {
             report,
             fail_on_exhausted,
+            ..
         } => {
             write_dispatch_trace(out, report, "", fail_on_exhausted);
         }
@@ -919,6 +933,7 @@ mod tests {
             StepSummaryOutcome::Dispatch {
                 report: &dispatch,
                 fail_on_exhausted: false,
+                dry_run: false,
             },
         );
 
@@ -979,12 +994,36 @@ mod tests {
             StepSummaryOutcome::Dispatch {
                 report: &dry,
                 fail_on_exhausted: false,
+                dry_run: true,
             },
         );
         assert!(dry_md.contains("[dry-run]"));
         assert!(dry_md.contains("not yet created"));
         assert!(dry_md.contains("| 0s | no |"));
         assert!(!dry_md.contains(TOKEN_SENTINEL));
+
+        // Early-return `AlreadyPending` with `dry_run: true` still emits the dry-run badge.
+        let pending_early = DispatchReport::AlreadyPending {
+            receipt: sample_receipt(7, "coderabbit", AttemptStatus::Pending),
+        };
+        let early_dry_md = render_step_summary(
+            &report,
+            StepSummaryOutcome::Dispatch {
+                report: &pending_early,
+                fail_on_exhausted: false,
+                dry_run: true,
+            },
+        );
+        assert!(early_dry_md.contains("[dry-run]"));
+        assert!(early_dry_md.contains("mode: dry-run"));
+
+        // Degenerate zero submitting limit with non-zero bytes avoids `42949672.95%`.
+        let mut zero_limit = sample_report();
+        zero_limit.submitting_limit_bytes = 0;
+        zero_limit.submitting_usage_bps = u32::MAX;
+        let zero_md = render_step_summary(&zero_limit, StepSummaryOutcome::Status);
+        assert!(zero_md.contains("over 0 B submitting limit"));
+        assert!(!zero_md.contains("42949672.95%"));
 
         let batch = ReconcileBatchReport {
             results: vec![ReconcileOutcome {
