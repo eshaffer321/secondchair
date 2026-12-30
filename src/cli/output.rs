@@ -136,6 +136,8 @@ pub struct BucketStatusEntry {
     pub next_slot_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_slot_in_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub next_slot_blocked_indefinitely: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_dispatched_age_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -210,6 +212,8 @@ pub struct RemoteProviderStatusEntry {
     pub next_slot_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_slot_in_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub next_slot_blocked_indefinitely: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_dispatched_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -570,7 +574,12 @@ pub fn write_human_status<W: Write>(out: &mut W, report: &StatusReport) -> io::R
                     entry.retained_runs_1h, entry.retained_runs_24h, entry.retained_runs_7d
                 ),
                 entry.active_reservations.to_string(),
-                fmt_next_slot_cell(false, entry.next_slot_at, entry.next_slot_in_seconds),
+                fmt_next_slot_cell(
+                    false,
+                    entry.next_slot_blocked_indefinitely,
+                    entry.next_slot_at,
+                    entry.next_slot_in_seconds,
+                ),
                 fmt_age_cell(entry.last_dispatched_age_seconds),
                 fmt_age_cell(entry.last_succeeded_age_seconds),
                 fmt_cooldown(entry),
@@ -725,6 +734,7 @@ pub fn write_human_remote_status<W: Write>(
                 ),
                 fmt_next_slot_cell(
                     entry.enabled == Some(false),
+                    entry.next_slot_blocked_indefinitely,
                     entry.next_slot_at,
                     entry.next_slot_in_seconds,
                 ),
@@ -1372,11 +1382,15 @@ fn fmt_age_cell(age_secs: Option<u64>) -> String {
 
 fn fmt_next_slot_cell(
     disabled: bool,
+    blocked_indefinitely: bool,
     next_slot_at: Option<DateTime<Utc>>,
     next_slot_in_seconds: Option<u64>,
 ) -> String {
     if disabled {
         return "-".to_owned();
+    }
+    if blocked_indefinitely {
+        return "blocked".to_owned();
     }
     match (next_slot_at, next_slot_in_seconds) {
         (Some(at), Some(secs)) => format!("in {} ({})", fmt_compact_duration(secs), fmt_ts(at)),
@@ -1810,6 +1824,7 @@ mod tests {
                 retained_runs_7d: 4,
                 next_slot_at: None,
                 next_slot_in_seconds: None,
+                next_slot_blocked_indefinitely: false,
                 last_dispatched_age_seconds: Some(0),
                 last_succeeded_age_seconds: Some(0),
             }],
@@ -2029,6 +2044,10 @@ mod tests {
         assert_eq!(fmt_compact_duration(3_660), "1h1m");
         assert_eq!(fmt_compact_duration(86_400), "1d");
         assert_eq!(fmt_compact_duration(90_000), "1d1h");
+
+        assert_eq!(fmt_next_slot_cell(true, true, None, None), "-");
+        assert_eq!(fmt_next_slot_cell(false, true, None, None), "blocked");
+        assert_eq!(fmt_next_slot_cell(false, false, None, None), "now");
     }
 
     #[test]
@@ -2091,6 +2110,7 @@ mod tests {
                     author_cooldown_expires_in_seconds: Some(900),
                     next_slot_at: None,
                     next_slot_in_seconds: None,
+                    next_slot_blocked_indefinitely: false,
                     last_dispatched_at: Some(utc(2026, 12, 18, 11, 50, 0)),
                     last_succeeded_at: Some(utc(2026, 12, 18, 11, 0, 0)),
                     last_dispatched_age_seconds: Some(600),
@@ -2120,6 +2140,7 @@ mod tests {
                     author_cooldown_expires_in_seconds: None,
                     next_slot_at: None,
                     next_slot_in_seconds: None,
+                    next_slot_blocked_indefinitely: false,
                     last_dispatched_at: None,
                     last_succeeded_at: None,
                     last_dispatched_age_seconds: None,
@@ -2299,6 +2320,7 @@ mod tests {
                 retained_runs_7d: 2,
                 next_slot_at: None,
                 next_slot_in_seconds: None,
+                next_slot_blocked_indefinitely: false,
                 last_dispatched_age_seconds: Some(0),
                 last_succeeded_age_seconds: Some(0),
             }],
@@ -2368,6 +2390,7 @@ mod tests {
                 author_cooldown_expires_in_seconds: None,
                 next_slot_at: None,
                 next_slot_in_seconds: None,
+                next_slot_blocked_indefinitely: false,
                 last_dispatched_at: Some(now),
                 last_succeeded_at: None,
                 last_dispatched_age_seconds: Some(0),

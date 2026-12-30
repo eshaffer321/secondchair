@@ -249,15 +249,46 @@ pub struct NextSlotInput<'a> {
     pub limits: Option<QuotaLimits>,
 }
 
-/// Computes the earliest whole-second UTC timestamp at which ALL currently
-/// blocking provider-wide constraints (`cooldown_until`, `exhausted_until`,
-/// `hourly_cap`, `rolling_7d_cap`, and `monthly_cap`) will have cleared.
+/// Result of evaluating when a provider or local bucket next has an open
+/// provider-wide dispatch slot (`ADR-009`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextSlotStatus {
+    /// Ready to dispatch immediately at `now`.
+    ReadyNow,
+    /// Blocked until the latest active constraint clears at this UTC timestamp.
+    BlockedUntil(DateTime<Utc>),
+    /// Blocked with no representable future opening (for example,
+    /// `credits_per_dispatch > monthly_cap` or `DateTime<Utc>` overflow).
+    BlockedIndefinitely,
+}
+
+impl NextSlotStatus {
+    /// Returns the next slot timestamp when blocked until a finite time.
+    #[must_use]
+    pub const fn ready_at(self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::BlockedUntil(ts) => Some(ts),
+            Self::ReadyNow | Self::BlockedIndefinitely => None,
+        }
+    }
+
+    /// Returns `true` when blocked with no representable future slot.
+    #[must_use]
+    pub const fn is_blocked_indefinitely(self) -> bool {
+        matches!(self, Self::BlockedIndefinitely)
+    }
+}
+
+/// Evaluates when ALL currently blocking provider-wide constraints
+/// (`cooldown_until`, `exhausted_until`, `hourly_cap`, `rolling_7d_cap`, and
+/// `monthly_cap`) will have cleared.
 ///
-/// Returns `None` when the provider/bucket is ready immediately at `now`, or
-/// when a blocking cap cannot compute a representable future reset (for
-/// example `DateTime<Utc>` overflow or `credits_per_dispatch > monthly_cap`).
+/// Distinguishes [`NextSlotStatus::ReadyNow`] from
+/// [`NextSlotStatus::BlockedIndefinitely`] (e.g. `credits_per_dispatch >
+/// monthly_cap` or `DateTime<Utc>` overflow) so callers never misreport an
+/// unschedulable provider/bucket as ready immediately.
 #[must_use]
-pub fn compute_next_slot_at(input: &NextSlotInput<'_>) -> Option<DateTime<Utc>> {
+pub fn compute_next_slot(input: &NextSlotInput<'_>) -> NextSlotStatus {
     let now_sec = truncate_seconds(input.now);
     let mut latest_blocker: Option<DateTime<Utc>> = None;
 
@@ -283,18 +314,24 @@ pub fn compute_next_slot_at(input: &NextSlotInput<'_>) -> Option<DateTime<Utc>> 
             && let RollingWindowStatus::Exhausted { ready_at, .. } =
                 check_rolling_window(input.dispatch_timestamps, now_sec, ONE_HOUR, cap)
         {
-            observe(ready_at?);
+            match ready_at {
+                Some(ts) => observe(ts),
+                None => return NextSlotStatus::BlockedIndefinitely,
+            }
         }
         if let Some(cap) = limits.rolling_7d_cap
             && let RollingWindowStatus::Exhausted { ready_at, .. } =
                 check_rolling_window(input.dispatch_timestamps, now_sec, SEVEN_DAYS, cap)
         {
-            observe(ready_at?);
+            match ready_at {
+                Some(ts) => observe(ts),
+                None => return NextSlotStatus::BlockedIndefinitely,
+            }
         }
         if let Some(cap) = limits.monthly_cap
             && limits.credits_per_dispatch.get() > cap.get()
         {
-            return None;
+            return NextSlotStatus::BlockedIndefinitely;
         }
         if let MonthlyQuotaStatus::Exhausted { ready_at, .. } = check_monthly_quota(
             input.monthly_window_start,
@@ -304,11 +341,24 @@ pub fn compute_next_slot_at(input: &NextSlotInput<'_>) -> Option<DateTime<Utc>> 
             limits.reset_day,
             limits.credits_per_dispatch.get(),
         ) {
-            observe(ready_at?);
+            match ready_at {
+                Some(ts) => observe(ts),
+                None => return NextSlotStatus::BlockedIndefinitely,
+            }
         }
     }
 
-    latest_blocker
+    match latest_blocker {
+        Some(ts) => NextSlotStatus::BlockedUntil(ts),
+        None => NextSlotStatus::ReadyNow,
+    }
+}
+
+/// Convenience wrapper over [`compute_next_slot`] returning the finite next-slot
+/// UTC timestamp when blocked until a representable time.
+#[must_use]
+pub fn compute_next_slot_at(input: &NextSlotInput<'_>) -> Option<DateTime<Utc>> {
+    compute_next_slot(input).ready_at()
 }
 
 /// Retains only timestamps strictly after `now - window` (whole-second UTC),
@@ -1263,23 +1313,26 @@ mod tests {
             Some(later)
         );
 
-        // Unsatisfiable credits_per_dispatch > monthly_cap returns None (no finite next slot).
-        assert_eq!(
-            compute_next_slot_at(&NextSlotInput {
-                now,
-                cooldown_until: None,
-                exhausted_until: None,
-                dispatch_timestamps: &[],
-                monthly_window_start: Some(dec),
-                monthly_count: 0,
-                limits: Some(QuotaLimits {
-                    monthly_cap: Some(nz(5)),
-                    reset_day: ResetDay::default(),
-                    credits_per_dispatch: nz(10),
-                    ..QuotaLimits::default()
-                }),
+        // Unsatisfiable credits_per_dispatch > monthly_cap reports BlockedIndefinitely
+        // (never ReadyNow), and compute_next_slot_at returns None.
+        let impossible = NextSlotInput {
+            now,
+            cooldown_until: None,
+            exhausted_until: None,
+            dispatch_timestamps: &[],
+            monthly_window_start: Some(dec),
+            monthly_count: 0,
+            limits: Some(QuotaLimits {
+                monthly_cap: Some(nz(5)),
+                reset_day: ResetDay::default(),
+                credits_per_dispatch: nz(10),
+                ..QuotaLimits::default()
             }),
-            None
+        };
+        assert_eq!(
+            compute_next_slot(&impossible),
+            NextSlotStatus::BlockedIndefinitely
         );
+        assert_eq!(compute_next_slot_at(&impossible), None);
     }
 }

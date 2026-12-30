@@ -5041,6 +5041,14 @@ monthly_cap = 10
 credits_per_dispatch = 3
 reset_day = 1
 argv = ["claude"]
+
+[profiles.impossible]
+kind = "command"
+bucket = "b-impossible"
+monthly_cap = 5
+credits_per_dispatch = 10
+reset_day = 1
+argv = ["claude"]
 "#,
             state_path = toml_path(&state_path),
         ),
@@ -5158,8 +5166,16 @@ argv = ["claude"]
     let b_shared = buckets.iter().find(|b| b["bucket"] == "b-shared").unwrap();
     assert!(b_shared.get("next_slot_at").is_none());
     assert!(b_shared.get("next_slot_in_seconds").is_none());
+    assert!(b_shared.get("next_slot_blocked_indefinitely").is_none());
 
-    // Human mode surfaces retained runs, next slot countdown, and last dispatch/success ages.
+    let b_imp = buckets
+        .iter()
+        .find(|b| b["bucket"] == "b-impossible")
+        .unwrap();
+    assert_eq!(b_imp["next_slot_blocked_indefinitely"], true);
+    assert!(b_imp.get("next_slot_at").is_none());
+
+    // Human mode surfaces retained runs, next slot countdown, blocked status, and last dispatch/success ages.
     let human_cli = Cli::try_parse_from_checked([
         "secondchair",
         "--user-config",
@@ -5178,6 +5194,7 @@ argv = ["claude"]
     assert!(human_text.contains("RUNS (1H/24H/7D)"));
     assert!(human_text.contains("3/5/7"));
     assert!(human_text.contains("in 45m (2026-12-18T12:45:00Z)"));
+    assert!(human_text.contains("blocked"));
     assert!(human_text.contains("5m ago"));
     assert!(human_text.contains("15m ago"));
 

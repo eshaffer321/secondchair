@@ -2246,3 +2246,210 @@ fn assert_budget_warning_expectations(
         );
     }
 }
+
+#[tokio::test]
+async fn status_repo_uses_loaded_wire_bytes_preserves_idle_providers_without_config_and_marks_blocked_indefinitely()
+ {
+    let now = utc(2026, 12, 18, 12, 0, 0);
+    let clock = Arc::new(FixedClock(now));
+    let env = Arc::new(MapEnv::from_pairs([
+        ("GITHUB_TOKEN", READ_TOKEN_SENTINEL),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+    ]));
+
+    // 1. F2 regression: pretty-printed JSON whose wire bytes exceed 80% (>= 33,562 B)
+    // while compact re-serialization is < 80% must report the loaded wire bytes and
+    // fire the exact same 80% warning across `status --repo`, `dispatch --dry-run`,
+    // and `reconcile --all-pending --dry-run`.
+    let dir_f2 = tempdir().unwrap();
+    fs::write(dir_f2.path().join(".secondchair.toml"), base_repo_toml()).unwrap();
+    let state_f2 = build_state_targeting_bytes(now, 25_000);
+    let compact_len = state_f2.to_json_bytes().unwrap().len();
+    assert!(compact_len < 33_562, "compact_len={compact_len}");
+    let pretty_json = serde_json::to_string_pretty(&state_f2).unwrap();
+    let wire_len = pretty_json.len();
+    assert!(
+        (33_562..39_855).contains(&wire_len),
+        "expected pretty JSON wire_len in 80%..95% band, got {wire_len}"
+    );
+
+    let gh_f2 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "SECONDCHAIR_STATE",
+            "value": pretty_json
+        })))
+        .mount(&gh_f2)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/pulls/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(12, SHA_A, "open", false)))
+        .mount(&gh_f2)
+        .await;
+
+    let status_cli =
+        Cli::try_parse_from_checked(["secondchair", "--json", "status", "--repo", "acme/repo"])
+            .unwrap();
+    let status_exec = execute_with_test_urls(
+        &status_cli,
+        dir_f2.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh_f2, None),
+    )
+    .await
+    .unwrap();
+    if let CommandReport::RemoteStatus(ref report) = status_exec.report {
+        assert_eq!(report.state_bytes, wire_len);
+        assert!(report.submitting_usage_bps >= 8_000);
+        assert_eq!(
+            report.projected_compacted_bytes,
+            Some(compact_len),
+            "projected compacted bytes should reflect compact reserialization"
+        );
+    } else {
+        panic!("expected RemoteStatus");
+    }
+    assert_budget_warning_expectations("f2/status", &status_exec.warnings, true, false);
+
+    let dispatch_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "dispatch",
+        "--repo",
+        "acme/repo",
+        "--pr",
+        "12",
+        "--dry-run",
+    ])
+    .unwrap();
+    let dispatch_exec = execute_with_test_urls(
+        &dispatch_cli,
+        dir_f2.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh_f2, None),
+    )
+    .await
+    .unwrap();
+    assert_budget_warning_expectations("f2/dispatch", &dispatch_exec.warnings, true, false);
+
+    let reconcile_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "reconcile",
+        "--repo",
+        "acme/repo",
+        "--all-pending",
+        "--dry-run",
+    ])
+    .unwrap();
+    let reconcile_exec = execute_with_test_urls(
+        &reconcile_cli,
+        dir_f2.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh_f2, None),
+    )
+    .await
+    .unwrap();
+    assert_budget_warning_expectations("f2/reconcile", &reconcile_exec.warnings, true, false);
+
+    // 2. N1 regression: running `status --repo` without `.secondchair.toml` on a
+    // clean state containing idle providers must report `compaction_tier = "none"`
+    // rather than falsely classifying them as orphans (`routine_prune`).
+    let dir_no_cfg = tempdir().unwrap();
+    let mut idle_state = PrState::empty_for_repo(123456, now);
+    idle_state.revision = 4;
+    idle_state.providers.insert(
+        ProviderName::try_from("coderabbit").unwrap(),
+        PrProviderState {
+            last_dispatched_at: Some(now - TimeDelta::days(10)),
+            last_succeeded_at: Some(now - TimeDelta::days(10)),
+            ..PrProviderState::default()
+        },
+    );
+    let gh_n1 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", &idle_state)),
+        )
+        .mount(&gh_n1)
+        .await;
+    let n1_exec = execute_with_test_urls(
+        &status_cli,
+        dir_no_cfg.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh_n1, None),
+    )
+    .await
+    .unwrap();
+    let mut n1_out = Vec::new();
+    let mut n1_err = Vec::new();
+    render_outcome(&status_cli, now, Ok(n1_exec), &mut n1_out, &mut n1_err).unwrap();
+    let n1_json: Value = serde_json::from_slice(&n1_out).unwrap();
+    assert_eq!(n1_json["data"]["compaction_tier"], "none");
+
+    // 3. F1 regression: provider with `credits_per_dispatch > monthly_cap` reports
+    // `next_slot_blocked_indefinitely = true` and renders `blocked` (never `now`).
+    let dir_f1 = tempdir().unwrap();
+    fs::write(
+        dir_f1.path().join(".secondchair.toml"),
+        r#"
+schema_version = 1
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+api_base_url = "https://api.greptile.com"
+api_key_env = "GREPTILE_API_KEY"
+repository_id = "repo-1"
+monthly_cap = 5
+credits_per_dispatch = 10
+reset_day = 1
+"#,
+    )
+    .unwrap();
+    let gh_f1 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&gh_f1)
+        .await;
+    let f1_exec = execute_with_test_urls(
+        &status_cli,
+        dir_f1.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh_f1, None),
+    )
+    .await
+    .unwrap();
+    let mut f1_jout = Vec::new();
+    let mut f1_jerr = Vec::new();
+    render_outcome(
+        &status_cli,
+        now,
+        Ok(f1_exec.clone()),
+        &mut f1_jout,
+        &mut f1_jerr,
+    )
+    .unwrap();
+    let f1_json: Value = serde_json::from_slice(&f1_jout).unwrap();
+    let gr = &f1_json["data"]["providers"][0];
+    assert_eq!(gr["next_slot_blocked_indefinitely"], true);
+    assert!(gr.get("next_slot_at").is_none());
+
+    let human_cli =
+        Cli::try_parse_from_checked(["secondchair", "status", "--repo", "acme/repo"]).unwrap();
+    let mut f1_hout = Vec::new();
+    let mut f1_herr = Vec::new();
+    render_outcome(&human_cli, now, Ok(f1_exec), &mut f1_hout, &mut f1_herr).unwrap();
+    let f1_htext = String::from_utf8(f1_hout).unwrap();
+    assert!(f1_htext.contains("blocked"));
+    assert!(!f1_htext.contains("  now  "));
+}

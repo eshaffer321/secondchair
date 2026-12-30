@@ -90,8 +90,8 @@ use crate::pr::state::{AuthorCooldown, PR_STATE_SCHEMA_VERSION, PrState};
 use crate::pr::transitions::{PrResetOptions, RoutingPolicy, TransitionContext, reset_providers};
 use crate::pr::{DispatchReport, PrRuntime, ReconcileBatchReport, ReconcileOutcome};
 use crate::quota::{
-    NextSlotInput, ONE_HOUR, QuotaLimits, SEVEN_DAYS, TWENTY_FOUR_HOURS, age_seconds,
-    compute_next_slot_at, count_in_rolling_window, count_retained_in_window,
+    NextSlotInput, NextSlotStatus, ONE_HOUR, QuotaLimits, SEVEN_DAYS, TWENTY_FOUR_HOURS,
+    age_seconds, compute_next_slot, count_in_rolling_window, count_retained_in_window,
     effective_monthly_count, is_valid_monthly_window_start, monthly_window_bounds, seconds_until,
     truncate_seconds,
 };
@@ -2000,6 +2000,7 @@ async fn execute_remote_status(
     )?;
     let state = store.load().await.map_err(EngineError::from)?;
     let state_exists = store.exists();
+    let loaded_state_bytes = store.last_state_bytes();
     let now = truncate_seconds(clock.now());
 
     let findings = detect_native_auto_review_for_config(&worktree_root, repo_cfg.as_ref());
@@ -2010,6 +2011,7 @@ async fn execute_remote_status(
         variable_name,
         &compaction,
         state_exists,
+        loaded_state_bytes,
         &state,
         repo_cfg.as_ref(),
         findings,
@@ -2451,6 +2453,7 @@ fn build_remote_status_report(
     variable_name: &str,
     compaction: &CompactionConfig,
     state_exists: bool,
+    loaded_state_bytes: usize,
     state: &PrState,
     repo_cfg: Option<&RepoConfig>,
     findings: Vec<crate::config::detect::AutoReviewFinding>,
@@ -2578,12 +2581,13 @@ fn build_remote_status_report(
             .max();
 
         // Provider-wide `next_slot_at` intentionally excludes `author_cooldowns`
-        // (ADR-009) and is `None` for explicitly disabled providers.
-        let next_slot_at = if enabled == Some(false) {
-            None
+        // (ADR-009) and is `ReadyNow` (`None`) for explicitly disabled providers
+        // (rendered as `-` in human output).
+        let next_slot_status = if enabled == Some(false) {
+            NextSlotStatus::ReadyNow
         } else {
             let timestamps = state_entry.map_or(&[][..], |p| p.dispatch_timestamps.as_slice());
-            compute_next_slot_at(&NextSlotInput {
+            compute_next_slot(&NextSlotInput {
                 now,
                 cooldown_until,
                 exhausted_until,
@@ -2593,7 +2597,9 @@ fn build_remote_status_report(
                 limits,
             })
         };
+        let next_slot_at = next_slot_status.ready_at();
         let next_slot_in_seconds = next_slot_at.and_then(|at| seconds_until(at, now));
+        let next_slot_blocked_indefinitely = next_slot_status.is_blocked_indefinitely();
         let last_dispatched_age_seconds = last_dispatched_at.map(|ts| age_seconds(ts, now));
         let last_succeeded_age_seconds = last_succeeded_at.map(|ts| age_seconds(ts, now));
 
@@ -2621,6 +2627,7 @@ fn build_remote_status_report(
             author_cooldown_expires_in_seconds,
             next_slot_at,
             next_slot_in_seconds,
+            next_slot_blocked_indefinitely,
             last_dispatched_at,
             last_succeeded_at,
             last_dispatched_age_seconds,
@@ -2628,11 +2635,10 @@ fn build_remote_status_report(
         });
     }
 
-    let state_bytes = if state_exists {
-        state.to_json_bytes().map_or(0, |b| b.len())
-    } else {
-        0
-    };
+    // Use the exact loaded Actions variable payload length so `status --repo`,
+    // `dispatch`, `reconcile`, and `doctor` agree even if remote JSON contains
+    // non-compact whitespace.
+    let state_bytes = if state_exists { loaded_state_bytes } else { 0 };
     let max_bytes = compaction.max_bytes;
     let reserve_headroom_bytes = compaction.reserve_headroom_bytes;
     let submitting_limit_bytes = compaction.effective_limit(CompactionMode::ReserveSubmitting);
@@ -2649,9 +2655,18 @@ fn build_remote_status_report(
     let budget_warning_level =
         classify_budget_warning(state_exists, state_bytes, max_bytes, reserve_headroom_bytes);
     let (compaction_tier, projected_compacted_bytes) = if state_exists {
-        let configured_limits = repo_cfg
-            .map(RepoConfig::quota_limits_map)
-            .unwrap_or_default();
+        // When `.secondchair.toml` is absent, treat existing `state.providers`
+        // keys as configured so dry-run compaction does not falsely classify
+        // idle providers as orphans (`RoutinePrune`).
+        let configured_limits: BTreeMap<ProviderName, QuotaLimits> = match repo_cfg {
+            Some(cfg) => cfg.quota_limits_map(),
+            None => state
+                .providers
+                .keys()
+                .cloned()
+                .map(|name| (name, QuotaLimits::default()))
+                .collect(),
+        };
         let dry = dry_run_compaction_tier(state, &configured_limits, compaction, now);
         (dry.tier, dry.compacted_bytes)
     } else {
@@ -3006,7 +3021,7 @@ fn build_status_report(
             credits_per_dispatch: m.min_credits_per_dispatch.unwrap_or(NonZeroU32::MIN),
         });
         let timestamps = entry.map_or(&[][..], |b| b.dispatch_timestamps.as_slice());
-        let next_slot_at = compute_next_slot_at(&NextSlotInput {
+        let next_slot_status = compute_next_slot(&NextSlotInput {
             now,
             cooldown_until,
             exhausted_until: None,
@@ -3015,7 +3030,9 @@ fn build_status_report(
             monthly_count: raw_monthly_count,
             limits,
         });
+        let next_slot_at = next_slot_status.ready_at();
         let next_slot_in_seconds = next_slot_at.and_then(|at| seconds_until(at, now));
+        let next_slot_blocked_indefinitely = next_slot_status.is_blocked_indefinitely();
         let last_dispatched_age_seconds = last_dispatched_at.map(|ts| age_seconds(ts, now));
         let last_succeeded_age_seconds = last_succeeded_at.map(|ts| age_seconds(ts, now));
 
@@ -3053,6 +3070,7 @@ fn build_status_report(
             retained_runs_7d,
             next_slot_at,
             next_slot_in_seconds,
+            next_slot_blocked_indefinitely,
             last_dispatched_age_seconds,
             last_succeeded_age_seconds,
         });
