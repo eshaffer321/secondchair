@@ -50,7 +50,7 @@ use crate::config::detect::{
 };
 use crate::config::{
     REPO_CONFIG_FILENAME, RepoConfig, RepoProviderConfig, UserConfig, default_user_config_path,
-    is_valid_state_file_name, resolve_local_profiles,
+    filter_local_profiles, is_valid_state_file_name, resolve_local_profiles,
 };
 use crate::env::EnvLookup;
 use crate::error::{
@@ -292,6 +292,26 @@ pub struct RunArgs {
         num_args = 1
     )]
     pub instructions: Vec<String>,
+
+    /// Restrict this run to the named profile IDs from the resolved local chain
+    /// (repeatable; preserves resolved priority order and never pulls excluded `user.profiles`).
+    #[arg(
+        long = "profile",
+        value_name = "ID",
+        action = ArgAction::Append,
+        num_args = 1
+    )]
+    pub profile: Vec<ProviderName>,
+
+    /// Exclude the named profile IDs from the resolved local chain for this run
+    /// (repeatable; errors with exit code `2` if unknown, overlapping, or all excluded).
+    #[arg(
+        long = "exclude",
+        value_name = "ID",
+        action = ArgAction::Append,
+        num_args = 1
+    )]
+    pub exclude: Vec<ProviderName>,
 
     /// Include raw child `stderr` in `--json` output on successful runs when `stdout` is non-empty.
     #[arg(long)]
@@ -871,9 +891,9 @@ fn emit_human_warnings<W: Write>(err: &mut W, warnings: &[String], quiet: bool) 
 /// Mirrors `clap`'s rules for this CLI: operates on raw `OsStr` bytes (so
 /// non-UTF-8 arguments never corrupt scanning), stops immediately at `--`,
 /// never skips a hyphen-prefixed token as a flag value (no flag enables
-/// `allow_hyphen_values`), scopes `--base` and `--instructions` to `run` and
-/// `--bucket` to `reset`, and latches the first non-flag token as the
-/// subcommand slot.
+/// `allow_hyphen_values`), scopes `--base`, `--instructions`, `--profile`, and
+/// `--exclude` to `run` and `--bucket` to `reset`, and latches the first
+/// non-flag token as the subcommand slot.
 #[must_use]
 pub fn infer_json_and_command<I>(args: I) -> (bool, &'static str)
 where
@@ -902,8 +922,10 @@ where
         let takes_value = matches!(
             bytes,
             b"--config" | b"--user-config" | b"--state-file" | b"--state-backend"
-        ) || (matches!(bytes, b"--base" | b"--instructions")
-            && command == Some("run"))
+        ) || (matches!(
+            bytes,
+            b"--base" | b"--instructions" | b"--profile" | b"--exclude"
+        ) && command == Some("run"))
             || (bytes == b"--repo" && command == Some("status"))
             || (matches!(bytes, b"--bucket" | b"--repo" | b"--provider")
                 && command == Some("reset"))
@@ -1299,6 +1321,10 @@ async fn execute_run(
     };
 
     let profiles = resolve_local_profiles(&user_cfg, repo_cfg.as_ref())?;
+    // WHY: Narrow the resolved chain before checking `--fresh`, `--instructions`,
+    // inline/config flag conflicts, and `.coderabbit.yaml` so excluded profiles
+    // neither trigger false conflicts nor alter validation of remaining adapters.
+    let profiles = filter_local_profiles(profiles, &args.profile, &args.exclude)?;
     let has_runtime_flags = args.fresh || !args.instructions.is_empty();
     let profile_kinds: BTreeMap<ProviderName, ProviderKind> = if has_runtime_flags {
         profiles
@@ -3223,6 +3249,39 @@ mod tests {
             Commands::Run(run) => assert_eq!(run.instructions, vec!["-flag"]),
             other => panic!("expected run command, got {other:?}"),
         }
+
+        let filter_flags = Cli::try_parse_from_checked([
+            "secondchair",
+            "run",
+            "--profile",
+            "first",
+            "--profile",
+            "second",
+            "--exclude",
+            "third",
+        ])
+        .unwrap();
+        match filter_flags.command {
+            Commands::Run(run) => {
+                assert_eq!(
+                    run.profile
+                        .iter()
+                        .map(ProviderName::as_str)
+                        .collect::<Vec<_>>(),
+                    vec!["first", "second"]
+                );
+                assert_eq!(
+                    run.exclude
+                        .iter()
+                        .map(ProviderName::as_str)
+                        .collect::<Vec<_>>(),
+                    vec!["third"]
+                );
+            }
+            other => panic!("expected run command, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from_checked(["secondchair", "run", "--profile", "none"]).is_err());
+        assert!(Cli::try_parse_from_checked(["secondchair", "run", "--exclude", "none"]).is_err());
     }
 
     #[test]
@@ -3286,6 +3345,33 @@ mod tests {
                 "--",
                 "--json"
             ])),
+            (false, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&[
+                "secondchair",
+                "run",
+                "--profile",
+                "foo",
+                "--bogus",
+                "--json"
+            ])),
+            (true, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "run", "--exclude", "run", "--json"])),
+            (true, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "run", "--profile", "--json"])),
+            (true, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "run", "--exclude", "--", "--json"])),
+            (false, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "--profile", "run", "status"])),
             (false, "run")
         );
         assert_eq!(
@@ -3652,6 +3738,8 @@ mod tests {
             dry_run: false,
             fresh: false,
             instructions: Vec::new(),
+            profile: Vec::new(),
+            exclude: Vec::new(),
             include_stderr: false,
             raw_stdout: false,
         });

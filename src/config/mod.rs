@@ -1876,6 +1876,61 @@ pub fn resolve_local_profiles<'a>(
     Ok(resolved)
 }
 
+/// Filters an already-resolved local profile chain using repeatable CLI
+/// `--profile` (`include`) and `--exclude` (`exclude`) selectors while
+/// preserving resolved cascade order.
+///
+/// When both `include` and `exclude` are empty, returns `resolved` unchanged
+/// (so an empty resolved chain with no filter flags keeps its exit-`6` path).
+/// Otherwise deduplicates both slices with `BTreeSet` and enforces strict
+/// subset membership, disjointness, and a non-empty result with exit code `2`.
+pub fn filter_local_profiles<'a>(
+    resolved: Vec<(&'a ProviderName, &'a LocalProfileConfig)>,
+    include: &[ProviderName],
+    exclude: &[ProviderName],
+) -> Result<Vec<(&'a ProviderName, &'a LocalProfileConfig)>, ValidationError> {
+    if include.is_empty() && exclude.is_empty() {
+        return Ok(resolved);
+    }
+
+    let resolved_ids: BTreeSet<&ProviderName> = resolved.iter().map(|(id, _)| *id).collect();
+    let include_set: BTreeSet<&ProviderName> = include.iter().collect();
+    let exclude_set: BTreeSet<&ProviderName> = exclude.iter().collect();
+
+    for id in &include_set {
+        if !resolved_ids.contains(id) {
+            return Err(ValidationError::UnknownProfileFilter {
+                flag: "--profile",
+                profile: (*id).clone(),
+            });
+        }
+    }
+    for id in &exclude_set {
+        if !resolved_ids.contains(id) {
+            return Err(ValidationError::UnknownProfileFilter {
+                flag: "--exclude",
+                profile: (*id).clone(),
+            });
+        }
+    }
+    if let Some(id) = include_set.intersection(&exclude_set).next() {
+        return Err(ValidationError::ConflictingProfileFilter {
+            profile: (**id).clone(),
+        });
+    }
+
+    let filtered: Vec<_> = resolved
+        .into_iter()
+        .filter(|(id, _)| {
+            (include_set.is_empty() || include_set.contains(id)) && !exclude_set.contains(id)
+        })
+        .collect();
+    if filtered.is_empty() {
+        return Err(ValidationError::EmptyFilteredProfiles);
+    }
+    Ok(filtered)
+}
+
 // --- Private raw deserialization schemas (validated via TryFrom) ---
 
 #[derive(Deserialize)]
@@ -3875,6 +3930,141 @@ hourly_cap = 0
         assert!(matches!(
             err,
             ValidationError::UnknownProfile { ref profile, .. } if profile.as_str() == "ghost"
+        ));
+    }
+
+    #[test]
+    fn filter_local_profiles_enforces_subset_disjointness_order_and_non_empty() {
+        let user = UserConfig::from_toml_str(DOC_USER_CONFIG).unwrap();
+        let pname = |s: &str| ProviderName::try_from(s).unwrap();
+        fn names<'a>(list: &'a [(&'a ProviderName, &'a LocalProfileConfig)]) -> Vec<&'a str> {
+            list.iter().map(|(id, _)| id.as_str()).collect()
+        }
+
+        // No filter flags: returns resolved unchanged, including empty chain.
+        let resolved = resolve_local_profiles(&user, None).unwrap();
+        assert_eq!(
+            names(&filter_local_profiles(resolved.clone(), &[], &[]).unwrap()),
+            vec!["coderabbit-cli", "claude"]
+        );
+        assert!(
+            filter_local_profiles(Vec::new(), &[], &[])
+                .unwrap()
+                .is_empty()
+        );
+
+        // Preserves resolved priority order regardless of CLI flag order and deduplicates.
+        let filtered = filter_local_profiles(
+            resolved.clone(),
+            &[pname("claude"), pname("coderabbit-cli"), pname("claude")],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(names(&filtered), vec!["coderabbit-cli", "claude"]);
+
+        // Single include and single exclude, including duplicate --exclude.
+        let filtered = filter_local_profiles(resolved.clone(), &[pname("claude")], &[]).unwrap();
+        assert_eq!(names(&filtered), vec!["claude"]);
+        let filtered = filter_local_profiles(
+            resolved.clone(),
+            &[],
+            &[pname("coderabbit-cli"), pname("coderabbit-cli")],
+        )
+        .unwrap();
+        assert_eq!(names(&filtered), vec!["claude"]);
+
+        // Disjoint include + exclude keeps included subset.
+        let filtered = filter_local_profiles(
+            resolved.clone(),
+            &[pname("claude")],
+            &[pname("coderabbit-cli")],
+        )
+        .unwrap();
+        assert_eq!(names(&filtered), vec!["claude"]);
+
+        // Strict ADR-006 subset: a valid profile in `user.profiles` excluded by `[local].profiles`
+        // produces the exact same sanitized error shape as a nonexistent profile (no leak).
+        let repo_override =
+            RepoConfig::from_toml_str("schema_version = 1\n[local]\nprofiles = [\"claude\"]\n")
+                .unwrap();
+        let narrowed = resolve_local_profiles(&user, Some(&repo_override)).unwrap();
+        let err_hidden =
+            filter_local_profiles(narrowed.clone(), &[pname("coderabbit-cli")], &[]).unwrap_err();
+        let err_ghost =
+            filter_local_profiles(narrowed.clone(), &[pname("never-existed")], &[]).unwrap_err();
+        assert_eq!(err_hidden.exit_code(), 2);
+        assert_eq!(err_ghost.exit_code(), 2);
+        assert!(matches!(
+            err_hidden,
+            ValidationError::UnknownProfileFilter {
+                flag: "--profile",
+                ref profile,
+            } if profile.as_str() == "coderabbit-cli"
+        ));
+        let hidden_msg = err_hidden.to_string();
+        let ghost_msg = err_ghost.to_string();
+        assert!(!hidden_msg.contains("user.profiles"));
+        assert!(!hidden_msg.contains("user config"));
+        assert_eq!(
+            hidden_msg.replace("coderabbit-cli", "PROFILE"),
+            ghost_msg.replace("never-existed", "PROFILE")
+        );
+
+        // Unknown ID in --exclude -> exit 2.
+        let err = filter_local_profiles(resolved.clone(), &[], &[pname("ghost")]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(
+            err,
+            ValidationError::UnknownProfileFilter {
+                flag: "--exclude",
+                ref profile,
+            } if profile.as_str() == "ghost"
+        ));
+
+        // Unknown check runs before overlap check (deterministic precedence).
+        let err = filter_local_profiles(resolved.clone(), &[pname("ghost")], &[pname("ghost")])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::UnknownProfileFilter {
+                flag: "--profile",
+                ref profile,
+            } if profile.as_str() == "ghost"
+        ));
+
+        // Overlap in resolved chain -> ConflictingProfileFilter (exit 2).
+        let err = filter_local_profiles(resolved.clone(), &[pname("claude")], &[pname("claude")])
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(
+            err,
+            ValidationError::ConflictingProfileFilter { ref profile } if profile.as_str() == "claude"
+        ));
+
+        // Excluding every resolved profile -> EmptyFilteredProfiles (exit 2, not exit 6).
+        let err = filter_local_profiles(resolved, &[], &[pname("coderabbit-cli"), pname("claude")])
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(err, ValidationError::EmptyFilteredProfiles));
+
+        // Empty resolved chain + --profile or --exclude -> UnknownProfileFilter (exit 2).
+        let err = filter_local_profiles(Vec::new(), &[pname("claude")], &[]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(
+            err,
+            ValidationError::UnknownProfileFilter {
+                flag: "--profile",
+                ref profile,
+            } if profile.as_str() == "claude"
+        ));
+        let err = filter_local_profiles(Vec::new(), &[], &[pname("claude")]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(
+            err,
+            ValidationError::UnknownProfileFilter {
+                flag: "--exclude",
+                ref profile,
+            } if profile.as_str() == "claude"
         ));
     }
 

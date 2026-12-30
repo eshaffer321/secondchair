@@ -355,6 +355,21 @@ pub enum ValidationError {
     )]
     CubicProfilePromptConflict { profile: ProviderName },
 
+    /// Intentionally does not disclose whether `profile` exists in `user.profiles`.
+    #[error("invalid `{flag} {profile}`: profile is not in the resolved local profile chain")]
+    UnknownProfileFilter {
+        flag: &'static str,
+        profile: ProviderName,
+    },
+
+    #[error(
+        "conflicting profile filter: `{profile}` was passed to both `--profile` and `--exclude`"
+    )]
+    ConflictingProfileFilter { profile: ProviderName },
+
+    #[error("profile filters excluded every resolved local profile")]
+    EmptyFilteredProfiles,
+
     #[error("the argument `--verbose` cannot be used with `--quiet`")]
     ConflictingVerbosityFlags,
 

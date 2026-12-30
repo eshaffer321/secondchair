@@ -5241,3 +5241,382 @@ argv = ["claude"]
     assert_eq!(bin_b["retained_runs_7d"], 3);
     assert!(bin_b["last_dispatched_age_seconds"].as_u64().unwrap() >= 600);
 }
+
+#[cfg(unix)]
+#[test]
+fn run_profile_and_exclude_subset_selection_order_dry_run_and_errors() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    let marker_first = dir.path().join("ran-first");
+    let marker_second = dir.path().join("ran-second");
+    let marker_hidden = dir.path().join("ran-hidden");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_git_repo(&repo, "main");
+
+    let stub_first = write_script(
+        dir.path(),
+        "stub-first",
+        &format!(
+            "printf 'first' > {}\nprintf 'first ok\\n'",
+            sh_quote(&marker_first)
+        ),
+    );
+    let stub_second = write_script(
+        dir.path(),
+        "stub-second",
+        &format!(
+            "printf 'second' > {}\nprintf 'second ok\\n'",
+            sh_quote(&marker_second)
+        ),
+    );
+    let stub_hidden = write_script(
+        dir.path(),
+        "stub-hidden",
+        &format!(
+            "printf 'hidden' > {}\nprintf 'hidden ok\\n'",
+            sh_quote(&marker_hidden)
+        ),
+    );
+
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"first\", \"second\", \"hidden\"]\n\n\
+             [profiles.first]\nkind = \"command\"\nbucket = \"first\"\nargv = [{}]\n\n\
+             [profiles.second]\nkind = \"command\"\nbucket = \"second\"\nargv = [{}]\n\n\
+             [profiles.hidden]\nkind = \"command\"\nbucket = \"hidden\"\nargv = [{}]\n",
+            toml_path(&stub_first),
+            toml_path(&stub_second),
+            toml_path(&stub_hidden),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".secondchair.toml"),
+        "schema_version = 1\n[local]\nprofiles = [\"first\", \"second\"]\n",
+    )
+    .unwrap();
+
+    let run_with = |extra: &[&str], state_name: &str| -> (i32, Value) {
+        let state_file = dir.path().join("state").join(state_name);
+        let mut cmd = bin();
+        cmd.current_dir(&repo)
+            .env("HOME", &home)
+            .args([
+                "--json",
+                "--user-config",
+                user_cfg.to_str().unwrap(),
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "run",
+                "--base",
+                "main",
+            ])
+            .args(extra);
+        let out = cmd.output().unwrap();
+        (exit_status_code(&out), parse_envelope(&out))
+    };
+
+    // --profile second runs only second.
+    let (code, env) = run_with(&["--profile", "second"], "s1.json");
+    assert_eq!(code, 0, "env: {env}");
+    assert_eq!(env["data"]["profile"], "second");
+    assert!(!marker_first.exists());
+    assert!(marker_second.exists());
+    assert!(!marker_hidden.exists());
+    fs::remove_file(&marker_second).unwrap();
+
+    // --exclude first skips first and runs second.
+    let (code, env) = run_with(&["--exclude", "first"], "s2.json");
+    assert_eq!(code, 0, "env: {env}");
+    assert_eq!(env["data"]["profile"], "second");
+    assert!(!marker_first.exists());
+    assert!(marker_second.exists());
+    fs::remove_file(&marker_second).unwrap();
+
+    // --profile second --profile first preserves resolved cascade order [first, second].
+    let (code, env) = run_with(&["--profile", "second", "--profile", "first"], "s3.json");
+    assert_eq!(code, 0, "env: {env}");
+    assert_eq!(env["data"]["profile"], "first");
+    assert!(marker_first.exists());
+    assert!(!marker_second.exists());
+    fs::remove_file(&marker_first).unwrap();
+
+    // --dry-run selects from the filtered subset without executing stubs.
+    let (code, env) = run_with(&["--dry-run", "--profile", "second"], "s4.json");
+    assert_eq!(code, 0, "env: {env}");
+    assert_eq!(env["data"]["action"], "dry_run_selected");
+    assert_eq!(env["data"]["profile"], "second");
+    assert!(!marker_first.exists());
+    assert!(!marker_second.exists());
+
+    // Strict ADR-006 subset: profile in user.profiles but absent from [local].profiles exits 2
+    // without disclosing whether it exists in user.profiles.
+    let (code_hidden, env_hidden) = run_with(&["--profile", "hidden"], "s5.json");
+    let (code_ghost, env_ghost) = run_with(&["--profile", "never-existed"], "s6.json");
+    assert_eq!(code_hidden, exit_code::USAGE_OR_VALIDATION as i32);
+    assert_eq!(code_ghost, exit_code::USAGE_OR_VALIDATION as i32);
+    let hidden_msg = env_hidden["error"]["message"].as_str().unwrap();
+    let ghost_msg = env_ghost["error"]["message"].as_str().unwrap();
+    assert!(!hidden_msg.contains("user.profiles"));
+    assert!(!hidden_msg.contains("user config"));
+    assert_eq!(
+        hidden_msg.replace("hidden", "PROFILE"),
+        ghost_msg.replace("never-existed", "PROFILE")
+    );
+    assert!(!marker_hidden.exists());
+
+    // Unknown --exclude, overlap, exclude-all (exit 2, NOT exit 6), and --profile none.
+    let (code, _) = run_with(&["--exclude", "never-existed"], "s7.json");
+    assert_eq!(code, exit_code::USAGE_OR_VALIDATION as i32);
+    let (code, _) = run_with(&["--profile", "first", "--exclude", "first"], "s8.json");
+    assert_eq!(code, exit_code::USAGE_OR_VALIDATION as i32);
+    let (code, env) = run_with(&["--exclude", "first", "--exclude", "second"], "s9.json");
+    assert_eq!(code, exit_code::USAGE_OR_VALIDATION as i32, "env: {env}");
+    let (code, _) = run_with(&["--profile", "none"], "s10.json");
+    assert_eq!(code, exit_code::USAGE_OR_VALIDATION as i32);
+
+    // Empty resolved chain: no filter flags -> exit 6; with --profile/--exclude -> exit 2.
+    let empty_repo_cfg = dir.path().join("empty-repo.toml");
+    fs::write(
+        &empty_repo_cfg,
+        "schema_version = 1\n[local]\nprofiles = []\n",
+    )
+    .unwrap();
+    let run_empty = |extra: &[&str], state_name: &str| -> i32 {
+        let state_file = dir.path().join("state").join(state_name);
+        let out = bin()
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .args([
+                "--json",
+                "--config",
+                empty_repo_cfg.to_str().unwrap(),
+                "--user-config",
+                user_cfg.to_str().unwrap(),
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "run",
+                "--base",
+                "main",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        let code = exit_status_code(&out);
+        let _ = parse_envelope(&out);
+        code
+    };
+    assert_eq!(run_empty(&[], "e1.json"), exit_code::ALL_EXHAUSTED as i32);
+    assert_eq!(
+        run_empty(&["--profile", "first"], "e2.json"),
+        exit_code::USAGE_OR_VALIDATION as i32
+    );
+    assert_eq!(
+        run_empty(&["--exclude", "first"], "e3.json"),
+        exit_code::USAGE_OR_VALIDATION as i32
+    );
+
+    // Malformed invocation after `--exclude run` still attributes error to command `"run"`.
+    let bad_out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args(["run", "--exclude", "run", "--bogus", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&bad_out),
+        exit_code::USAGE_OR_VALIDATION as i32
+    );
+    let bad_env = parse_envelope(&bad_out);
+    assert_eq!(bad_env["ok"], false);
+    assert_eq!(bad_env["command"], "run");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_profile_filters_apply_before_runtime_conflicts_fresh_and_coderabbit_yaml() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    let instr_dir = repo.join(".coderabbit").join("instructions");
+    fs::create_dir_all(&instr_dir).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_git_repo(&repo, "main");
+    fs::write(instr_dir.join("guide.md"), "# Keep it tight\n").unwrap();
+
+    // Symlinked `.coderabbit.yaml` must fail with exit 3 only when a `coderabbit-cli` profile
+    // remains in the filtered chain.
+    let outside_yaml = dir.path().join("outside.yaml");
+    fs::write(&outside_yaml, "version: 3\n").unwrap();
+    std::os::unix::fs::symlink(&outside_yaml, repo.join(".coderabbit.yaml")).unwrap();
+
+    let cr_stub = write_script(
+        dir.path(),
+        "cr-stub",
+        "printf '{\"type\":\"complete\",\"status\":\"review_completed\",\"reused\":false}\\n'",
+    );
+    let gp_stub = write_script(dir.path(), "gp-stub", "printf 'greptile ok\\n'");
+    let cu_stub = write_script(
+        dir.path(),
+        "cu-stub",
+        "printf '{\"type\":\"review.completed\",\"outcome\":\"clean\",\"elapsed_ms\":10,\"issues\":[]}\\n'",
+    );
+    let cmd_stub = write_script(dir.path(), "cmd-stub", "printf 'cmd ok\\n'");
+
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            "schema_version = 1\n\
+             default_order = [\"cr-conflict\", \"gp-conflict\", \"cu-conflict\", \"cr-clean\", \"cu-clean\", \"cmd\"]\n\n\
+             [profiles.cr-conflict]\nkind = \"coderabbit-cli\"\nbucket = \"cr-c\"\nargv = [{cr}, \"review\", \"--agent\", \"-c\", \"extra.yaml\"]\n\n\
+             [profiles.gp-conflict]\nkind = \"greptile-cli\"\nbucket = \"gp-c\"\nargv = [{gp}, \"review\", \"--instructions\", \"preset\"]\n\n\
+             [profiles.cu-conflict]\nkind = \"cubic-cli\"\nbucket = \"cu-c\"\nargv = [{cu}, \"review\", \"--base\", \"{{base}}\", \"--output-format\", \"stream-json\", \"-p\", \"preset\"]\n\n\
+             [profiles.cr-clean]\nkind = \"coderabbit-cli\"\nbucket = \"cr-ok\"\nargv = [{cr}, \"review\", \"--agent\"]\n\n\
+             [profiles.cu-clean]\nkind = \"cubic-cli\"\nbucket = \"cu-ok\"\nargv = [{cu}, \"review\", \"--base\", \"{{base}}\", \"--output-format\", \"stream-json\"]\n\n\
+             [profiles.cmd]\nkind = \"command\"\nbucket = \"cmd\"\nargv = [{cmd}]\n",
+            cr = toml_path(&cr_stub),
+            gp = toml_path(&gp_stub),
+            cu = toml_path(&cu_stub),
+            cmd = toml_path(&cmd_stub),
+        ),
+    )
+    .unwrap();
+
+    let run_with = |extra: &[&str], state_name: &str| -> (i32, Value) {
+        let state_file = dir.path().join("state").join(state_name);
+        let out = bin()
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .args([
+                "--json",
+                "--user-config",
+                user_cfg.to_str().unwrap(),
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "run",
+                "--base",
+                "main",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        (exit_status_code(&out), parse_envelope(&out))
+    };
+
+    // Unfiltered hits CodeRabbit `-c` conflict (exit 2).
+    let (code, env) = run_with(
+        &["--instructions", ".coderabbit/instructions/guide.md"],
+        "c1.json",
+    );
+    assert_eq!(code, exit_code::USAGE_OR_VALIDATION as i32);
+    assert!(
+        env["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cr-conflict")
+    );
+
+    // Excluding cr-conflict exposes gp-conflict `--instructions` conflict (exit 2).
+    let (code, env) = run_with(
+        &[
+            "--exclude",
+            "cr-conflict",
+            "--instructions",
+            ".coderabbit/instructions/guide.md",
+        ],
+        "c2.json",
+    );
+    assert_eq!(code, exit_code::USAGE_OR_VALIDATION as i32);
+    assert!(
+        env["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("gp-conflict")
+    );
+
+    // Excluding cr-conflict and gp-conflict exposes cu-conflict `-p` conflict (exit 2).
+    let (code, env) = run_with(
+        &[
+            "--exclude",
+            "cr-conflict",
+            "--exclude",
+            "gp-conflict",
+            "--instructions",
+            ".coderabbit/instructions/guide.md",
+        ],
+        "c3.json",
+    );
+    assert_eq!(code, exit_code::USAGE_OR_VALIDATION as i32);
+    assert!(
+        env["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cu-conflict")
+    );
+
+    // Including only cr-clean keeps `has_coderabbit_cli = true`, so symlinked `.coderabbit.yaml`
+    // is refused with exit 3.
+    let (code, _) = run_with(
+        &[
+            "--profile",
+            "cr-clean",
+            "--instructions",
+            ".coderabbit/instructions/guide.md",
+        ],
+        "c4.json",
+    );
+    assert_eq!(code, exit_code::OVERWRITE_OR_SYMLINK as i32);
+
+    // Excluding all conflicting profiles AND all coderabbit-cli profiles lets `--instructions`
+    // succeed on cu-clean without touching symlinked `.coderabbit.yaml`.
+    let (code, env) = run_with(
+        &[
+            "--exclude",
+            "cr-conflict",
+            "--exclude",
+            "gp-conflict",
+            "--exclude",
+            "cu-conflict",
+            "--exclude",
+            "cr-clean",
+            "--instructions",
+            ".coderabbit/instructions/guide.md",
+        ],
+        "c5.json",
+    );
+    assert_eq!(code, 0, "env: {env}");
+    assert_eq!(env["data"]["profile"], "cu-clean");
+
+    // Excluding all `--fresh`-capable profiles (keeping only `cmd`) makes `--fresh` exit 2.
+    let (code, env) = run_with(&["--profile", "cmd", "--fresh"], "c6.json");
+    assert_eq!(code, exit_code::USAGE_OR_VALIDATION as i32);
+    assert!(
+        env["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--fresh")
+    );
+
+    // Keeping only `cmd` with `--instructions` exits 2 (no instructions-capable profile).
+    let (code, env) = run_with(
+        &[
+            "--profile",
+            "cmd",
+            "--instructions",
+            ".coderabbit/instructions/guide.md",
+        ],
+        "c7.json",
+    );
+    assert_eq!(code, exit_code::USAGE_OR_VALIDATION as i32);
+    assert!(
+        env["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--instructions")
+    );
+}
