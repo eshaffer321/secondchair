@@ -726,6 +726,9 @@ fn validation_error_meta(err: &ValidationError) -> ErrorMeta {
         | ValidationError::CodeRabbitProfileConfigConflict { .. }
         | ValidationError::GreptileProfileInstructionsConflict { .. }
         | ValidationError::CubicProfilePromptConflict { .. }
+        | ValidationError::UnknownProfileFilter { .. }
+        | ValidationError::ConflictingProfileFilter { .. }
+        | ValidationError::EmptyFilteredProfiles
         | ValidationError::ConflictingVerbosityFlags
         | ValidationError::DuplicateProviderName { .. }
         | ValidationError::ProviderAdapterMismatch { .. }
@@ -4521,6 +4524,14 @@ mod tests {
             CliError::Validation(ValidationError::InvalidEnvVarName {
                 field: "profiles.claude.api_key_env".to_owned(),
             }),
+            CliError::Validation(ValidationError::UnknownProfileFilter {
+                flag: "--profile",
+                profile: ProviderName::try_from("missing").unwrap(),
+            }),
+            CliError::Validation(ValidationError::ConflictingProfileFilter {
+                profile: ProviderName::try_from("claude").unwrap(),
+            }),
+            CliError::Validation(ValidationError::EmptyFilteredProfiles),
             CliError::Config(ConfigError::NotFound {
                 path: PathBuf::from(format!("/tmp/{sentinel}")),
             }),
