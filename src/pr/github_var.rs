@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::clock::{Clock, SystemClock};
 use crate::config::validate::is_valid_env_var_name;
@@ -70,6 +70,7 @@ pub struct GithubActionsVarStore {
     variable_name: String,
     clock: Arc<dyn Clock>,
     exists: AtomicBool,
+    last_state_bytes: AtomicUsize,
 }
 
 impl fmt::Debug for GithubActionsVarStore {
@@ -78,6 +79,10 @@ impl fmt::Debug for GithubActionsVarStore {
             .field("repo", &self.repo)
             .field("variable_name", &self.variable_name)
             .field("exists", &self.exists.load(Ordering::Acquire))
+            .field(
+                "last_state_bytes",
+                &self.last_state_bytes.load(Ordering::Acquire),
+            )
             .field("github_write", &"[REDACTED]")
             .finish()
     }
@@ -114,6 +119,7 @@ impl GithubActionsVarStore {
             variable_name,
             clock,
             exists: AtomicBool::new(false),
+            last_state_bytes: AtomicUsize::new(0),
         })
     }
 
@@ -135,6 +141,13 @@ impl GithubActionsVarStore {
         self.exists.load(Ordering::Acquire)
     }
 
+    /// Returns the byte length of the most recently loaded or persisted state
+    /// payload (`0` when the variable has not been loaded or does not exist).
+    #[must_use]
+    pub fn last_state_bytes(&self) -> usize {
+        self.last_state_bytes.load(Ordering::Acquire)
+    }
+
     /// Loads and validates [`PrState`] via
     /// `GET /repos/{owner}/{repo}/actions/variables/{name}`.
     ///
@@ -149,10 +162,14 @@ impl GithubActionsVarStore {
         {
             Ok(var) => {
                 self.exists.store(true, Ordering::Release);
-                PrState::from_json_str(&var.value)
+                let state = PrState::from_json_str(&var.value)?;
+                self.last_state_bytes
+                    .store(var.value.len(), Ordering::Release);
+                Ok(state)
             }
             Err(GitHubError::NotFound) => {
                 self.exists.store(false, Ordering::Release);
+                self.last_state_bytes.store(0, Ordering::Release);
                 Ok(PrState::empty(self.clock.now()))
             }
             Err(err) => Err(StateError::GitHub(err)),
@@ -181,9 +198,14 @@ impl GithubActionsVarStore {
                 .update_actions_variable(&self.repo, &self.variable_name, &payload)
                 .await
             {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    self.last_state_bytes
+                        .store(payload.len(), Ordering::Release);
+                    Ok(())
+                }
                 Err(GitHubError::NotFound) => {
                     self.exists.store(false, Ordering::Release);
+                    self.last_state_bytes.store(0, Ordering::Release);
                     self.create(&payload).await
                 }
                 Err(err) => Err(StateError::GitHub(err)),
@@ -201,6 +223,8 @@ impl GithubActionsVarStore {
         {
             Ok(()) => {
                 self.exists.store(true, Ordering::Release);
+                self.last_state_bytes
+                    .store(payload.len(), Ordering::Release);
                 Ok(())
             }
             Err(GitHubError::HttpStatus { status: 409 | 422 }) => Err(StateError::Conflict),

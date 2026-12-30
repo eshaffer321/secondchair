@@ -28,12 +28,13 @@ use crate::cli::doctor::{
 };
 use crate::cli::init::{InitArgs, check_config_not_sync_target, run_init_with_context};
 use crate::cli::output::{
-    BucketStatusEntry, InitReport, JsonEnvelope, JsonError, RemoteProviderStatusEntry,
-    RemoteResetReport, RemoteStatusReport, ResetReport, StatusReport, dispatch_report_error,
-    reconcile_batch_error, run_report_error, write_human_dispatch, write_human_error,
-    write_human_init, write_human_reconcile, write_human_reconcile_batch, write_human_remote_reset,
-    write_human_remote_status, write_human_reset, write_human_run, write_human_status,
-    write_human_sync, write_human_sync_check, write_human_sync_dry_run, write_json_envelope,
+    BucketStatusEntry, InitReport, JsonEnvelope, JsonError, RemotePendingDispatchEntry,
+    RemoteProviderStatusEntry, RemoteResetReport, RemoteStatusReport, ResetReport, StatusReport,
+    dispatch_report_error, reconcile_batch_error, run_report_error, write_human_dispatch,
+    write_human_error, write_human_init, write_human_reconcile, write_human_reconcile_batch,
+    write_human_remote_reset, write_human_remote_status, write_human_reset, write_human_run,
+    write_human_status, write_human_sync, write_human_sync_check, write_human_sync_dry_run,
+    write_json_envelope,
 };
 use crate::clock::Clock;
 use crate::compiler::lockfile::{
@@ -75,7 +76,10 @@ use crate::local::state::{
 };
 use crate::local::subprocess::{GIT_QUERY_TIMEOUT, run_git_query};
 use crate::local::{LocalRunOptions, LocalRunReport, LocalRuntime, run_local};
-use crate::pr::compact::{CompactionConfig, DEFAULT_MAX_BYTES};
+use crate::pr::compact::{
+    CompactionConfig, CompactionMode, CompactionTier, classify_budget_warning,
+    dry_run_compaction_tier, state_budget_warning, usage_basis_points,
+};
 use crate::pr::dispatch::{DispatchOptions, dispatch_pr};
 use crate::pr::github_var::{
     DEFAULT_STATE_VARIABLE_NAME, GithubActionsVarStore, is_github_actions,
@@ -86,10 +90,14 @@ use crate::pr::state::{AuthorCooldown, PR_STATE_SCHEMA_VERSION, PrState};
 use crate::pr::transitions::{PrResetOptions, RoutingPolicy, TransitionContext, reset_providers};
 use crate::pr::{DispatchReport, PrRuntime, ReconcileBatchReport, ReconcileOutcome};
 use crate::quota::{
-    ONE_HOUR, QuotaLimits, SEVEN_DAYS, count_in_rolling_window, effective_monthly_count,
-    is_valid_monthly_window_start, monthly_window_bounds, truncate_seconds,
+    NextSlotInput, NextSlotStatus, ONE_HOUR, QuotaLimits, SEVEN_DAYS, TWENTY_FOUR_HOURS,
+    age_seconds, compute_next_slot, count_in_rolling_window, count_retained_in_window,
+    effective_monthly_count, is_valid_monthly_window_start, monthly_window_bounds, seconds_until,
+    truncate_seconds,
 };
-use crate::types::{BucketId, CommitSha, PrNumber, ProviderKind, ProviderName, RepoSlug, ResetDay};
+use crate::types::{
+    AttemptStatus, BucketId, CommitSha, PrNumber, ProviderKind, ProviderName, RepoSlug, ResetDay,
+};
 
 const FILE_BACKEND_NAME: &str = "file";
 const GITHUB_VAR_BACKEND_NAME: &str = "github_actions_var";
@@ -1814,9 +1822,8 @@ async fn execute_status(
 
     let store = FileLocalStore::with_clock(state_path.clone(), Arc::clone(&clock))
         .with_cancel_flag(cancelled);
-    let (mut state, state_exists) = store.load_with_exists().await?;
+    let (state, state_exists) = store.load_with_exists().await?;
     let now = truncate_seconds(clock.now());
-    state.prune_expired(now);
 
     let report = build_status_report(&state_path, state_exists, &state, user_cfg.as_ref(), now);
     Ok(CommandExecution {
@@ -1970,9 +1977,11 @@ async fn execute_remote_status(
     let variable_name = repo_cfg.as_ref().map_or(DEFAULT_STATE_VARIABLE_NAME, |c| {
         c.state.variable_name.as_str()
     });
-    let max_bytes = repo_cfg
+    let compaction = repo_cfg
         .as_ref()
-        .map_or(DEFAULT_MAX_BYTES, |c| c.state.max_bytes);
+        .map_or_else(CompactionConfig::default, |c| {
+            c.state.to_compaction_config()
+        });
     let gh_cfg = build_remote_github_config(
         repo_cfg.as_ref(),
         Arc::clone(&clock),
@@ -1991,6 +2000,7 @@ async fn execute_remote_status(
     )?;
     let state = store.load().await.map_err(EngineError::from)?;
     let state_exists = store.exists();
+    let loaded_state_bytes = store.last_state_bytes();
     let now = truncate_seconds(clock.now());
 
     let findings = detect_native_auto_review_for_config(&worktree_root, repo_cfg.as_ref());
@@ -1999,13 +2009,23 @@ async fn execute_remote_status(
     let report = build_remote_status_report(
         repo,
         variable_name,
-        max_bytes,
+        &compaction,
         state_exists,
+        loaded_state_bytes,
         &state,
         repo_cfg.as_ref(),
         findings,
         now,
     );
+    if let Some(budget_warning) = state_budget_warning(
+        variable_name,
+        state_exists,
+        report.state_bytes,
+        compaction.max_bytes,
+        compaction.reserve_headroom_bytes,
+    ) {
+        warnings.push(budget_warning);
+    }
     Ok(CommandExecution {
         command: "status",
         report: CommandReport::RemoteStatus(Box::new(report)),
@@ -2021,7 +2041,7 @@ async fn execute_dispatch(
     clock: Arc<dyn Clock>,
     #[cfg(any(test, feature = "test-support"))] overrides: Option<&TestEndpointOverrides>,
 ) -> Result<CommandExecution, CliError> {
-    let warnings = remote_local_flag_warnings(paths, "dispatch");
+    let mut warnings = remote_local_flag_warnings(paths, "dispatch");
     let worktree_root = resolve_worktree_root(cwd, env.as_ref()).await;
     let repo_cfg = load_required_repo_config(paths.config.as_deref(), &worktree_root)?;
     validate_remote_trust_if_configured(
@@ -2067,6 +2087,16 @@ async fn execute_dispatch(
     )
     .await?;
 
+    if let Some(budget_warning) = state_budget_warning(
+        &repo_cfg.state.variable_name,
+        store.exists(),
+        store.last_state_bytes(),
+        repo_cfg.state.max_bytes,
+        repo_cfg.state.reserve_headroom_bytes,
+    ) {
+        warnings.push(budget_warning);
+    }
+
     Ok(CommandExecution {
         command: "dispatch",
         report: CommandReport::Dispatch {
@@ -2085,7 +2115,7 @@ async fn execute_reconcile(
     clock: Arc<dyn Clock>,
     #[cfg(any(test, feature = "test-support"))] overrides: Option<&TestEndpointOverrides>,
 ) -> Result<CommandExecution, CliError> {
-    let warnings = remote_local_flag_warnings(paths, "reconcile");
+    let mut warnings = remote_local_flag_warnings(paths, "reconcile");
     let worktree_root = resolve_worktree_root(cwd, env.as_ref()).await;
     let repo_cfg = load_required_repo_config(paths.config.as_deref(), &worktree_root)?;
     validate_remote_trust_if_configured(
@@ -2153,6 +2183,16 @@ async fn execute_reconcile(
         .await?;
         CommandReport::ReconcileBatch(batch)
     };
+
+    if let Some(budget_warning) = state_budget_warning(
+        &repo_cfg.state.variable_name,
+        store.exists(),
+        store.last_state_bytes(),
+        repo_cfg.state.max_bytes,
+        repo_cfg.state.reserve_headroom_bytes,
+    ) {
+        warnings.push(budget_warning);
+    }
 
     Ok(CommandExecution {
         command: "reconcile",
@@ -2411,14 +2451,18 @@ pub(crate) fn read_github_token(
 fn build_remote_status_report(
     repo: &RepoSlug,
     variable_name: &str,
-    max_bytes: usize,
+    compaction: &CompactionConfig,
     state_exists: bool,
+    loaded_state_bytes: usize,
     state: &PrState,
     repo_cfg: Option<&RepoConfig>,
     findings: Vec<crate::config::detect::AutoReviewFinding>,
     now: DateTime<Utc>,
 ) -> RemoteStatusReport {
+    let routing_policy =
+        repo_cfg.map_or_else(RoutingPolicy::default, |c| c.routing.to_routing_policy());
     let mut configured: BTreeMap<ProviderName, &RepoProviderConfig> = BTreeMap::new();
+    let mut provider_timeouts: BTreeMap<ProviderName, Option<u64>> = BTreeMap::new();
     let mut all_providers: BTreeSet<ProviderName> = state.providers.keys().cloned().collect();
     let mut ordered_providers: Vec<ProviderName> = Vec::new();
 
@@ -2428,6 +2472,7 @@ fn build_remote_status_report(
             if all_providers.insert(name.clone()) || !configured.contains_key(&name) {
                 ordered_providers.push(name.clone());
             }
+            provider_timeouts.insert(name.clone(), p.timeout_seconds());
             configured.insert(name, p);
         }
     }
@@ -2443,12 +2488,15 @@ fn build_remote_status_report(
         let state_entry = state.providers.get(&name);
         let limits = cfg_entry.map(RepoProviderConfig::quota_limits);
         let reset_day = limits.map_or_else(ResetDay::default, |l| l.reset_day);
+        let enabled = cfg_entry.map(RepoProviderConfig::enabled);
 
         let (
             hourly_count,
             rolling_7d_count,
             monthly_count,
             monthly_window_start,
+            raw_monthly_window_start,
+            raw_monthly_count,
             consecutive_timeouts,
             cooldown_until,
             cooldown_kind,
@@ -2495,6 +2543,8 @@ fn build_remote_status_report(
                     d7,
                     m_count,
                     m_start,
+                    p.monthly_window_start,
+                    p.monthly_count,
                     p.consecutive_timeouts,
                     cd_until,
                     cd_kind,
@@ -2511,6 +2561,8 @@ fn build_remote_status_report(
                 0,
                 0,
                 None,
+                None,
+                0,
                 0,
                 None,
                 None,
@@ -2523,10 +2575,38 @@ fn build_remote_status_report(
             ),
         };
 
+        let author_cooldown_expires_in_seconds = author_cooldowns
+            .values()
+            .filter_map(|ac| seconds_until(ac.cooldown_until, now))
+            .max();
+
+        // Provider-wide `next_slot_at` intentionally excludes `author_cooldowns`
+        // (ADR-009) and is `ReadyNow` (`None`) for explicitly disabled providers
+        // (rendered as `-` in human output).
+        let next_slot_status = if enabled == Some(false) {
+            NextSlotStatus::ReadyNow
+        } else {
+            let timestamps = state_entry.map_or(&[][..], |p| p.dispatch_timestamps.as_slice());
+            compute_next_slot(&NextSlotInput {
+                now,
+                cooldown_until,
+                exhausted_until,
+                dispatch_timestamps: timestamps,
+                monthly_window_start: raw_monthly_window_start,
+                monthly_count: raw_monthly_count,
+                limits,
+            })
+        };
+        let next_slot_at = next_slot_status.ready_at();
+        let next_slot_in_seconds = next_slot_at.and_then(|at| seconds_until(at, now));
+        let next_slot_blocked_indefinitely = next_slot_status.is_blocked_indefinitely();
+        let last_dispatched_age_seconds = last_dispatched_at.map(|ts| age_seconds(ts, now));
+        let last_succeeded_age_seconds = last_succeeded_at.map(|ts| age_seconds(ts, now));
+
         providers.push(RemoteProviderStatusEntry {
             provider: name,
             kind: cfg_entry.map(RepoProviderConfig::kind),
-            enabled: cfg_entry.map(RepoProviderConfig::enabled),
+            enabled,
             configured: cfg_entry.is_some(),
             hourly_count,
             hourly_cap: limits.and_then(|l| l.hourly_cap).map(NonZeroU32::get),
@@ -2537,22 +2617,91 @@ fn build_remote_status_report(
             monthly_window_start,
             reset_day: limits.and_then(|l| l.monthly_cap.map(|_| l.reset_day)),
             consecutive_timeouts,
+            timeout_breaker_threshold: routing_policy.timeout_breaker_threshold,
             cooldown_until,
             cooldown_kind,
             cooldown_reason,
             exhausted_until,
             exhausted_reason,
             author_cooldowns,
+            author_cooldown_expires_in_seconds,
+            next_slot_at,
+            next_slot_in_seconds,
+            next_slot_blocked_indefinitely,
             last_dispatched_at,
             last_succeeded_at,
+            last_dispatched_age_seconds,
+            last_succeeded_age_seconds,
         });
     }
 
-    let state_bytes = if state_exists {
-        state.to_json_bytes().map_or(0, |b| b.len())
+    // Use the exact loaded Actions variable payload length so `status --repo`,
+    // `dispatch`, `reconcile`, and `doctor` agree even if remote JSON contains
+    // non-compact whitespace.
+    let state_bytes = if state_exists { loaded_state_bytes } else { 0 };
+    let max_bytes = compaction.max_bytes;
+    let reserve_headroom_bytes = compaction.reserve_headroom_bytes;
+    let submitting_limit_bytes = compaction.effective_limit(CompactionMode::ReserveSubmitting);
+    let submitting_usage_bps = if state_exists {
+        usage_basis_points(state_bytes, submitting_limit_bytes)
     } else {
         0
     };
+    let max_usage_bps = if state_exists {
+        usage_basis_points(state_bytes, max_bytes)
+    } else {
+        0
+    };
+    let budget_warning_level =
+        classify_budget_warning(state_exists, state_bytes, max_bytes, reserve_headroom_bytes);
+    let (compaction_tier, projected_compacted_bytes) = if state_exists {
+        // When `.secondchair.toml` is absent, treat existing `state.providers`
+        // keys as configured so dry-run compaction does not falsely classify
+        // idle providers as orphans (`RoutinePrune`).
+        let configured_limits: BTreeMap<ProviderName, QuotaLimits> = match repo_cfg {
+            Some(cfg) => cfg.quota_limits_map(),
+            None => state
+                .providers
+                .keys()
+                .cloned()
+                .map(|name| (name, QuotaLimits::default()))
+                .collect(),
+        };
+        let dry = dry_run_compaction_tier(state, &configured_limits, compaction, now);
+        (dry.tier, dry.compacted_bytes)
+    } else {
+        (CompactionTier::None, None)
+    };
+
+    let pending_dispatches = state
+        .pending_dispatches
+        .values()
+        .map(|receipt| {
+            let provider_timeout = provider_timeouts
+                .get(&receipt.provider)
+                .copied()
+                .flatten()
+                .unwrap_or(routing_policy.timeout_seconds);
+            let age = age_seconds(receipt.dispatched_at, now);
+            let in_progress_age = receipt
+                .first_in_progress_at
+                .map(|fip| age_seconds(fip, now));
+            let (timeout_seconds, overdue) = match (receipt.status, in_progress_age) {
+                (AttemptStatus::Pending, Some(ip_age)) => (
+                    routing_policy.hard_timeout_seconds,
+                    ip_age >= routing_policy.hard_timeout_seconds,
+                ),
+                _ => (provider_timeout, age >= provider_timeout),
+            };
+            RemotePendingDispatchEntry {
+                receipt: receipt.clone(),
+                age_seconds: age,
+                in_progress_age_seconds: in_progress_age,
+                timeout_seconds,
+                overdue,
+            }
+        })
+        .collect();
 
     RemoteStatusReport {
         backend: GITHUB_VAR_BACKEND_NAME,
@@ -2569,8 +2718,15 @@ fn build_remote_status_report(
         updated_at: state_exists.then_some(truncate_seconds(state.updated_at)),
         state_bytes,
         max_bytes,
+        reserve_headroom_bytes,
+        submitting_limit_bytes,
+        submitting_usage_bps,
+        max_usage_bps,
+        budget_warning_level,
+        compaction_tier,
+        projected_compacted_bytes,
         providers,
-        pending_dispatches: state.pending_dispatches.values().cloned().collect(),
+        pending_dispatches,
         findings,
     }
 }
@@ -2752,6 +2908,7 @@ struct ConfiguredBucketMeta {
     rolling_7d_cap: Option<NonZeroU32>,
     monthly_cap: Option<NonZeroU32>,
     reset_day: Option<ResetDay>,
+    min_credits_per_dispatch: Option<NonZeroU32>,
 }
 
 fn build_status_report(
@@ -2774,6 +2931,11 @@ fn build_status_report(
             meta.rolling_7d_cap = profile.rolling_7d_cap();
             meta.monthly_cap = profile.monthly_cap();
             meta.reset_day = Some(profile.reset_day());
+            let credits = profile.credits_per_dispatch();
+            meta.min_credits_per_dispatch = Some(match meta.min_credits_per_dispatch {
+                Some(existing) => existing.min(credits),
+                None => credits,
+            });
         }
     }
 
@@ -2789,23 +2951,91 @@ fn build_status_report(
         let entry = state.buckets.get(&bucket_id);
         let reset_day = meta.as_ref().and_then(|m| m.reset_day).unwrap_or_default();
 
-        let (hourly_count, rolling_7d_count, monthly_count, monthly_window_start) = match entry {
+        let (
+            hourly_count,
+            rolling_7d_count,
+            retained_runs_1h,
+            retained_runs_24h,
+            retained_runs_7d,
+            monthly_count,
+            monthly_window_start,
+            raw_monthly_window_start,
+            raw_monthly_count,
+            cooldown_until,
+            cooldown_kind,
+            cooldown_reason,
+            last_dispatched_at,
+            last_succeeded_at,
+        ) = match entry {
             Some(b) => {
                 let h = count_in_rolling_window(&b.dispatch_timestamps, now, ONE_HOUR);
                 let d7 = count_in_rolling_window(&b.dispatch_timestamps, now, SEVEN_DAYS);
+                let r1h = count_retained_in_window(&b.dispatch_timestamps, now, ONE_HOUR);
+                let r24h = count_retained_in_window(&b.dispatch_timestamps, now, TWENTY_FOUR_HOURS);
+                let r7d = count_retained_in_window(&b.dispatch_timestamps, now, SEVEN_DAYS);
                 let (m_count, m_start) = effective_monthly_display(
                     b.monthly_window_start,
                     b.monthly_count,
                     now,
                     reset_day,
                 );
-                (h, d7, m_count, m_start)
+                let (cd_until, cd_kind, cd_reason) = b
+                    .cooldown_until
+                    .filter(|&u| truncate_seconds(u) > now)
+                    .map_or((None, None, None), |u| {
+                        (
+                            Some(truncate_seconds(u)),
+                            b.cooldown_kind,
+                            b.cooldown_reason,
+                        )
+                    });
+                (
+                    h,
+                    d7,
+                    r1h,
+                    r24h,
+                    r7d,
+                    m_count,
+                    m_start,
+                    b.monthly_window_start,
+                    b.monthly_count,
+                    cd_until,
+                    cd_kind,
+                    cd_reason,
+                    b.last_dispatched_at,
+                    b.last_succeeded_at,
+                )
             }
-            None => (0, 0, 0, None),
+            None => (
+                0, 0, 0, 0, 0, 0, None, None, 0, None, None, None, None, None,
+            ),
         };
 
         let active_reservations = active_by_bucket.get(&bucket_id).copied().unwrap_or(0);
         let is_configured = meta.is_some();
+        let limits = meta.as_ref().map(|m| QuotaLimits {
+            hourly_cap: m.hourly_cap,
+            rolling_7d_cap: m.rolling_7d_cap,
+            monthly_cap: m.monthly_cap,
+            reset_day: m.reset_day.unwrap_or_default(),
+            credits_per_dispatch: m.min_credits_per_dispatch.unwrap_or(NonZeroU32::MIN),
+        });
+        let timestamps = entry.map_or(&[][..], |b| b.dispatch_timestamps.as_slice());
+        let next_slot_status = compute_next_slot(&NextSlotInput {
+            now,
+            cooldown_until,
+            exhausted_until: None,
+            dispatch_timestamps: timestamps,
+            monthly_window_start: raw_monthly_window_start,
+            monthly_count: raw_monthly_count,
+            limits,
+        });
+        let next_slot_at = next_slot_status.ready_at();
+        let next_slot_in_seconds = next_slot_at.and_then(|at| seconds_until(at, now));
+        let next_slot_blocked_indefinitely = next_slot_status.is_blocked_indefinitely();
+        let last_dispatched_age_seconds = last_dispatched_at.map(|ts| age_seconds(ts, now));
+        let last_succeeded_age_seconds = last_succeeded_at.map(|ts| age_seconds(ts, now));
+
         let (profiles, hourly_cap, rolling_7d_cap, monthly_cap, reported_reset_day) = match meta {
             Some(m) => (
                 m.profiles,
@@ -2830,11 +3060,19 @@ fn build_status_report(
             monthly_window_start,
             reset_day: reported_reset_day,
             active_reservations,
-            cooldown_until: entry.and_then(|b| b.cooldown_until),
-            cooldown_kind: entry.and_then(|b| b.cooldown_kind),
-            cooldown_reason: entry.and_then(|b| b.cooldown_reason),
-            last_dispatched_at: entry.and_then(|b| b.last_dispatched_at),
-            last_succeeded_at: entry.and_then(|b| b.last_succeeded_at),
+            cooldown_until,
+            cooldown_kind,
+            cooldown_reason,
+            last_dispatched_at,
+            last_succeeded_at,
+            retained_runs_1h,
+            retained_runs_24h,
+            retained_runs_7d,
+            next_slot_at,
+            next_slot_in_seconds,
+            next_slot_blocked_indefinitely,
+            last_dispatched_age_seconds,
+            last_succeeded_age_seconds,
         });
     }
 

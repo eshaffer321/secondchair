@@ -18,8 +18,8 @@ use secondchair::clock::Clock;
 use secondchair::env::EnvLookup;
 use secondchair::error::exit_code;
 use secondchair::pr::state::{
-    AttemptLedgerEntry, PR_STATE_SCHEMA_VERSION, PendingReceipt, PrProviderState, PrState,
-    format_attempt_id, ledger_key,
+    AttemptLedgerEntry, AuthorCooldown, PR_STATE_SCHEMA_VERSION, PendingReceipt, PrProviderState,
+    PrState, format_attempt_id, ledger_key,
 };
 use secondchair::types::{
     AttemptStatus, CommitSha, CooldownKind, PrNumber, ProviderKind, ProviderName, TriggerMode,
@@ -1510,4 +1510,946 @@ api_key_env = "ALT_GREPTILE_KEY"
     assert_no_sentinels(&String::from_utf8(out).unwrap());
     assert_no_sentinels(&String::from_utf8(err_buf).unwrap());
     assert_logs_captured_and_redacted(logs, approved_log_start);
+}
+
+fn sha_n(n: usize) -> CommitSha {
+    format!("{n:040x}").parse().unwrap()
+}
+
+fn build_m06_synthetic_state(now: DateTime<Utc>) -> PrState {
+    let mut state = PrState::empty_for_repo(123456, now);
+    state.revision = 1_000;
+
+    let cr_name = ProviderName::try_from("coderabbit").unwrap();
+    let gr_name = ProviderName::try_from("greptile").unwrap();
+    let cu_name = ProviderName::try_from("cubic").unwrap();
+    let so_name = ProviderName::try_from("sourcery").unwrap();
+
+    let mut cr = PrProviderState {
+        consecutive_timeouts: 2,
+        last_dispatched_at: Some(now - TimeDelta::minutes(1)),
+        last_succeeded_at: Some(now - TimeDelta::minutes(21)),
+        ..PrProviderState::default()
+    };
+    for i in 0..500usize {
+        let ts = if i < 50 {
+            now - TimeDelta::seconds((i as i64) * 60 + 1)
+        } else {
+            now - TimeDelta::hours(2) - TimeDelta::seconds(i as i64)
+        };
+        cr.dispatch_timestamps.push(ts);
+    }
+    for i in 0..20usize {
+        cr.author_cooldowns.insert(
+            format!("author-{i:02}"),
+            AuthorCooldown {
+                cooldown_until: now + TimeDelta::minutes(30),
+                reason: "rate_limited".to_owned(),
+            },
+        );
+    }
+    state.providers.insert(cr_name.clone(), cr);
+    state.providers.insert(
+        gr_name,
+        PrProviderState {
+            monthly_window_start: Some(utc(2026, 12, 1, 0, 0, 0)),
+            monthly_count: 120,
+            ..PrProviderState::default()
+        },
+    );
+    state.providers.insert(cu_name, PrProviderState::default());
+    state.providers.insert(so_name, PrProviderState::default());
+
+    for i in 1..=100usize {
+        let s = sha_n(i);
+        let pr_num = PrNumber::try_from(i as u64).unwrap();
+        let is_pending = i <= 20;
+        state.attempt_ledger.push(AttemptLedgerEntry {
+            pr_number: pr_num,
+            sha: s.clone(),
+            last_attempt: 1,
+            attempted_providers: vec![cr_name.clone()],
+            completed_provider: (!is_pending).then(|| cr_name.clone()),
+            terminal_state: None,
+            exhausted_notified: false,
+            updated_at: now - TimeDelta::minutes(i as i64),
+        });
+        if is_pending {
+            state.pending_dispatches.insert(
+                pr_num,
+                PendingReceipt {
+                    attempt_id: format_attempt_id(pr_num, &s, 1),
+                    pr_number: pr_num,
+                    sha: s,
+                    provider: cr_name.clone(),
+                    provider_kind: ProviderKind::CodeRabbit,
+                    trigger_mode: TriggerMode::Comment,
+                    attempt: 1,
+                    status: AttemptStatus::Pending,
+                    pr_author: format!("author-{:02}", i % 20),
+                    dispatched_at: now - TimeDelta::minutes(i as i64),
+                    first_in_progress_at: None,
+                    trigger_comment_id: Some(1_000_000 + i as u64),
+                    baseline_check_run_id: None,
+                    baseline_status_id: None,
+                    baseline_review_id: None,
+                    remote_review_id: None,
+                    charged_window_start: None,
+                    charged_credits: 0,
+                    reservation_settled: false,
+                },
+            );
+        }
+    }
+    state
+}
+
+fn build_state_targeting_bytes(now: DateTime<Utc>, target_bytes: usize) -> PrState {
+    let mut state = PrState::empty_for_repo(123456, now);
+    state.revision = 50;
+    let cr = ProviderName::try_from("coderabbit").unwrap();
+    let mut p = PrProviderState {
+        last_dispatched_at: Some(now - TimeDelta::minutes(3)),
+        ..PrProviderState::default()
+    };
+    // Add a per-author cooldown to verify raw author logins never leak into budget warnings.
+    p.author_cooldowns.insert(
+        "private-author-login".to_owned(),
+        AuthorCooldown {
+            cooldown_until: now + TimeDelta::minutes(25),
+            reason: "rate_limited".to_owned(),
+        },
+    );
+    state.providers.insert(cr.clone(), p);
+
+    let mut i = 1usize;
+    while state.to_json_bytes().unwrap().len() < target_bytes {
+        let pr_num = PrNumber::try_from(100 + i as u64).unwrap();
+        state.attempt_ledger.push(AttemptLedgerEntry {
+            pr_number: pr_num,
+            sha: sha_n(100 + i),
+            last_attempt: 1,
+            attempted_providers: vec![cr.clone()],
+            completed_provider: Some(cr.clone()),
+            terminal_state: None,
+            exhausted_notified: false,
+            updated_at: now - TimeDelta::minutes(i as i64),
+        });
+        i += 1;
+    }
+    state
+}
+
+#[tokio::test]
+async fn status_repo_m06_reports_read_only_compaction_tier_budget_gauge_and_overdue_pending() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join(".secondchair.toml"),
+        r#"
+schema_version = 1
+
+[state]
+variable_name = "SECONDCHAIR_STATE"
+max_bytes = 44000
+reserve_headroom_bytes = 2048
+
+[routing]
+timeout_seconds = 300
+hard_timeout_seconds = 900
+timeout_breaker_threshold = 3
+comment_marker_idempotency = false
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+enabled = true
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+api_base_url = "https://api.greptile.com"
+api_key_env = "GREPTILE_API_KEY"
+repository_id = "repo-1"
+monthly_cap = 500
+credits_per_dispatch = 1
+reset_day = 1
+
+[[providers]]
+name = "cubic"
+kind = "cubic"
+enabled = true
+
+[[providers]]
+name = "sourcery"
+kind = "sourcery"
+enabled = true
+"#,
+    )
+    .unwrap();
+
+    let now = utc(2026, 12, 17, 12, 0, 0);
+    let state = build_m06_synthetic_state(now);
+    let raw_before = state.to_json_bytes().unwrap();
+    let raw_len = raw_before.len();
+    assert!(
+        (43_000..=44_000).contains(&raw_len),
+        "expected M0.6 synthetic state in 43..=44 KB band, got {raw_len}"
+    );
+    assert!(
+        raw_len > 41_952,
+        "M0.6 raw bytes ({raw_len}) must exceed 41,952 B Submitting limit"
+    );
+
+    let gh = MockServer::start().await;
+    // Strictly one read-only GET per call; zero POST/PATCH writes allowed.
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", &state)),
+        )
+        .expect(2)
+        .mount(&gh)
+        .await;
+
+    let env = Arc::new(MapEnv::from_pairs([(
+        "SECONDCHAIR_GITHUB_TOKEN",
+        WRITE_TOKEN_SENTINEL,
+    )]));
+    let clock = Arc::new(FixedClock(now));
+
+    let json_cli =
+        Cli::try_parse_from_checked(["secondchair", "--json", "status", "--repo", "acme/repo"])
+            .unwrap();
+    let exec = execute_with_test_urls(
+        &json_cli,
+        dir.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh, None),
+    )
+    .await
+    .unwrap();
+
+    // Source state bytes were never mutated.
+    assert_eq!(state.to_json_bytes().unwrap(), raw_before);
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        render_outcome(&json_cli, now, Ok(exec), &mut out, &mut err).unwrap(),
+        0
+    );
+    let stdout = String::from_utf8(out).unwrap();
+    assert_no_sentinels(&stdout);
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    let data = &parsed["data"];
+    assert_eq!(data["state_bytes"], raw_len);
+    assert_eq!(data["max_bytes"], 44_000);
+    assert_eq!(data["reserve_headroom_bytes"], 2_048);
+    assert_eq!(data["submitting_limit_bytes"], 41_952);
+    assert!(data["submitting_usage_bps"].as_u64().unwrap() > 10_000);
+    assert_eq!(data["budget_warning_level"], "critical");
+    assert_eq!(data["compaction_tier"], "trim_timestamps");
+    assert!(
+        data["projected_compacted_bytes"].as_u64().unwrap() <= 41_952,
+        "projected compaction should fit within submitting limit"
+    );
+
+    // Budget warning fires and NEVER leaks raw author logins.
+    let warnings = parsed["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(
+            |w| w.as_str().unwrap().contains("41952-byte Submitting limit")
+                && w.as_str().unwrap().contains("BudgetExceeded")
+        ),
+        "expected critical budget warning in {warnings:?}"
+    );
+    for warning in warnings {
+        let text = warning.as_str().unwrap();
+        assert!(
+            !text.contains("author-"),
+            "aggregate warning must not leak raw PR author logins: {text}"
+        );
+    }
+
+    // Active `author_cooldown` populates `author_cooldown_expires_in_seconds`
+    // without blocking provider-wide `next_slot_at`.
+    let cr = data["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "coderabbit")
+        .unwrap();
+    assert_eq!(cr["consecutive_timeouts"], 2);
+    assert_eq!(cr["timeout_breaker_threshold"], 3);
+    assert_eq!(cr["author_cooldown_expires_in_seconds"], 1_800);
+    assert!(cr.get("next_slot_at").is_none());
+    assert!(cr.get("next_slot_in_seconds").is_none());
+    assert_eq!(cr["last_dispatched_age_seconds"], 60);
+    assert_eq!(cr["last_succeeded_age_seconds"], 21 * 60);
+
+    // Pending receipts report exact age & overdue flag (PR #1 is 1m < 5m, PR #5 is 5m >= 5m).
+    let pending = data["pending_dispatches"].as_array().unwrap();
+    assert_eq!(pending.len(), 20);
+    let pr1 = pending.iter().find(|p| p["pr_number"] == 1).unwrap();
+    assert_eq!(pr1["age_seconds"], 60);
+    assert_eq!(pr1["timeout_seconds"], 300);
+    assert_eq!(pr1["overdue"], false);
+    let pr5 = pending.iter().find(|p| p["pr_number"] == 5).unwrap();
+    assert_eq!(pr5["age_seconds"], 300);
+    assert_eq!(pr5["timeout_seconds"], 300);
+    assert_eq!(pr5["overdue"], true);
+
+    // Human output renders ASCII gauge, compaction tier, timeout denominator, ages,
+    // overdue pending receipts, and zero raw author logins.
+    let human_cli =
+        Cli::try_parse_from_checked(["secondchair", "status", "--repo", "acme/repo"]).unwrap();
+    let human_exec =
+        execute_with_test_urls(&human_cli, dir.path(), env, clock, overrides_for(&gh, None))
+            .await
+            .unwrap();
+    let mut hout = Vec::new();
+    let mut herr = Vec::new();
+    assert_eq!(
+        render_outcome(&human_cli, now, Ok(human_exec), &mut hout, &mut herr).unwrap(),
+        0
+    );
+    let hout_str = String::from_utf8(hout).unwrap();
+    let herr_str = String::from_utf8(herr).unwrap();
+    assert!(hout_str.contains("Budget: [####################]"));
+    assert!(hout_str.contains("41952 B submitting limit"));
+    assert!(hout_str.contains("compaction: trim_timestamps"));
+    assert!(hout_str.contains("2/3"));
+    assert!(hout_str.contains("1m ago"));
+    assert!(hout_str.contains("21m ago"));
+    assert!(hout_str.contains("20 author cooldown(s) (expires in 30m)"));
+    assert!(hout_str.contains("OVERDUE (>= 5m)"));
+    assert!(!hout_str.contains("author-00"));
+    assert!(herr_str.contains("41952-byte Submitting limit"));
+    assert!(!herr_str.contains("author-00"));
+}
+
+#[tokio::test]
+async fn status_repo_next_slot_precedence_and_in_progress_hard_timeout_overdue() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join(".secondchair.toml"),
+        r#"
+schema_version = 1
+
+[routing]
+timeout_seconds = 300
+hard_timeout_seconds = 900
+timeout_breaker_threshold = 4
+comment_marker_idempotency = false
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+enabled = true
+hourly_cap = 2
+rolling_7d_cap = 3
+timeout_seconds = 180
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+api_base_url = "https://api.greptile.com"
+api_key_env = "GREPTILE_API_KEY"
+repository_id = "repo-1"
+monthly_cap = 5
+credits_per_dispatch = 1
+reset_day = 1
+
+[[providers]]
+name = "cubic"
+kind = "cubic"
+enabled = false
+"#,
+    )
+    .unwrap();
+
+    let now = utc(2026, 12, 18, 12, 0, 0);
+    let dec = utc(2026, 12, 1, 0, 0, 0);
+    let jan = utc(2027, 1, 1, 0, 0, 0);
+    let mut state = PrState::empty_for_repo(123456, now);
+    state.revision = 9;
+
+    let cr_name = ProviderName::try_from("coderabbit").unwrap();
+    let gr_name = ProviderName::try_from("greptile").unwrap();
+    let cu_name = ProviderName::try_from("cubic").unwrap();
+
+    // `coderabbit`: cooldown (+15m), hourly (+50m), 7d (+4d) -> 7d wins (+4d);
+    // plus active author_cooldown (+25m) tracked separately.
+    state.providers.insert(
+        cr_name.clone(),
+        PrProviderState {
+            cooldown_until: Some(now + TimeDelta::minutes(15)),
+            cooldown_kind: Some(CooldownKind::RateLimit),
+            cooldown_reason: Some("rate_limited".to_owned()),
+            author_cooldowns: BTreeMap::from([(
+                "alice".to_owned(),
+                AuthorCooldown {
+                    cooldown_until: now + TimeDelta::minutes(25),
+                    reason: "rate_limited".to_owned(),
+                },
+            )]),
+            dispatch_timestamps: vec![
+                now - TimeDelta::days(3),
+                now - TimeDelta::minutes(10),
+                now - TimeDelta::minutes(5),
+            ],
+            ..PrProviderState::default()
+        },
+    );
+
+    // `greptile`: monthly_cap exhausted (5/5) -> Jan 1 wins.
+    state.providers.insert(
+        gr_name.clone(),
+        PrProviderState {
+            monthly_window_start: Some(dec),
+            monthly_count: 5,
+            ..PrProviderState::default()
+        },
+    );
+
+    // `cubic` is disabled in config even though cooldown exists -> next_slot_at is None.
+    state.providers.insert(
+        cu_name,
+        PrProviderState {
+            cooldown_until: Some(now + TimeDelta::minutes(30)),
+            cooldown_kind: Some(CooldownKind::RateLimit),
+            cooldown_reason: Some("rate_limited".to_owned()),
+            ..PrProviderState::default()
+        },
+    );
+
+    // Two pending receipts:
+    // PR #21: Pending with first_in_progress_at 10m ago (< 15m hard_timeout, even though dispatched 20m ago) -> NOT overdue!
+    // PR #22: Pending with first_in_progress_at 15m ago (>= 15m hard_timeout) -> OVERDUE!
+    let mut r21 = make_pending(
+        21,
+        SHA_A,
+        "coderabbit",
+        ProviderKind::CodeRabbit,
+        TriggerMode::Comment,
+        1,
+        now - TimeDelta::minutes(20),
+    );
+    r21.first_in_progress_at = Some(now - TimeDelta::minutes(10));
+    let mut r22 = make_pending(
+        22,
+        SHA_B,
+        "coderabbit",
+        ProviderKind::CodeRabbit,
+        TriggerMode::Comment,
+        1,
+        now - TimeDelta::minutes(25),
+    );
+    r22.first_in_progress_at = Some(now - TimeDelta::minutes(15));
+    state.pending_dispatches.insert(r21.pr_number, r21);
+    state.pending_dispatches.insert(r22.pr_number, r22);
+    for (num, sha) in [(21u64, SHA_A), (22u64, SHA_B)] {
+        state.attempt_ledger.push(AttemptLedgerEntry {
+            pr_number: PrNumber::try_from(num).unwrap(),
+            sha: sha.parse().unwrap(),
+            last_attempt: 1,
+            attempted_providers: vec![cr_name.clone()],
+            completed_provider: None,
+            terminal_state: None,
+            exhausted_notified: false,
+            updated_at: now - TimeDelta::minutes(20),
+        });
+    }
+
+    let gh = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", &state)),
+        )
+        .mount(&gh)
+        .await;
+
+    let env = Arc::new(MapEnv::from_pairs([(
+        "SECONDCHAIR_GITHUB_TOKEN",
+        WRITE_TOKEN_SENTINEL,
+    )]));
+    let clock = Arc::new(FixedClock(now));
+    let cli =
+        Cli::try_parse_from_checked(["secondchair", "--json", "status", "--repo", "acme/repo"])
+            .unwrap();
+    let exec = execute_with_test_urls(&cli, dir.path(), env, clock, overrides_for(&gh, None))
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    render_outcome(&cli, now, Ok(exec), &mut out, &mut err).unwrap();
+    let parsed: Value = serde_json::from_slice(&out).unwrap();
+    let providers = parsed["data"]["providers"].as_array().unwrap();
+
+    let cr = providers
+        .iter()
+        .find(|p| p["provider"] == "coderabbit")
+        .unwrap();
+    assert_eq!(cr["timeout_breaker_threshold"], 4);
+    assert_eq!(
+        cr["next_slot_at"],
+        (now + TimeDelta::days(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    assert_eq!(cr["next_slot_in_seconds"], 4 * 86_400);
+    assert_eq!(cr["author_cooldown_expires_in_seconds"], 25 * 60);
+
+    let gr = providers
+        .iter()
+        .find(|p| p["provider"] == "greptile")
+        .unwrap();
+    assert_eq!(
+        gr["next_slot_at"],
+        jan.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    assert_eq!(gr["next_slot_in_seconds"], (jan - now).num_seconds());
+
+    let cu = providers.iter().find(|p| p["provider"] == "cubic").unwrap();
+    assert!(cu.get("next_slot_at").is_none());
+
+    let pending = parsed["data"]["pending_dispatches"].as_array().unwrap();
+    let p21 = pending.iter().find(|p| p["pr_number"] == 21).unwrap();
+    assert_eq!(p21["age_seconds"], 20 * 60);
+    assert_eq!(p21["in_progress_age_seconds"], 10 * 60);
+    assert_eq!(p21["timeout_seconds"], 900);
+    assert_eq!(p21["overdue"], false);
+
+    let p22 = pending.iter().find(|p| p["pr_number"] == 22).unwrap();
+    assert_eq!(p22["age_seconds"], 25 * 60);
+    assert_eq!(p22["in_progress_age_seconds"], 15 * 60);
+    assert_eq!(p22["timeout_seconds"], 900);
+    assert_eq!(p22["overdue"], true);
+}
+
+#[tokio::test]
+async fn budget_warnings_fire_at_80_and_95_percent_across_status_dispatch_and_reconcile() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".secondchair.toml"), base_repo_toml()).unwrap();
+    let now = utc(2026, 12, 18, 12, 0, 0);
+    let clock = Arc::new(FixedClock(now));
+    let ci_env = Arc::new(MapEnv::from_pairs([
+        ("GITHUB_ACTIONS", "true"),
+        ("GITHUB_TOKEN", READ_TOKEN_SENTINEL),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+        ("GREPTILE_API_KEY", GREPTILE_KEY_SENTINEL),
+    ]));
+
+    // Three deterministic state sizes against the default 41,952 B Submitting limit:
+    // - healthy: ~20 KB (< 80%, 0 warnings)
+    // - warn80:  ~34 KB (80%..95%, warning without BudgetExceeded)
+    // - crit95:  ~40 KB (>= 95%, critical warning mentioning BudgetExceeded)
+    let healthy = build_state_targeting_bytes(now, 20_000);
+    let warn80 = build_state_targeting_bytes(now, 34_000);
+    let crit95 = build_state_targeting_bytes(now, 40_000);
+
+    let h_len = healthy.to_json_bytes().unwrap().len();
+    let w_len = warn80.to_json_bytes().unwrap().len();
+    let c_len = crit95.to_json_bytes().unwrap().len();
+    assert!(h_len < 33_562, "healthy={h_len}");
+    assert!((33_562..39_855).contains(&w_len), "warn80={w_len}");
+    assert!((39_855..=41_952).contains(&c_len), "crit95={c_len}");
+
+    for (label, state, expect_warn, expect_critical) in [
+        ("healthy", &healthy, false, false),
+        ("warn80", &warn80, true, false),
+        ("crit95", &crit95, true, true),
+    ] {
+        // 1. `status --repo`
+        let gh_status = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", state)),
+            )
+            .mount(&gh_status)
+            .await;
+        let status_cli =
+            Cli::try_parse_from_checked(["secondchair", "--json", "status", "--repo", "acme/repo"])
+                .unwrap();
+        let status_exec = execute_with_test_urls(
+            &status_cli,
+            dir.path(),
+            ci_env.clone(),
+            clock.clone(),
+            overrides_for(&gh_status, None),
+        )
+        .await
+        .unwrap();
+        assert_budget_warning_expectations(
+            &format!("status/{label}"),
+            &status_exec.warnings,
+            expect_warn,
+            expect_critical,
+        );
+
+        // 2. `dispatch` (live CI write path)
+        let gh_dispatch = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/repo/pulls/12"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(pr_json(12, SHA_A, "open", false)),
+            )
+            .mount(&gh_dispatch)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", state)),
+            )
+            .mount(&gh_dispatch)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/repo/issues/12/comments"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": 9100,
+                "body": "@coderabbitai review",
+                "created_at": "2026-12-18T12:00:01Z",
+                "updated_at": "2026-12-18T12:00:01Z",
+                "user": { "id": 1, "login": "maintainer", "type": "User" }
+            })))
+            .mount(&gh_dispatch)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&gh_dispatch)
+            .await;
+
+        let dispatch_cli = Cli::try_parse_from_checked([
+            "secondchair",
+            "--json",
+            "dispatch",
+            "--repo",
+            "acme/repo",
+            "--pr",
+            "12",
+            "--event-action",
+            "opened",
+        ])
+        .unwrap();
+        let dispatch_exec = execute_with_test_urls(
+            &dispatch_cli,
+            dir.path(),
+            ci_env.clone(),
+            clock.clone(),
+            overrides_for(&gh_dispatch, None),
+        )
+        .await
+        .unwrap();
+        assert_budget_warning_expectations(
+            &format!("dispatch/{label}"),
+            &dispatch_exec.warnings,
+            expect_warn,
+            expect_critical,
+        );
+
+        // 3. `reconcile --all-pending` (and `--pr`)
+        let gh_reconcile = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", state)),
+            )
+            .mount(&gh_reconcile)
+            .await;
+
+        let reconcile_cli = Cli::try_parse_from_checked([
+            "secondchair",
+            "--json",
+            "reconcile",
+            "--repo",
+            "acme/repo",
+            "--all-pending",
+        ])
+        .unwrap();
+        let reconcile_exec = execute_with_test_urls(
+            &reconcile_cli,
+            dir.path(),
+            ci_env.clone(),
+            clock.clone(),
+            overrides_for(&gh_reconcile, None),
+        )
+        .await
+        .unwrap();
+        assert_budget_warning_expectations(
+            &format!("reconcile/{label}"),
+            &reconcile_exec.warnings,
+            expect_warn,
+            expect_critical,
+        );
+
+        // Also confirm human stderr emits the warning cleanly without leaking author logins.
+        if expect_warn {
+            let human_cli = Cli::try_parse_from_checked([
+                "secondchair",
+                "reconcile",
+                "--repo",
+                "acme/repo",
+                "--all-pending",
+            ])
+            .unwrap();
+            let mut hout = Vec::new();
+            let mut herr = Vec::new();
+            render_outcome(&human_cli, now, Ok(reconcile_exec), &mut hout, &mut herr).unwrap();
+            let herr_str = String::from_utf8(herr).unwrap();
+            assert!(herr_str.contains("warning: remote state `SECONDCHAIR_STATE`"));
+            assert!(!herr_str.contains("private-author-login"));
+        }
+    }
+}
+
+fn assert_budget_warning_expectations(
+    label: &str,
+    warnings: &[String],
+    expect_warn: bool,
+    expect_critical: bool,
+) {
+    let budget_warnings: Vec<&String> = warnings
+        .iter()
+        .filter(|w| w.contains("41952-byte Submitting limit"))
+        .collect();
+    if !expect_warn {
+        assert!(
+            budget_warnings.is_empty(),
+            "{label}: unexpected budget warnings: {budget_warnings:?}"
+        );
+        return;
+    }
+    assert_eq!(
+        budget_warnings.len(),
+        1,
+        "{label}: expected exactly 1 budget warning, got {budget_warnings:?}"
+    );
+    let msg = budget_warnings[0];
+    assert!(
+        !msg.contains("private-author-login"),
+        "{label}: budget warning leaked raw PR author login: {msg}"
+    );
+    if expect_critical {
+        assert!(
+            msg.contains("BudgetExceeded"),
+            "{label}: expected critical BudgetExceeded warning, got: {msg}"
+        );
+    } else {
+        assert!(
+            !msg.contains("BudgetExceeded"),
+            "{label}: expected 80% non-critical warning, got: {msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_repo_uses_loaded_wire_bytes_preserves_idle_providers_without_config_and_marks_blocked_indefinitely()
+ {
+    let now = utc(2026, 12, 18, 12, 0, 0);
+    let clock = Arc::new(FixedClock(now));
+    let env = Arc::new(MapEnv::from_pairs([
+        ("GITHUB_TOKEN", READ_TOKEN_SENTINEL),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+    ]));
+
+    // 1. F2 regression: pretty-printed JSON whose wire bytes exceed 80% (>= 33,562 B)
+    // while compact re-serialization is < 80% must report the loaded wire bytes and
+    // fire the exact same 80% warning across `status --repo`, `dispatch --dry-run`,
+    // and `reconcile --all-pending --dry-run`.
+    let dir_f2 = tempdir().unwrap();
+    fs::write(dir_f2.path().join(".secondchair.toml"), base_repo_toml()).unwrap();
+    let state_f2 = build_state_targeting_bytes(now, 25_000);
+    let compact_len = state_f2.to_json_bytes().unwrap().len();
+    assert!(compact_len < 33_562, "compact_len={compact_len}");
+    let pretty_json = serde_json::to_string_pretty(&state_f2).unwrap();
+    let wire_len = pretty_json.len();
+    assert!(
+        (33_562..39_855).contains(&wire_len),
+        "expected pretty JSON wire_len in 80%..95% band, got {wire_len}"
+    );
+
+    let gh_f2 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "SECONDCHAIR_STATE",
+            "value": pretty_json
+        })))
+        .mount(&gh_f2)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/pulls/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(12, SHA_A, "open", false)))
+        .mount(&gh_f2)
+        .await;
+
+    let status_cli =
+        Cli::try_parse_from_checked(["secondchair", "--json", "status", "--repo", "acme/repo"])
+            .unwrap();
+    let status_exec = execute_with_test_urls(
+        &status_cli,
+        dir_f2.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh_f2, None),
+    )
+    .await
+    .unwrap();
+    if let CommandReport::RemoteStatus(ref report) = status_exec.report {
+        assert_eq!(report.state_bytes, wire_len);
+        assert!(report.submitting_usage_bps >= 8_000);
+        assert_eq!(
+            report.projected_compacted_bytes,
+            Some(compact_len),
+            "projected compacted bytes should reflect compact reserialization"
+        );
+    } else {
+        panic!("expected RemoteStatus");
+    }
+    assert_budget_warning_expectations("f2/status", &status_exec.warnings, true, false);
+
+    let dispatch_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "dispatch",
+        "--repo",
+        "acme/repo",
+        "--pr",
+        "12",
+        "--dry-run",
+    ])
+    .unwrap();
+    let dispatch_exec = execute_with_test_urls(
+        &dispatch_cli,
+        dir_f2.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh_f2, None),
+    )
+    .await
+    .unwrap();
+    assert_budget_warning_expectations("f2/dispatch", &dispatch_exec.warnings, true, false);
+
+    let reconcile_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "reconcile",
+        "--repo",
+        "acme/repo",
+        "--all-pending",
+        "--dry-run",
+    ])
+    .unwrap();
+    let reconcile_exec = execute_with_test_urls(
+        &reconcile_cli,
+        dir_f2.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh_f2, None),
+    )
+    .await
+    .unwrap();
+    assert_budget_warning_expectations("f2/reconcile", &reconcile_exec.warnings, true, false);
+
+    // 2. N1 regression: running `status --repo` without `.secondchair.toml` on a
+    // clean state containing idle providers must report `compaction_tier = "none"`
+    // rather than falsely classifying them as orphans (`routine_prune`).
+    let dir_no_cfg = tempdir().unwrap();
+    let mut idle_state = PrState::empty_for_repo(123456, now);
+    idle_state.revision = 4;
+    idle_state.providers.insert(
+        ProviderName::try_from("coderabbit").unwrap(),
+        PrProviderState {
+            last_dispatched_at: Some(now - TimeDelta::days(10)),
+            last_succeeded_at: Some(now - TimeDelta::days(10)),
+            ..PrProviderState::default()
+        },
+    );
+    let gh_n1 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", &idle_state)),
+        )
+        .mount(&gh_n1)
+        .await;
+    let n1_exec = execute_with_test_urls(
+        &status_cli,
+        dir_no_cfg.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh_n1, None),
+    )
+    .await
+    .unwrap();
+    let mut n1_out = Vec::new();
+    let mut n1_err = Vec::new();
+    render_outcome(&status_cli, now, Ok(n1_exec), &mut n1_out, &mut n1_err).unwrap();
+    let n1_json: Value = serde_json::from_slice(&n1_out).unwrap();
+    assert_eq!(n1_json["data"]["compaction_tier"], "none");
+
+    // 3. F1 regression: provider with `credits_per_dispatch > monthly_cap` reports
+    // `next_slot_blocked_indefinitely = true` and renders `blocked` (never `now`).
+    let dir_f1 = tempdir().unwrap();
+    fs::write(
+        dir_f1.path().join(".secondchair.toml"),
+        r#"
+schema_version = 1
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+api_base_url = "https://api.greptile.com"
+api_key_env = "GREPTILE_API_KEY"
+repository_id = "repo-1"
+monthly_cap = 5
+credits_per_dispatch = 10
+reset_day = 1
+"#,
+    )
+    .unwrap();
+    let gh_f1 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&gh_f1)
+        .await;
+    let f1_exec = execute_with_test_urls(
+        &status_cli,
+        dir_f1.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh_f1, None),
+    )
+    .await
+    .unwrap();
+    let mut f1_jout = Vec::new();
+    let mut f1_jerr = Vec::new();
+    render_outcome(
+        &status_cli,
+        now,
+        Ok(f1_exec.clone()),
+        &mut f1_jout,
+        &mut f1_jerr,
+    )
+    .unwrap();
+    let f1_json: Value = serde_json::from_slice(&f1_jout).unwrap();
+    let gr = &f1_json["data"]["providers"][0];
+    assert_eq!(gr["next_slot_blocked_indefinitely"], true);
+    assert!(gr.get("next_slot_at").is_none());
+
+    let human_cli =
+        Cli::try_parse_from_checked(["secondchair", "status", "--repo", "acme/repo"]).unwrap();
+    let mut f1_hout = Vec::new();
+    let mut f1_herr = Vec::new();
+    render_outcome(&human_cli, now, Ok(f1_exec), &mut f1_hout, &mut f1_herr).unwrap();
+    let f1_htext = String::from_utf8(f1_hout).unwrap();
+    assert!(f1_htext.contains("blocked"));
+    assert!(!f1_htext.contains("  now  "));
 }
