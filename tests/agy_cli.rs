@@ -7,7 +7,6 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -79,8 +78,7 @@ fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
 fn write_script(dir: &Path, name: &str, body: &str) -> String {
     let path = dir.join(name);
     let content = format!("#!/bin/sh\nset -eu\n{body}\n");
-    fs::write(&path, content).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&path, &content);
     path.to_str().unwrap().to_owned()
 }
 
