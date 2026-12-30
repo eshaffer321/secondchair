@@ -38,7 +38,7 @@ use crate::local::subprocess::{
     SubprocessOutcome, SubprocessSpec, argv_option_end, format_signal_reason, non_empty,
     run_subprocess,
 };
-use crate::local::{LocalAdapter, LocalOutcome, LocalRuntime};
+use crate::local::{LocalAdapter, LocalOutcome, LocalRuntime, strip_lines_matching};
 use crate::types::{BucketId, LimitScope, ProviderName};
 
 /// Canonical static [`LocalOutcome::RateLimited`] reason emitted when
@@ -498,13 +498,7 @@ pub(crate) fn is_heartbeat_line(line: &str) -> bool {
 /// `stdout`, preserving every other segment and its exact line ending (`\n`,
 /// `\r\n`, or absent trailing newline) byte-for-byte.
 pub(crate) fn strip_heartbeat_lines(stdout: &str) -> String {
-    let mut out = String::with_capacity(stdout.len());
-    for segment in stdout.split_inclusive('\n') {
-        if !is_heartbeat_line(segment) {
-            out.push_str(segment);
-        }
-    }
-    out
+    strip_lines_matching(stdout, is_heartbeat_line)
 }
 
 fn parse_ndjson_terminal(stdout: &str) -> Option<TerminalEvent> {
@@ -1009,6 +1003,7 @@ mod tests {
             instructions: vec![".coderabbit.yaml".to_owned(), "doc-{base}.md".to_owned()],
             prepend_coderabbit_yaml: false,
             greptile_instructions: None,
+            cubic_instructions: None,
             review_ignore: Vec::new(),
         };
         let already_fresh: Vec<String> = ["coderabbit", "review", "--fresh", "--agent"]

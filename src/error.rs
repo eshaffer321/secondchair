@@ -330,11 +330,13 @@ pub enum ValidationError {
     #[error("invalid `--instructions` path: {reason}")]
     InvalidInstructionsPath { reason: &'static str },
 
-    #[error("`--fresh` requires at least one resolved `coderabbit-cli` or `agy-cli` profile")]
+    #[error(
+        "`--fresh` requires at least one resolved `coderabbit-cli`, `agy-cli`, or `cubic-cli` profile"
+    )]
     NoCodeRabbitCliProfile,
 
     #[error(
-        "`--instructions` requires at least one resolved `coderabbit-cli`, `greptile-cli`, or `agy-cli` profile"
+        "`--instructions` requires at least one resolved `coderabbit-cli`, `greptile-cli`, `agy-cli`, or `cubic-cli` profile"
     )]
     NoInstructionsCapableProfile,
 
@@ -347,6 +349,11 @@ pub enum ValidationError {
         "`greptile-cli` profile `{profile}` already specifies `--instructions` in `argv` and cannot be combined with `--instructions`"
     )]
     GreptileProfileInstructionsConflict { profile: ProviderName },
+
+    #[error(
+        "`cubic-cli` profile `{profile}` already specifies `-p`/`--prompt` in `argv` and cannot be combined with `--instructions`"
+    )]
+    CubicProfilePromptConflict { profile: ProviderName },
 
     #[error("the argument `--verbose` cannot be used with `--quiet`")]
     ConflictingVerbosityFlags,

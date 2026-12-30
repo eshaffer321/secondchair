@@ -1,0 +1,8 @@
+{"type":"review.started","schema_version":1,"review_id":"00000000-0000-4000-8000-000000000001","mode":"base-branch","session_id":"ses_sanitized_issues_0001","repository_context":{"status":"loaded","repository":"example-org/example-repo","settings":true,"custom_agents":[],"learnings":5}}
+{"type":"item.started","id":1,"tool":"read","label":"Read /workspace/repo/tests/agy_cli.rs"}
+{"type":"item.completed","id":1}
+{"type":"item.started","id":2,"tool":"grep","label":"Search for fn write_executable"}
+{"type":"item.completed","id":2}
+{"type":"item.started","id":3,"tool":"read","label":"Read /workspace/repo/tests/common/mod.rs"}
+{"type":"item.completed","id":3}
+{"type":"review.completed","outcome":"issues","elapsed_ms":16834,"issues":[{"priority":"P1","file":"tests/agy_cli.rs","line":82,"title":"Reintroduces ETXTBSY risk when launching test scripts","description":"Writing the script directly to its final path can leave the test process holding a write descriptor on the executable inode when a test immediately launches it. On Linux, that can make execution fail with `ETXTBSY`; use the existing `common::write_executable` helper, which stages the file and copies it into place before setting executable permissions."}]}

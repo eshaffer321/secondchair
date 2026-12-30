@@ -1,0 +1,2 @@
+{"type":"review.started","schema_version":1,"review_id":"00000000-0000-4000-8000-000000000003","mode":"base-branch"}
+{"type":"review.failed","outcome":"failed","elapsed_ms":7,"error":{"code":"review_failed","message":"No AI provider is configured. Set CUBIC_API_KEY, or run `cubic auth login`, `cubic auth connect codex`, `cubic auth connect cursor`, or `claude login`."}}

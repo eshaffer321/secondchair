@@ -419,6 +419,8 @@ pub enum ProviderKind {
     AgyCli,
     #[serde(rename = "greptile-cli")]
     GreptileCli,
+    #[serde(rename = "cubic-cli")]
+    CubicCli,
     Greptile,
     Cubic,
     Sourcery,
@@ -426,12 +428,28 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    /// Returns the canonical wire/CLI label for this provider kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CodeRabbit => "coderabbit",
+            Self::CodeRabbitCli => "coderabbit-cli",
+            Self::AgyCli => "agy-cli",
+            Self::GreptileCli => "greptile-cli",
+            Self::CubicCli => "cubic-cli",
+            Self::Greptile => "greptile",
+            Self::Cubic => "cubic",
+            Self::Sourcery => "sourcery",
+            Self::Command => "command",
+        }
+    }
+
     /// Returns `true` for provider kinds executed locally via subprocess profiles.
     #[must_use]
     pub const fn is_local(self) -> bool {
         matches!(
             self,
-            Self::CodeRabbitCli | Self::AgyCli | Self::GreptileCli | Self::Command
+            Self::CodeRabbitCli | Self::AgyCli | Self::GreptileCli | Self::CubicCli | Self::Command
         )
     }
 }
@@ -671,12 +689,14 @@ mod tests {
             (ProviderKind::CodeRabbitCli, "coderabbit-cli", true),
             (ProviderKind::AgyCli, "agy-cli", true),
             (ProviderKind::GreptileCli, "greptile-cli", true),
+            (ProviderKind::CubicCli, "cubic-cli", true),
             (ProviderKind::Greptile, "greptile", false),
             (ProviderKind::Cubic, "cubic", false),
             (ProviderKind::Sourcery, "sourcery", false),
             (ProviderKind::Command, "command", true),
         ];
         for (kind, wire, is_local) in cases {
+            assert_eq!(kind.as_str(), wire);
             assert_eq!(kind.is_local(), is_local);
             let serialized = toml::to_string(&Wrap { value: kind }).unwrap();
             assert_eq!(serialized.trim(), format!("value = \"{wire}\""));

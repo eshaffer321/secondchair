@@ -92,6 +92,9 @@ pub const DEFAULT_CODERABBIT_TIMEOUT_SECONDS: u64 = 900;
 /// Default timeout in seconds for `greptile-cli` profiles (10 minutes).
 pub const DEFAULT_GREPTILE_CLI_TIMEOUT_SECONDS: u64 = 600;
 
+/// Default timeout in seconds for `cubic-cli` profiles (10 minutes).
+pub const DEFAULT_CUBIC_CLI_TIMEOUT_SECONDS: u64 = 600;
+
 /// Default timeout in seconds for generic `command` profiles (5 minutes).
 pub const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 300;
 
@@ -114,6 +117,16 @@ pub const DEFAULT_CODERABBIT_ARGV: &[&str] =
 /// Default `argv` for `greptile-cli` profiles when omitted.
 pub const DEFAULT_GREPTILE_CLI_ARGV: &[&str] =
     &["greptile", "review", "--agent", "--target-branch", "{base}"];
+
+/// Default `argv` for `cubic-cli` profiles when omitted.
+pub const DEFAULT_CUBIC_CLI_ARGV: &[&str] = &[
+    "cubic",
+    "review",
+    "--base",
+    "{base}",
+    "--output-format",
+    "stream-json",
+];
 
 /// Resolves the default platform path for `UserConfig`.
 ///
@@ -347,15 +360,16 @@ pub enum AgyToolPermissions {
 
 /// Trusted local executable profile tagged by `kind`.
 ///
-/// Only `coderabbit-cli`, `agy-cli`, `greptile-cli`, and `command` are
-/// permitted here; remote PR provider kinds cannot be configured as local
-/// subprocess profiles. `Debug` output delegates to the redacted
+/// Only `coderabbit-cli`, `agy-cli`, `greptile-cli`, `cubic-cli`, and
+/// `command` are permitted here; remote PR provider kinds cannot be configured
+/// as local subprocess profiles. `Debug` output delegates to the redacted
 /// implementations on each variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalProfileConfig {
     CodeRabbitCli(CodeRabbitCliProfile),
     AgyCli(AgyCliProfile),
     GreptileCli(GreptileCliProfile),
+    CubicCli(CubicCliProfile),
     Command(CommandProfile),
 }
 
@@ -367,6 +381,7 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(_) => ProviderKind::CodeRabbitCli,
             Self::AgyCli(_) => ProviderKind::AgyCli,
             Self::GreptileCli(_) => ProviderKind::GreptileCli,
+            Self::CubicCli(_) => ProviderKind::CubicCli,
             Self::Command(_) => ProviderKind::Command,
         }
     }
@@ -378,6 +393,7 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(p) => &p.bucket,
             Self::AgyCli(p) => &p.bucket,
             Self::GreptileCli(p) => &p.bucket,
+            Self::CubicCli(p) => &p.bucket,
             Self::Command(p) => &p.bucket,
         }
     }
@@ -389,19 +405,22 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(p) => p.argv.first().map(String::as_str),
             Self::AgyCli(p) => Some(p.binary.as_str()),
             Self::GreptileCli(p) => p.argv.first().map(String::as_str),
+            Self::CubicCli(p) => p.argv.first().map(String::as_str),
             Self::Command(p) => p.argv.first().map(String::as_str),
         }
     }
 
     /// Returns the full configured `argv` slice for `coderabbit-cli`,
-    /// `greptile-cli`, and `command` profiles, or `None` for profiles that
-    /// construct invocations from structured fields (such as `agy-cli`).
+    /// `greptile-cli`, `cubic-cli`, and `command` profiles, or `None` for
+    /// profiles that construct invocations from structured fields (such as
+    /// `agy-cli`).
     #[must_use]
     pub fn argv(&self) -> Option<&[String]> {
         match self {
             Self::CodeRabbitCli(p) => Some(&p.argv),
             Self::AgyCli(_) => None,
             Self::GreptileCli(p) => Some(&p.argv),
+            Self::CubicCli(p) => Some(&p.argv),
             Self::Command(p) => Some(&p.argv),
         }
     }
@@ -413,6 +432,7 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(p) => p.hourly_cap,
             Self::AgyCli(p) => p.hourly_cap,
             Self::GreptileCli(p) => p.hourly_cap,
+            Self::CubicCli(p) => p.hourly_cap,
             Self::Command(p) => p.hourly_cap,
         }
     }
@@ -424,6 +444,7 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(p) => p.rolling_7d_cap,
             Self::AgyCli(p) => p.rolling_7d_cap,
             Self::GreptileCli(p) => p.rolling_7d_cap,
+            Self::CubicCli(p) => p.rolling_7d_cap,
             Self::Command(p) => p.rolling_7d_cap,
         }
     }
@@ -435,6 +456,7 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(p) => p.monthly_cap,
             Self::AgyCli(p) => p.monthly_cap,
             Self::GreptileCli(p) => p.monthly_cap,
+            Self::CubicCli(p) => p.monthly_cap,
             Self::Command(p) => p.monthly_cap,
         }
     }
@@ -446,6 +468,7 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(p) => p.reset_day,
             Self::AgyCli(p) => p.reset_day,
             Self::GreptileCli(p) => p.reset_day,
+            Self::CubicCli(p) => p.reset_day,
             Self::Command(p) => p.reset_day,
         }
     }
@@ -457,6 +480,7 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(p) => p.credits_per_dispatch,
             Self::AgyCli(p) => p.credits_per_dispatch,
             Self::GreptileCli(p) => p.credits_per_dispatch,
+            Self::CubicCli(p) => p.credits_per_dispatch,
             Self::Command(p) => p.credits_per_dispatch,
         }
     }
@@ -468,6 +492,7 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(p) => p.cooldown_minutes_fallback,
             Self::AgyCli(p) => p.cooldown_minutes_fallback,
             Self::GreptileCli(p) => p.cooldown_minutes_fallback,
+            Self::CubicCli(p) => p.cooldown_minutes_fallback,
             Self::Command(p) => p.cooldown_minutes_fallback,
         }
     }
@@ -479,6 +504,7 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(p) => p.timeout_seconds,
             Self::AgyCli(p) => p.timeout_seconds,
             Self::GreptileCli(p) => p.timeout_seconds,
+            Self::CubicCli(p) => p.timeout_seconds,
             Self::Command(p) => p.timeout_seconds,
         }
     }
@@ -490,6 +516,7 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(p) => p.api_key_env.as_deref(),
             Self::AgyCli(p) => p.api_key_env.as_deref(),
             Self::GreptileCli(p) => p.api_key_env.as_deref(),
+            Self::CubicCli(p) => p.api_key_env.as_deref(),
             Self::Command(p) => p.api_key_env.as_deref(),
         }
     }
@@ -501,6 +528,7 @@ impl LocalProfileConfig {
             Self::CodeRabbitCli(p) => &p.env_passthrough,
             Self::AgyCli(p) => &p.env_passthrough,
             Self::GreptileCli(p) => &p.env_passthrough,
+            Self::CubicCli(p) => &p.env_passthrough,
             Self::Command(p) => &p.env_passthrough,
         }
     }
@@ -624,6 +652,43 @@ pub struct GreptileCliProfile {
 impl fmt::Debug for GreptileCliProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GreptileCliProfile")
+            .field("bucket", &self.bucket)
+            .field("argv", &RedactedList(self.argv.len()))
+            .field("hourly_cap", &self.hourly_cap)
+            .field("rolling_7d_cap", &self.rolling_7d_cap)
+            .field("monthly_cap", &self.monthly_cap)
+            .field("reset_day", &self.reset_day)
+            .field("credits_per_dispatch", &self.credits_per_dispatch)
+            .field("cooldown_minutes_fallback", &self.cooldown_minutes_fallback)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("api_key_env", &self.api_key_env.as_ref().map(|_| Redacted))
+            .field("env_passthrough", &RedactedList(self.env_passthrough.len()))
+            .finish()
+    }
+}
+
+/// Configuration for a local `cubic-cli` profile.
+///
+/// [`fmt::Debug`] redacts `argv`, `api_key_env`, and `env_passthrough` so
+/// inline credentials or accidentally pasted secrets are never formatted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CubicCliProfile {
+    pub bucket: BucketId,
+    pub argv: Vec<String>,
+    pub hourly_cap: Option<NonZeroU32>,
+    pub rolling_7d_cap: Option<NonZeroU32>,
+    pub monthly_cap: Option<NonZeroU32>,
+    pub reset_day: ResetDay,
+    pub credits_per_dispatch: NonZeroU32,
+    pub cooldown_minutes_fallback: u64,
+    pub timeout_seconds: u64,
+    pub api_key_env: Option<String>,
+    pub env_passthrough: Vec<String>,
+}
+
+impl fmt::Debug for CubicCliProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CubicCliProfile")
             .field("bucket", &self.bucket)
             .field("argv", &RedactedList(self.argv.len()))
             .field("hourly_cap", &self.hourly_cap)
@@ -1846,6 +1911,8 @@ enum RawLocalProfileConfig {
     AgyCli(RawAgyCliProfile),
     #[serde(rename = "greptile-cli")]
     GreptileCli(RawGreptileCliProfile),
+    #[serde(rename = "cubic-cli")]
+    CubicCli(RawCubicCliProfile),
     #[serde(rename = "command")]
     Command(RawCommandProfile),
 }
@@ -1936,6 +2003,32 @@ struct RawGreptileCliProfile {
     #[serde(default = "default_cooldown_minutes_fallback")]
     cooldown_minutes_fallback: u64,
     #[serde(default = "default_greptile_cli_timeout_seconds")]
+    timeout_seconds: u64,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    env_passthrough: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCubicCliProfile {
+    bucket: BucketId,
+    #[serde(default = "default_cubic_cli_argv")]
+    argv: Vec<String>,
+    #[serde(default)]
+    hourly_cap: Option<u32>,
+    #[serde(default)]
+    rolling_7d_cap: Option<u32>,
+    #[serde(default)]
+    monthly_cap: Option<u32>,
+    #[serde(default)]
+    reset_day: ResetDay,
+    #[serde(default = "default_raw_credits_per_dispatch")]
+    credits_per_dispatch: u32,
+    #[serde(default = "default_cooldown_minutes_fallback")]
+    cooldown_minutes_fallback: u64,
+    #[serde(default = "default_cubic_cli_timeout_seconds")]
     timeout_seconds: u64,
     #[serde(default)]
     api_key_env: Option<String>,
@@ -2538,6 +2631,23 @@ impl LocalProfileConfig {
                 api_key_env: p.api_key_env,
                 env_passthrough: p.env_passthrough,
             })),
+            RawLocalProfileConfig::CubicCli(p) => Ok(Self::CubicCli(CubicCliProfile {
+                bucket: p.bucket,
+                argv: p.argv,
+                hourly_cap: opt_non_zero_cap(id, "hourly_cap", p.hourly_cap)?,
+                rolling_7d_cap: opt_non_zero_cap(id, "rolling_7d_cap", p.rolling_7d_cap)?,
+                monthly_cap: opt_non_zero_cap(id, "monthly_cap", p.monthly_cap)?,
+                reset_day: p.reset_day,
+                credits_per_dispatch: non_zero_cap(
+                    id,
+                    "credits_per_dispatch",
+                    p.credits_per_dispatch,
+                )?,
+                cooldown_minutes_fallback: p.cooldown_minutes_fallback,
+                timeout_seconds: p.timeout_seconds,
+                api_key_env: p.api_key_env,
+                env_passthrough: p.env_passthrough,
+            })),
             RawLocalProfileConfig::Command(p) => Ok(Self::Command(CommandProfile {
                 bucket: p.bucket,
                 argv: p.argv,
@@ -2973,6 +3083,13 @@ fn default_greptile_cli_argv() -> Vec<String> {
         .collect()
 }
 
+fn default_cubic_cli_argv() -> Vec<String> {
+    DEFAULT_CUBIC_CLI_ARGV
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect()
+}
+
 const fn default_raw_credits_per_dispatch() -> u32 {
     1
 }
@@ -2987,6 +3104,10 @@ const fn default_coderabbit_timeout_seconds() -> u64 {
 
 const fn default_greptile_cli_timeout_seconds() -> u64 {
     DEFAULT_GREPTILE_CLI_TIMEOUT_SECONDS
+}
+
+const fn default_cubic_cli_timeout_seconds() -> u64 {
+    DEFAULT_CUBIC_CLI_TIMEOUT_SECONDS
 }
 
 const fn default_command_timeout_seconds() -> u64 {
@@ -3253,7 +3374,8 @@ argv = [
             }
             LocalProfileConfig::CodeRabbitCli(_)
             | LocalProfileConfig::AgyCli(_)
-            | LocalProfileConfig::GreptileCli(_) => {
+            | LocalProfileConfig::GreptileCli(_)
+            | LocalProfileConfig::CubicCli(_) => {
                 panic!("expected command profile")
             }
         }
@@ -3340,6 +3462,67 @@ unknown_field = true
             .is_err()
         );
 
+        let cb_cfg = UserConfig::from_toml_str(
+            r#"
+schema_version = 1
+
+[profiles.cb]
+kind = "cubic-cli"
+bucket = "cb-bucket"
+"#,
+        )
+        .unwrap();
+        let cb = &cb_cfg.profiles["cb"];
+        assert_eq!(cb.kind(), ProviderKind::CubicCli);
+        assert_eq!(cb.argv().unwrap(), DEFAULT_CUBIC_CLI_ARGV);
+        assert_eq!(cb.timeout_seconds(), DEFAULT_CUBIC_CLI_TIMEOUT_SECONDS);
+        assert_eq!(cb.cooldown_minutes_fallback(), 60);
+        assert_eq!(cb.api_key_env(), None);
+
+        let cb_override = UserConfig::from_toml_str(
+            r#"
+schema_version = 1
+
+[profiles.cb]
+kind = "cubic-cli"
+bucket = "cb-bucket"
+argv = ["cubic", "review", "--base", "{base}", "--json"]
+api_key_env = "CUBIC_SECRET_KEY_NAME"
+env_passthrough = ["CUSTOM_CUBIC_ENV"]
+timeout_seconds = 180
+"#,
+        )
+        .unwrap();
+        let cb_dbg = format!("{:?}", cb_override.profiles["cb"]);
+        assert!(!cb_dbg.contains("CUBIC_SECRET_KEY_NAME"));
+        assert!(!cb_dbg.contains("CUSTOM_CUBIC_ENV"));
+        assert!(!cb_dbg.contains("--json"));
+
+        assert!(
+            UserConfig::from_toml_str(
+                r#"
+schema_version = 1
+[profiles.cb]
+kind = "cubic-cli"
+bucket = "cb"
+argv = ["sh", "-c", "cubic"]
+"#
+            )
+            .is_err()
+        );
+        assert!(
+            UserConfig::from_toml_str(
+                r#"
+schema_version = 1
+[profiles.cb]
+kind = "cubic-cli"
+bucket = "cb"
+unknown_field = true
+"#
+            )
+            .is_err()
+        );
+
         let cmd = &cfg.profiles["cmd"];
         assert_eq!(cmd.timeout_seconds(), 300);
         assert_eq!(cmd.cooldown_minutes_fallback(), 60);
@@ -3350,7 +3533,8 @@ unknown_field = true
             }
             LocalProfileConfig::CodeRabbitCli(_)
             | LocalProfileConfig::AgyCli(_)
-            | LocalProfileConfig::GreptileCli(_) => {
+            | LocalProfileConfig::GreptileCli(_)
+            | LocalProfileConfig::CubicCli(_) => {
                 panic!("expected command profile")
             }
         }
@@ -4003,6 +4187,7 @@ cooldown_minutes_fallback = 60
             "schema_version = 1\ntriggers = []\n",
             "schema_version = 1\n[triggers]\ndispatch = []\n",
             "schema_version = 1\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit-cli\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"cb\"\nkind = \"cubic-cli\"\n",
             "schema_version = 1\n[[providers]]\nname = \"cmd\"\nkind = \"command\"\n",
             "schema_version = 1\n[[providers]]\nname = \"uk\"\nkind = \"unknown_bot\"\n",
             "schema_version = 1\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\napi_key_env = \"X\"\n",
