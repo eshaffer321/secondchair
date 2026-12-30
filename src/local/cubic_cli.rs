@@ -33,7 +33,10 @@
 //!     retained buffer).
 //! - **`json` mode (`--json` / `-j` / `--output-format json`):**
 //!   - Requires a JSON object with an `issues` array, no non-null `error`, and
-//!     `outcome` not `"failed" | "error"` on exit `0 | 1` -> `Completed`.
+//!     `outcome` not `"failed" | "error"` on exit `0 | 1` (requiring a
+//!     non-empty `issues` array on exit `1` when `outcome` is omitted) ->
+//!     `Completed`. Truncated/unparseable exit-`0` JSON fails closed as
+//!     [`LocalOutcome::FailedTransient`].
 //!   - Verified live: `cubic review --json` emits `"issues": []` alongside
 //!     `"error": "<string>"` on failures, so `error` is always checked first
 //!     and classified identically to `review.failed`.
@@ -299,6 +302,24 @@ impl CubicCliAdapter {
     ) -> LocalOutcome {
         classify_subprocess_outcome(outcome, |exited| {
             let now = self.clock.now();
+            // WHY: `feed_line_observer` skips any single line exceeding
+            // `MAX_OBSERVED_LINE_BYTES` (2 MiB), whereas retained `exited.stdout`
+            // holds up to `MAX_OUTPUT_BYTES` (10 MiB). Fall back to scanning
+            // retained `exited.stdout` when the observer saw no terminal event
+            // (matching `agy_cli.rs`) so valid 2–10 MiB terminal NDJSON lines
+            // are never lost.
+            let mut observed = observed;
+            if observed.terminal.is_none() {
+                let mut retained = StreamObserver::default();
+                for line in exited.stdout.lines() {
+                    retained.observe_line(line, now);
+                }
+                let retained = retained.finish();
+                if observed.started_line.is_none() {
+                    observed.started_line = retained.started_line;
+                }
+                observed.terminal = retained.terminal;
+            }
             match observed.terminal {
                 Some(ObservedTerminal {
                     event: StreamTerminal::Failed { messages },
@@ -434,9 +455,12 @@ impl CubicCliAdapter {
                             stderr_truncated: exited.stderr_truncated,
                         };
                     }
-                    let fallback_messages = non_empty_lines(&exited.stdout);
+                    // WHY: Never scan raw `stream-json` `stdout` (`item.started`
+                    // labels or partial frames) with unanchored failure
+                    // templates — classify `stderr` only when no terminal event
+                    // was emitted.
                     classify_failure(
-                        &fallback_messages,
+                        &[],
                         &exited.stderr,
                         exited.code,
                         exited.stdout,
@@ -523,18 +547,19 @@ impl CubicCliAdapter {
                     );
                 }
 
-                // Verified live: `cubic review --json` always includes
-                // `"issues": [...]` (even on errors, checked above).
+                // Verified live: `cubic review --json` omits `"outcome"` and
+                // always includes `"issues": [...]` (even on errors, checked
+                // above). Require a non-empty `issues` array on exit 1 when
+                // `"outcome"` is omitted so `{"issues": []}` with exit 1 fails
+                // closed instead of swallowing an error.
+                let issues = map.get("issues").and_then(serde_json::Value::as_array);
                 let valid_outcome = match outcome_str {
-                    None => true,
+                    None => exited.code == 0 || issues.is_some_and(|arr| !arr.is_empty()),
                     Some("clean") => exited.code == 0,
                     Some("issues") => matches!(exited.code, 0 | 1),
                     Some(_) => false,
                 };
-                if valid_outcome
-                    && matches!(exited.code, 0 | 1)
-                    && map.get("issues").is_some_and(serde_json::Value::is_array)
-                {
+                if valid_outcome && matches!(exited.code, 0 | 1) && issues.is_some() {
                     return LocalOutcome::Completed {
                         exit_code: exited.code,
                         stdout: exited.stdout,
@@ -563,22 +588,14 @@ impl CubicCliAdapter {
             }
 
             if exited.code == 0 {
-                if exited.stdout_truncated {
-                    warn!(
-                        profile = %self.profile_id,
-                        "cubic-cli JSON stdout was truncated at the 10 MiB cap; treating exit 0 as completed"
-                    );
-                    return LocalOutcome::Completed {
-                        exit_code: 0,
-                        stdout: exited.stdout,
-                        stderr: exited.stderr,
-                        duration_ms: exited.duration_ms,
-                        reused: false,
-                        review_skipped: false,
-                    };
-                }
+                let reason = if exited.stdout_truncated {
+                    "cubic-cli JSON stdout was truncated at the 10 MiB cap; use `--output-format stream-json` for large reviews"
+                        .to_owned()
+                } else {
+                    "cubic-cli exited 0 without emitting valid JSON output".to_owned()
+                };
                 return LocalOutcome::FailedTransient {
-                    reason: "cubic-cli exited 0 without emitting valid JSON output".to_owned(),
+                    reason,
                     partial_stdout: non_empty(exited.stdout),
                     partial_stdout_truncated: exited.stdout_truncated,
                     stderr: non_empty(exited.stderr),
@@ -586,9 +603,11 @@ impl CubicCliAdapter {
                 };
             }
 
-            let fallback_messages = non_empty_lines(&exited.stdout);
+            // WHY: Never scan invalid or truncated `--json` `stdout` (which may
+            // be 10 MiB of truncated review findings) with unanchored failure
+            // templates — classify `stderr` only.
             classify_failure(
-                &fallback_messages,
+                &[],
                 &exited.stderr,
                 exited.code,
                 exited.stdout,
@@ -614,18 +633,42 @@ impl CubicCliAdapter {
                 };
             }
             let now = self.clock.now();
-            let fallback_messages = non_empty_lines(&exited.stdout);
-            classify_failure(
-                &fallback_messages,
+            if let Some(outcome) = classify_non_transient_failure(
+                &[],
                 &exited.stderr,
                 exited.code,
-                exited.stdout,
-                exited.stdout_truncated,
-                exited.stderr_truncated,
+                &exited.stdout,
                 exited.duration_ms,
                 now,
-                format!("cubic-cli exited with status {}", exited.code),
-            )
+            ) {
+                return outcome;
+            }
+            // WHY: Plain-text `cubic review` exits `1` on normal review
+            // findings, so scanning full `stdout` unanchored would turn review
+            // prose into false 31-day billing lockouts or `review_skipped`.
+            // Only classify an explicit prefixed CLI error line (`Error: ...`)
+            // on the first non-empty stdout line when stdout was not truncated.
+            if !exited.stdout_truncated
+                && let Some(first_line) = exited.stdout.lines().find(|l| !l.trim().is_empty())
+                && let Some(err_msg) = extract_prefixed_cli_error_line(first_line)
+                && let Some(outcome) = classify_non_transient_failure(
+                    &[err_msg],
+                    "",
+                    exited.code,
+                    &exited.stdout,
+                    exited.duration_ms,
+                    now,
+                )
+            {
+                return outcome;
+            }
+            LocalOutcome::FailedTransient {
+                reason: format!("cubic-cli exited with status {}", exited.code),
+                partial_stdout: non_empty(exited.stdout),
+                partial_stdout_truncated: exited.stdout_truncated,
+                stderr: non_empty(exited.stderr),
+                stderr_truncated: exited.stderr_truncated,
+            }
         })
     }
 }
@@ -958,12 +1001,23 @@ fn extract_stream_error_messages(event: &CubicStreamEvent) -> Vec<String> {
     out
 }
 
-fn non_empty_lines(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect()
+/// Extracts the error message from an explicit CLI error line (e.g.
+/// `Error: No uncommitted changes to review.`), stripping ANSI/control bytes
+/// first. Returns `None` for ordinary review prose so plain-text findings never
+/// trigger false rate-limit, billing, or skip classifications.
+fn extract_prefixed_cli_error_line(line: &str) -> Option<String> {
+    let cleaned = strip_terminal_and_control(line);
+    let trimmed = cleaned.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["error:", "err:", "fatal:"] {
+        if lower.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..].trim();
+            if !rest.is_empty() {
+                return Some(rest.to_owned());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

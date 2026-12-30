@@ -453,6 +453,51 @@ exit 0
             ..
         }
     ));
+
+    // F2 regression: a single-line `review.completed` event sized between
+    // `MAX_OBSERVED_LINE_BYTES` (2 MiB) and `MAX_OUTPUT_BYTES` (10 MiB) is
+    // skipped by `feed_line_observer` yet fully retained in `stdout`. Verify
+    // `classify_stream_json` falls back to scanning retained `stdout` so exit-1
+    // findings are still classified as Completed and never lost.
+    let oversized_line_script = write_script(
+        dir.path(),
+        "oversized_single_line_stream",
+        r#"
+printf '%s\n' '{"type":"review.started","schema_version":1,"review_id":"wide-1"}'
+printf '{"type":"review.completed","outcome":"issues","issues":[{"priority":"P1","file":"src/big.rs","line":1,"title":"Wide line preserved","description":"'
+dd if=/dev/zero bs=1024 count=2200 2>/dev/null | tr '\0' 'x'
+printf '"}]}\n'
+exit 1
+"#,
+    );
+    let wide_adapter = CubicCliAdapter::new(
+        ProviderName::try_from("cubic-cli").unwrap(),
+        cubic_profile(
+            "cubic-cli",
+            vec![
+                oversized_line_script,
+                "review".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+            ],
+        ),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 20, 0, 0))),
+    );
+    match wide_adapter.run(&rt, Duration::from_secs(30)).await {
+        LocalOutcome::Completed {
+            exit_code: code,
+            stdout,
+            review_skipped,
+            ..
+        } => {
+            assert_eq!(code, 1);
+            assert!(!review_skipped);
+            assert!(stdout.contains("Wide line preserved"));
+        }
+        other => {
+            panic!("expected Completed for 2.2 MiB single-line review.completed, got {other:?}")
+        }
+    }
 }
 
 #[tokio::test]
@@ -842,15 +887,122 @@ async fn json_and_plain_text_modes_handle_issues_errors_and_fail_closed_exits() 
     ));
 
     let a_empty = CubicCliAdapter::new(
-        id,
+        id.clone(),
         cubic_profile("cubic-cli", vec![text_empty, "review".to_owned()]),
-        clock,
+        clock.clone(),
     );
     assert!(matches!(
         a_empty.run(&rt, Duration::from_secs(10)).await,
         LocalOutcome::Completed {
             exit_code: 1,
             review_skipped: true,
+            ..
+        }
+    ));
+
+    // F1 regressions: unanchored prose on stdout (item.started labels in
+    // stream-json crash, plain-text findings, or truncated --json findings)
+    // must NEVER trigger false BillingCycle lockouts, FailedConfig, or
+    // review_skipped — only `FailedTransient`!
+    let stream_crash_with_billing_label = write_fixture_script(
+        dir.path(),
+        "stream_crash_billing_label",
+        concat!(
+            "{\"type\":\"review.started\",\"schema_version\":1}\n",
+            "{\"type\":\"item.started\",\"id\":1,\"tool\":\"grep\",\"label\":\"Search for insufficient credits and nothing to review\"}\n"
+        ),
+        1,
+    );
+    let a_stream_crash = CubicCliAdapter::new(
+        id.clone(),
+        cubic_profile(
+            "cubic-cli",
+            vec![
+                stream_crash_with_billing_label,
+                "review".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+            ],
+        ),
+        clock.clone(),
+    );
+    assert!(matches!(
+        a_stream_crash.run(&rt, Duration::from_secs(10)).await,
+        LocalOutcome::FailedTransient { .. }
+    ));
+
+    let text_findings_with_keywords = write_fixture_script(
+        dir.path(),
+        "text_findings_keywords",
+        "1. src/billing.rs:42 - Handle insufficient credits and unauthorized responses cleanly.\n2. Nothing to review comment is misleading.\n",
+        1,
+    );
+    let a_text_keywords = CubicCliAdapter::new(
+        id.clone(),
+        cubic_profile(
+            "cubic-cli",
+            vec![text_findings_with_keywords, "review".to_owned()],
+        ),
+        clock.clone(),
+    );
+    assert!(matches!(
+        a_text_keywords.run(&rt, Duration::from_secs(10)).await,
+        LocalOutcome::FailedTransient { .. }
+    ));
+
+    // F3 regressions: `--json` exiting 1 with empty `"issues": []` and absent,
+    // null, or blank `"error"` must fail closed (and still respect stderr
+    // classification) rather than falsely returning Completed.
+    for (name, body) in [
+        ("json_empty_no_err_exit1", r#"{"issues":[]}"#),
+        ("json_empty_null_err_exit1", r#"{"issues":[],"error":null}"#),
+        (
+            "json_empty_blank_err_exit1",
+            r#"{"issues":[],"error":"  "}"#,
+        ),
+    ] {
+        let script = write_fixture_script(dir.path(), name, body, 1);
+        let a = CubicCliAdapter::new(
+            id.clone(),
+            cubic_profile(
+                "cubic-cli",
+                vec![script, "review".to_owned(), "--json".to_owned()],
+            ),
+            clock.clone(),
+        );
+        assert!(
+            matches!(
+                a.run(&rt, Duration::from_secs(10)).await,
+                LocalOutcome::FailedTransient { .. }
+            ),
+            "expected fail-closed FailedTransient for {name}"
+        );
+    }
+
+    // F4 regression: `--json` exceeding 10 MiB cap on exit 0 (truncated/unparseable
+    // JSON) must fail closed as FailedTransient rather than Completed.
+    let truncated_json_ok = write_script(
+        dir.path(),
+        "truncated_json_exit0",
+        r#"
+printf '{"issues":[{"title":"'
+dd if=/dev/zero bs=1024 count=10500 2>/dev/null | tr '\0' 'a'
+printf '"}]}'
+exit 0
+"#,
+    );
+    let a_trunc_json = CubicCliAdapter::new(
+        id,
+        cubic_profile(
+            "cubic-cli",
+            vec![truncated_json_ok, "review".to_owned(), "--json".to_owned()],
+        ),
+        clock,
+    );
+    assert!(matches!(
+        a_trunc_json.run(&rt, Duration::from_secs(30)).await,
+        LocalOutcome::FailedTransient {
+            partial_stdout_truncated: true,
             ..
         }
     ));
