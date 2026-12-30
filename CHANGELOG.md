@@ -6,15 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 
 ## [Unreleased]
 
-### Added
-- **Optional `--step-summary` Markdown report for GitHub Actions (#53):**
-  - Adds opt-in `--step-summary` to remote `status --repo`, `reset --repo`, `dispatch`, and `reconcile` (requiring `--repo` on `status`/`reset` and conflicting with local `--bucket`/`--clear-reservations`), reusing `build_remote_status_report(..., Vec::new())` lazily via `pub(crate)` `*_with_state` wrappers in `src/pr/{dispatch,reconcile}.rs` with zero extra GitHub API calls, clones, or locks.
-  - Adds `src/cli/step_summary.rs` rendering four escaped Markdown sections (state budget, providers, active pending receipts, execution & cascade trace) while omitting raw PR author logins (`author_cooldowns` keys and `PendingReceipt.pr_author`) and secrets, and appends fail-open via pure-`std` `fs_guard::append_verified_file` (refusing leaf symlinks, non-regular files, and TOCTOU swaps without rejecting symlinked ancestor dirs such as macOS `/var -> /private/var`).
-  - Forwards `--step-summary` automatically in `action.yml`'s `run-secondchair` step when `GITHUB_ACTIONS == "true"` and runner-inherited `GITHUB_STEP_SUMMARY` is a safe absolute non-symlink non-directory path with no CR/LF.
-
 ### Pending
 - Capture remaining live `M0.8` `cubic` (paid/rolling rate-limit and benign-noop) and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11; cubic identity, `"cubic · AI code reviewer"` check run, `COMMENTED` review, `cubic.yaml` `reviews.enabled: false`, and manual `@cubic-dev-ai review this PR` + marker dispatch/reconcile verified via PR #67 and PR #68; cubic quoted trial-review-limit reply comment with zero check runs verified via PR #84 and PR #85.)*
 - Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).
+
+## [0.8.0] - 2026-12-30
+
+### Added
+- **Phase 1 status budget gauge, compaction tier, and next-slot analytics (PR #96 / #47):**
+  - Upgrades local (`secondchair status`) and remote (`secondchair status --repo`) reports with additive `schema_version = 1` JSON fields and zero on-disk state schema changes: exact integer `submitting_usage_bps`/`max_usage_bps`, 20-cell ASCII byte gauge, `reserve_headroom_bytes`, `submitting_limit_bytes`, read-only `compaction_tier`/`projected_compacted_bytes`, shared `>= 80%`/`>= 95%` budget warnings (via `GithubActionsVarStore::last_state_bytes()` across `status --repo`, `dispatch`, and `reconcile`), `timeout_breaker_threshold`, `retained_runs_{1h,24h,7d}`, `next_slot_at`/`next_slot_in_seconds`/`next_slot_blocked_indefinitely` (strictly separating `author_cooldown_expires_in_seconds` per ADR-009), dispatch/success ages, and pending receipt `age_seconds`/`overdue`.
+- **`--profile` and `--exclude` subset selection on `secondchair run` (PR #98 / #51):**
+  - Adds repeatable `ProviderName`-typed `--profile <ID>` and `--exclude <ID>` flags and `filter_local_profiles` (`src/config/mod.rs`), filtering strictly inside the repo-resolved chain (ADR-006), preserving original failover order, returning sanitized exit-`2` `ValidationError` variants (`UnknownProfileFilter`, `ConflictingProfileFilter`, `EmptyFilteredProfiles`) without leaking `user.profiles` presence, and running prior to runtime-flag/conflict/instruction checks.
+- **Structured `retryable`, `retry_at`, and safe `remediation` metadata on `--json` errors (PR #99 / #52):**
+  - Extends `JsonError` with optional RFC 3339 `retry_at`, `retryable`, and narrow actionable non-destructive `remediation` (`RunWorkflowDispatch`, `WaitUntilRetry`, `PreviewSync`, `PreviewWorkflowUpgrade`, `RunDoctor`, `CheckStatus`) while preserving `schema_version = 1` and the 7-field `JsonEnvelope`.
+  - Adds exhaustive domain error metadata helpers (`src/cli/mod.rs`), fixes first-hit local `RateLimited` attempts, config-only `AllFailed`, and remote `AllExhausted` classifications, and keeps `doctor_report_error` free of self-referencing `doctor` commands.
+- **Optional `--step-summary` Markdown report for GitHub Actions (PR #100 / #53):**
+  - Adds opt-in `--step-summary` to remote `status --repo`, `reset --repo`, `dispatch`, and `reconcile` (requiring `--repo` on `status`/`reset` and conflicting with local `--bucket`/`--clear-reservations`), reusing `build_remote_status_report(..., Vec::new())` lazily via `pub(crate)` `*_with_state` wrappers in `src/pr/{dispatch,reconcile}.rs` with zero extra GitHub API calls, clones, or locks.
+  - Adds `src/cli/step_summary.rs` rendering four escaped Markdown sections (state budget, providers, active pending receipts, execution & cascade trace) while omitting raw PR author logins (`author_cooldowns` keys and `PendingReceipt.pr_author`) and secrets, and appends fail-open via pure-`std` `fs_guard::append_verified_file` (refusing leaf symlinks, non-regular files, and TOCTOU swaps without rejecting symlinked ancestor dirs such as macOS `/var -> /private/var`).
+  - Forwards `--step-summary` automatically in `action.yml`'s `run-secondchair` step when `GITHUB_ACTIONS == "true"` and runner-inherited `GITHUB_STEP_SUMMARY` is a safe absolute non-symlink non-directory path with no CR/LF.
 
 ## [0.7.0] - 2026-12-30
 
