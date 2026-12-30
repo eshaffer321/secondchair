@@ -582,6 +582,88 @@ exit 0
         wide_fail_adapter.run(&rt, Duration::from_secs(30)).await,
         LocalOutcome::FailedTransient { .. }
     ));
+
+    // PR review regression 1: small `issues` #1, then a 2.2 MiB `issues` #2
+    // inside the 10 MiB prefix (skipped by the line observer), then >10 MiB of
+    // progress frames must preserve the newer 2.2 MiB `issues` #2 findings
+    // instead of letting the earlier observer capture overwrite it.
+    let prefix_order_script = write_script(
+        dir.path(),
+        "prefix_order_2mib_over_small",
+        r#"
+printf '%s\n' '{"type":"review.started","schema_version":1,"review_id":"ord-1"}'
+printf '%s\n' '{"type":"review.completed","outcome":"issues","issues":[{"priority":"P2","title":"Older smaller finding"}]}'
+printf '{"type":"review.completed","outcome":"issues","issues":[{"priority":"P0","title":"Newer wide finding","description":"'
+dd if=/dev/zero bs=1024 count=2200 2>/dev/null | tr '\0' 'w'
+printf '"}]}\n'
+pad="$(printf '%01024d' 0)"
+i=0
+while [ "$i" -lt 8500 ]; do
+  printf '{"type":"item.started","id":%d,"label":"%s"}\n' "$i" "$pad"
+  i=$((i + 1))
+done
+exit 1
+"#,
+    );
+    let prefix_order_adapter = CubicCliAdapter::new(
+        ProviderName::try_from("cubic-cli").unwrap(),
+        cubic_profile(
+            "cubic-cli",
+            vec![
+                prefix_order_script,
+                "review".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+            ],
+        ),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 20, 0, 0))),
+    );
+    match prefix_order_adapter.run(&rt, Duration::from_secs(30)).await {
+        LocalOutcome::Completed {
+            exit_code: code,
+            stdout,
+            ..
+        } => {
+            assert_eq!(code, 1);
+            assert!(
+                stdout.contains("Newer wide finding"),
+                "expected newer 2.2 MiB retained completion to be preserved over earlier observer completion"
+            );
+        }
+        other => panic!("expected Completed preserving newer 2.2 MiB completion, got {other:?}"),
+    }
+
+    // PR review regression 2: recognized `review.failed` with non-string
+    // optional fields (`message: {}`, `code: 500`) after a valid `review.completed`
+    // and exit 0 must still fail closed rather than discarding the failure.
+    let malformed_failed_fields = write_fixture_script(
+        dir.path(),
+        "malformed_failed_fields",
+        concat!(
+            "{\"type\":\"review.completed\",\"outcome\":\"clean\",\"issues\":[]}\n",
+            "{\"type\":\"review.failed\",\"message\":{},\"code\":500}\n"
+        ),
+        0,
+    );
+    let malformed_fail_adapter = CubicCliAdapter::new(
+        ProviderName::try_from("cubic-cli").unwrap(),
+        cubic_profile(
+            "cubic-cli",
+            vec![
+                malformed_failed_fields,
+                "review".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+            ],
+        ),
+        Arc::new(FixedClock::new(utc(2026, 12, 29, 20, 0, 0))),
+    );
+    assert!(matches!(
+        malformed_fail_adapter
+            .run(&rt, Duration::from_secs(10))
+            .await,
+        LocalOutcome::FailedTransient { .. }
+    ));
 }
 
 #[tokio::test]

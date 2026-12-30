@@ -72,8 +72,8 @@ use crate::local::instructions::{
     InlineInstructionsSpec, load_inline_instructions,
 };
 use crate::local::subprocess::{
-    SubprocessOutcome, SubprocessSpec, argv_option_end, format_signal_reason, non_empty,
-    run_subprocess, run_subprocess_with_stdin_and_line_observer,
+    MAX_OBSERVED_LINE_BYTES, SubprocessOutcome, SubprocessSpec, argv_option_end,
+    format_signal_reason, non_empty, run_subprocess, run_subprocess_with_stdin_and_line_observer,
 };
 use crate::local::{
     LocalAdapter, LocalOutcome, LocalRuntime, parse_retry_after, strip_ndjson_events_by_type,
@@ -319,7 +319,20 @@ impl CubicCliAdapter {
                 if merged.started_line.is_none() {
                     merged.started_line = observed.started_line;
                 }
-                if let Some(obs_term) = observed.terminal {
+                // Count complete non-empty lines within `MAX_OBSERVED_LINE_BYTES`
+                // in the retained prefix so we only apply an observed terminal
+                // that arrived *after* the retained prefix (preserving order if
+                // a 2–10 MiB completion in the prefix followed an earlier small
+                // completion).
+                let retained_observed_lines = exited
+                    .stdout
+                    .split_inclusive('\n')
+                    .filter_map(|seg| seg.strip_suffix('\n'))
+                    .filter(|line| !line.is_empty() && line.len() <= MAX_OBSERVED_LINE_BYTES)
+                    .count();
+                if let Some(obs_term) = observed.terminal
+                    && obs_term.observed_seq > retained_observed_lines
+                {
                     merged.record_terminal(obs_term.event, &obs_term.raw_line, now);
                 }
             }
@@ -372,6 +385,7 @@ impl CubicCliAdapter {
                 Some(ObservedTerminal {
                     event: StreamTerminal::CompletedClean,
                     raw_line,
+                    ..
                 }) => {
                     if exited.code == 0 {
                         let effective_stdout = self.resolve_completed_stdout(
@@ -407,6 +421,7 @@ impl CubicCliAdapter {
                 Some(ObservedTerminal {
                     event: StreamTerminal::CompletedIssues,
                     raw_line,
+                    ..
                 }) => {
                     // WHY: `cubic review` exits `1` whenever it reports
                     // review findings (P0-P3) and `0` when clean.
@@ -828,6 +843,7 @@ impl LocalAdapter for CubicCliAdapter {
                 let mut observer = StreamObserver::default();
                 let clock = Arc::clone(&self.clock);
                 let mut observe_line = |line: &[u8]| {
+                    observer.bump_observed_seq();
                     if let Ok(text) = std::str::from_utf8(line) {
                         observer.observe_line(text, clock.now());
                     }
@@ -862,11 +878,11 @@ impl LocalAdapter for CubicCliAdapter {
 #[derive(Deserialize)]
 struct CubicStreamEvent {
     #[serde(rename = "type")]
-    kind: Option<String>,
-    outcome: Option<String>,
+    kind: Option<serde_json::Value>,
+    outcome: Option<serde_json::Value>,
     error: Option<serde_json::Value>,
-    message: Option<String>,
-    code: Option<String>,
+    message: Option<serde_json::Value>,
+    code: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -881,6 +897,7 @@ enum StreamTerminal {
 struct ObservedTerminal {
     event: StreamTerminal,
     raw_line: String,
+    observed_seq: usize,
 }
 
 #[derive(Debug, Default)]
@@ -891,11 +908,16 @@ struct ObservedStream {
 
 #[derive(Default)]
 struct StreamObserver {
+    observed_seq: usize,
     started_line: Option<String>,
     terminal: Option<ObservedTerminal>,
 }
 
 impl StreamObserver {
+    fn bump_observed_seq(&mut self) {
+        self.observed_seq = self.observed_seq.saturating_add(1);
+    }
+
     fn observe_line(&mut self, line: &str, now: DateTime<Utc>) {
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
@@ -904,7 +926,7 @@ impl StreamObserver {
         let Ok(event) = serde_json::from_str::<CubicStreamEvent>(trimmed) else {
             return;
         };
-        let Some(kind) = event.kind.as_deref() else {
+        let Some(kind) = event.kind.as_ref().and_then(serde_json::Value::as_str) else {
             return;
         };
         match kind {
@@ -912,7 +934,12 @@ impl StreamObserver {
                 self.started_line = Some(trimmed.to_owned());
             }
             "review.completed" => {
-                let parsed = match event.outcome.as_deref().map(str::trim) {
+                let parsed = match event
+                    .outcome
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                {
                     Some("clean") => StreamTerminal::CompletedClean,
                     Some("issues") => StreamTerminal::CompletedIssues,
                     Some("failed" | "error") => StreamTerminal::Failed {
@@ -953,6 +980,7 @@ impl StreamObserver {
             self.terminal = Some(ObservedTerminal {
                 event: next,
                 raw_line: raw_line.to_owned(),
+                observed_seq: self.observed_seq,
             });
         }
     }
@@ -994,12 +1022,12 @@ fn extract_error_value_messages(error: Option<&serde_json::Value>) -> Vec<String
 
 fn extract_stream_error_messages(event: &CubicStreamEvent) -> Vec<String> {
     let mut out = extract_error_value_messages(event.error.as_ref());
-    if let Some(code) = event.code.as_deref()
+    if let Some(code) = event.code.as_ref().and_then(serde_json::Value::as_str)
         && !code.trim().is_empty()
     {
         out.push(code.to_owned());
     }
-    if let Some(msg) = event.message.as_deref()
+    if let Some(msg) = event.message.as_ref().and_then(serde_json::Value::as_str)
         && !msg.trim().is_empty()
     {
         out.push(msg.to_owned());
