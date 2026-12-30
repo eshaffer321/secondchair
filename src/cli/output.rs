@@ -36,12 +36,196 @@ pub const JSON_OUTPUT_SCHEMA_VERSION: u32 = 1;
 /// Fixed cell width of the human-readable ASCII byte-budget gauge (`[####----]`).
 pub const ASCII_GAUGE_WIDTH: usize = 20;
 
+/// Narrow, non-destructive remediation action codes emitted on `--json` errors.
+// WHY: Attach `remediation` only for concrete, read-only diagnostics/previews
+// (`status`, `sync --dry-run`, `init --upgrade-workflow --dry-run`,
+// `doctor --skip-versions`) and non-destructive CI workflow dispatches
+// (`dispatch`/`reconcile-all`), explicitly excluding `mode=reset`, `--force`,
+// `--prune`, and `doctor` self-references. Automated callers may execute
+// structured remediation commands without human review, so mutating or
+// destructive commands must never appear there. Emitting commandless prose
+// hints on every error category was rejected as redundant with `error.code` +
+// `retryable` + `error.message`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemediationAction {
+    RunWorkflowDispatch,
+    WaitUntilRetry,
+    PreviewSync,
+    PreviewWorkflowUpgrade,
+    RunDoctor,
+    CheckStatus,
+}
+
+/// Safe, actionable next-step guidance attached to a [`JsonError`].
+///
+/// Only static text, validated identifiers ([`RepoSlug`], [`PrNumber`]), and
+/// UTC timestamps are formatted into `hint` and `command`; raw error strings,
+/// URLs, paths, `argv`, and environment names are never embedded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JsonRemediation {
+    pub action: RemediationAction,
+    pub hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+impl JsonRemediation {
+    /// Builds a [`JsonRemediation`] entry.
+    #[must_use]
+    pub fn new(
+        action: RemediationAction,
+        hint: impl Into<String>,
+        command: Option<String>,
+    ) -> Self {
+        Self {
+            action,
+            hint: hint.into(),
+            command,
+        }
+    }
+
+    /// Remediation prompting the operator to trigger a non-destructive CI
+    /// workflow dispatch (`dispatch` or `reconcile-all`; never `reset`).
+    #[must_use]
+    pub fn run_workflow_dispatch(command: String) -> Self {
+        Self::new(
+            RemediationAction::RunWorkflowDispatch,
+            "run this remote write through GitHub Actions workflow_dispatch",
+            Some(command),
+        )
+    }
+
+    /// Remediation pointing to local `secondchair status --json` while waiting
+    /// for a cooldown or quota cap to reopen.
+    #[must_use]
+    pub fn wait_until_retry_local(retry_at: Option<DateTime<Utc>>) -> Self {
+        Self::new(
+            RemediationAction::WaitUntilRetry,
+            fmt_wait_hint("local profile cooldown or quota window", retry_at),
+            Some("secondchair status --json".to_owned()),
+        )
+    }
+
+    /// Remediation pointing to remote `secondchair status --repo <repo> --json`
+    /// while waiting for a provider cooldown or quota window to reopen.
+    #[must_use]
+    pub fn wait_until_retry_remote(repo: &RepoSlug, retry_at: Option<DateTime<Utc>>) -> Self {
+        Self::new(
+            RemediationAction::WaitUntilRetry,
+            fmt_wait_hint("PR provider cooldown or quota window", retry_at),
+            Some(format!("secondchair status --repo {repo} --json")),
+        )
+    }
+
+    /// Commandless remediation for GitHub API rate limiting (no local status
+    /// command tracks GitHub REST API rate-limit resets).
+    #[must_use]
+    pub fn wait_until_retry_api(retry_at: Option<DateTime<Utc>>) -> Self {
+        Self::new(
+            RemediationAction::WaitUntilRetry,
+            fmt_wait_hint("GitHub API rate limit window", retry_at),
+            None,
+        )
+    }
+
+    /// Read-only remediation previewing compiled vendor config drift.
+    #[must_use]
+    pub fn preview_sync() -> Self {
+        Self::new(
+            RemediationAction::PreviewSync,
+            "preview planned vendor config changes before applying sync",
+            Some("secondchair sync --dry-run --json".to_owned()),
+        )
+    }
+
+    /// Read-only remediation previewing a managed workflow template upgrade.
+    #[must_use]
+    pub fn preview_workflow_upgrade() -> Self {
+        Self::new(
+            RemediationAction::PreviewWorkflowUpgrade,
+            "preview workflow template upgrades before applying them",
+            Some("secondchair init --upgrade-workflow --dry-run --json".to_owned()),
+        )
+    }
+
+    /// Read-only diagnostic remediation for local configuration or profile
+    /// setup failures (never emitted by `doctor` itself).
+    #[must_use]
+    pub fn run_doctor() -> Self {
+        Self::new(
+            RemediationAction::RunDoctor,
+            "inspect local configuration and profile health",
+            Some("secondchair doctor --skip-versions --json".to_owned()),
+        )
+    }
+
+    /// Read-only remediation inspecting remote PR routing state for `repo`.
+    #[must_use]
+    pub fn check_status(repo: &RepoSlug) -> Self {
+        Self::new(
+            RemediationAction::CheckStatus,
+            "inspect remote PR routing state and quota budget",
+            Some(format!("secondchair status --repo {repo} --json")),
+        )
+    }
+}
+
 /// Structured error payload embedded in [`JsonEnvelope::error`].
+// WHY: Emit `retry_at` as RFC 3339 `DateTime<Utc>` derived directly from the
+// error report (including freshly rate-limited `attempts`) and leave it `None`
+// when any provider failed transiently. This matches every other
+// `schema_version = 1` timestamp (including #47's `next_slot_at`) and avoids
+// threading state stores into output formatters. Unix-epoch `u64` and full
+// `compute_next_slot` plumbing in error paths were rejected for schema
+// inconsistency and disproportionate coupling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JsonError {
     pub code: &'static str,
     pub exit_code: u8,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<JsonRemediation>,
+}
+
+impl JsonError {
+    /// Builds a [`JsonError`] with optional retry/remediation metadata unset.
+    #[must_use]
+    pub fn new(code: &'static str, exit_code: u8, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            exit_code,
+            message: message.into(),
+            retryable: None,
+            retry_at: None,
+            remediation: None,
+        }
+    }
+
+    /// Sets [`Self::retryable`].
+    #[must_use]
+    pub fn with_retryable(mut self, retryable: Option<bool>) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    /// Sets [`Self::retry_at`], truncated to whole UTC seconds.
+    #[must_use]
+    pub fn with_retry_at(mut self, retry_at: Option<DateTime<Utc>>) -> Self {
+        self.retry_at = retry_at.map(truncate_seconds);
+        self
+    }
+
+    /// Sets [`Self::remediation`].
+    #[must_use]
+    pub fn with_remediation(mut self, remediation: Option<JsonRemediation>) -> Self {
+        self.remediation = remediation;
+        self
+    }
 }
 
 /// Uniform `--json` output envelope written as a single JSON object on `stdout`.
@@ -328,35 +512,74 @@ pub struct InitReport {
 pub fn dispatch_report_error(
     report: &DispatchReport,
     fail_on_exhausted: bool,
+    repo: Option<&RepoSlug>,
 ) -> Option<JsonError> {
-    if fail_on_exhausted
-        && matches!(
-            report,
-            DispatchReport::AllExhausted { .. } | DispatchReport::DryRunAllExhausted { .. }
+    if !fail_on_exhausted {
+        return None;
+    }
+    let skipped = match report {
+        DispatchReport::AllExhausted { skipped, .. }
+        | DispatchReport::DryRunAllExhausted { skipped } => skipped,
+        DispatchReport::Skipped { .. }
+        | DispatchReport::AlreadyPending { .. }
+        | DispatchReport::AlreadyCompleted { .. }
+        | DispatchReport::Dispatched { .. }
+        | DispatchReport::Unconfirmed { .. }
+        | DispatchReport::DryRunSelected { .. } => return None,
+    };
+
+    let mut has_transient = false;
+    let mut has_time_bounded = false;
+    let mut earliest_retry: Option<DateTime<Utc>> = None;
+    for entry in skipped {
+        match classify_pr_skip(&entry.reason) {
+            PrSkipClass::Transient => has_transient = true,
+            PrSkipClass::TimeBounded(ts) => {
+                has_time_bounded = true;
+                earliest_retry = min_utc(earliest_retry, ts);
+            }
+            PrSkipClass::Permanent => {}
+        }
+    }
+
+    let base = JsonError::new(
+        "all_exhausted",
+        exit_code::ALL_EXHAUSTED,
+        "all configured PR providers are in cooldown or exhausted",
+    );
+    if has_transient {
+        Some(base.with_retryable(Some(true)))
+    } else if has_time_bounded {
+        let remediation = repo.map(|r| JsonRemediation::wait_until_retry_remote(r, earliest_retry));
+        Some(
+            base.with_retryable(Some(true))
+                .with_retry_at(earliest_retry)
+                .with_remediation(remediation),
         )
-    {
-        Some(JsonError {
-            code: "all_exhausted",
-            exit_code: exit_code::ALL_EXHAUSTED,
-            message: "all configured PR providers are in cooldown or exhausted".to_owned(),
-        })
     } else {
-        None
+        Some(base.with_retryable(Some(false)))
     }
 }
 
 /// Returns the [`JsonError`] describing partial failures in a
 /// [`ReconcileBatchReport`], or `None` when every PR reconciled cleanly.
 #[must_use]
-pub fn reconcile_batch_error(report: &ReconcileBatchReport) -> Option<JsonError> {
+pub fn reconcile_batch_error(
+    report: &ReconcileBatchReport,
+    repo: Option<&RepoSlug>,
+) -> Option<JsonError> {
     if report.errors.is_empty() {
         None
     } else {
-        Some(JsonError {
-            code: "reconcile_partial_failure",
-            exit_code: exit_code::RUNTIME,
-            message: format!("{} pending PR(s) failed to reconcile", report.errors.len()),
-        })
+        Some(
+            JsonError::new(
+                "reconcile_partial_failure",
+                exit_code::RUNTIME,
+                format!("{} pending PR(s) failed to reconcile", report.errors.len()),
+            )
+            .with_retryable(Some(true))
+            .with_remediation(repo.map(JsonRemediation::check_status)),
+        )
     }
 }
 
@@ -370,40 +593,183 @@ pub fn run_report_error(report: &LocalRunReport) -> Option<JsonError> {
             profile,
             exit_code: code,
             ..
-        } => Some(JsonError {
-            code: "gate_failed",
-            exit_code: exit_code::USAGE_OR_VALIDATION,
-            message: format!("profile `{profile}` triggered severity gate (exit code {code})"),
-        }),
+        } => Some(
+            JsonError::new(
+                "gate_failed",
+                exit_code::USAGE_OR_VALIDATION,
+                format!("profile `{profile}` triggered severity gate (exit code {code})"),
+            )
+            .with_retryable(Some(false)),
+        ),
         LocalRunReport::AllExhausted { skipped, attempts } => {
-            let message = if skipped.is_empty() && attempts.is_empty() {
-                "no local profiles configured in [local].profiles or default_order"
+            if skipped.is_empty() && attempts.is_empty() {
+                Some(
+                    JsonError::new(
+                        "all_exhausted",
+                        exit_code::ALL_EXHAUSTED,
+                        "no local profiles configured in [local].profiles or default_order",
+                    )
+                    .with_retryable(Some(false))
+                    .with_remediation(Some(JsonRemediation::run_doctor())),
+                )
             } else {
-                "all configured local profiles are in cooldown or exhausted"
-            };
-            Some(JsonError {
-                code: "all_exhausted",
-                exit_code: exit_code::ALL_EXHAUSTED,
-                message: message.to_owned(),
-            })
+                let retry_at = earliest_local_retry_at(skipped, attempts);
+                Some(
+                    JsonError::new(
+                        "all_exhausted",
+                        exit_code::ALL_EXHAUSTED,
+                        "all configured local profiles are in cooldown or exhausted",
+                    )
+                    .with_retryable(Some(true))
+                    .with_retry_at(retry_at)
+                    .with_remediation(Some(JsonRemediation::wait_until_retry_local(retry_at))),
+                )
+            }
         }
         LocalRunReport::DryRunAllExhausted { skipped } => {
-            let message = if skipped.is_empty() {
-                "no local profiles configured in [local].profiles or default_order"
+            if skipped.is_empty() {
+                Some(
+                    JsonError::new(
+                        "all_exhausted",
+                        exit_code::ALL_EXHAUSTED,
+                        "no local profiles configured in [local].profiles or default_order",
+                    )
+                    .with_retryable(Some(false))
+                    .with_remediation(Some(JsonRemediation::run_doctor())),
+                )
             } else {
-                "all configured local profiles are in cooldown or exhausted"
-            };
-            Some(JsonError {
-                code: "all_exhausted",
-                exit_code: exit_code::ALL_EXHAUSTED,
-                message: message.to_owned(),
-            })
+                let retry_at = earliest_local_skip_retry_at(skipped);
+                Some(
+                    JsonError::new(
+                        "all_exhausted",
+                        exit_code::ALL_EXHAUSTED,
+                        "all configured local profiles are in cooldown or exhausted",
+                    )
+                    .with_retryable(Some(true))
+                    .with_retry_at(retry_at)
+                    .with_remediation(Some(JsonRemediation::wait_until_retry_local(retry_at))),
+                )
+            }
         }
-        LocalRunReport::AllFailed { .. } => Some(JsonError {
-            code: "all_providers_failed",
-            exit_code: exit_code::ALL_PROVIDERS_FAILED,
-            message: "all attempted local profiles failed".to_owned(),
-        }),
+        LocalRunReport::AllFailed { skipped, attempts } => {
+            let has_transient = attempts
+                .iter()
+                .any(|a| matches!(a.outcome, LocalAttemptOutcome::FailedTransient { .. }));
+            let has_rate_limit = attempts
+                .iter()
+                .any(|a| matches!(a.outcome, LocalAttemptOutcome::RateLimited { .. }));
+            let base = JsonError::new(
+                "all_providers_failed",
+                exit_code::ALL_PROVIDERS_FAILED,
+                "all attempted local profiles failed",
+            );
+            if has_transient {
+                Some(base.with_retryable(Some(true)))
+            } else if has_rate_limit || !skipped.is_empty() {
+                let retry_at = earliest_local_retry_at(skipped, attempts);
+                Some(
+                    base.with_retryable(Some(true))
+                        .with_retry_at(retry_at)
+                        .with_remediation(Some(JsonRemediation::wait_until_retry_local(retry_at))),
+                )
+            } else {
+                Some(
+                    base.with_retryable(Some(false))
+                        .with_remediation(Some(JsonRemediation::run_doctor())),
+                )
+            }
+        }
+    }
+}
+
+enum PrSkipClass {
+    Transient,
+    TimeBounded(Option<DateTime<Utc>>),
+    Permanent,
+}
+
+fn classify_pr_skip(reason: &PrSkipReason) -> PrSkipClass {
+    match reason {
+        PrSkipReason::Disabled | PrSkipReason::AlreadyAttempted => PrSkipClass::Permanent,
+        PrSkipReason::Cooldown { until, .. }
+        | PrSkipReason::AuthorCooldown { until, .. }
+        | PrSkipReason::BillingCycleExhausted { until, .. } => {
+            PrSkipClass::TimeBounded(Some(truncate_seconds(*until)))
+        }
+        PrSkipReason::HourlyCapExceeded { ready_at, .. }
+        | PrSkipReason::Rolling7dCapExceeded { ready_at, .. }
+        | PrSkipReason::MonthlyCapExceeded { ready_at, .. } => {
+            PrSkipClass::TimeBounded(ready_at.map(truncate_seconds))
+        }
+        PrSkipReason::Rejected { disposition } => match disposition {
+            AttemptDisposition::TransientFailure { .. } => PrSkipClass::Transient,
+            AttemptDisposition::QuotaDenied { .. }
+            | AttemptDisposition::ConfigError {
+                billing_inactive: true,
+                ..
+            } => PrSkipClass::TimeBounded(None),
+            AttemptDisposition::ConfigError {
+                billing_inactive: false,
+                ..
+            }
+            | AttemptDisposition::Ineligible { .. }
+            | AttemptDisposition::NoOp { .. }
+            | AttemptDisposition::Uncertain { .. }
+            | AttemptDisposition::Succeeded { .. } => PrSkipClass::Permanent,
+        },
+    }
+}
+
+fn min_utc(
+    current: Option<DateTime<Utc>>,
+    candidate: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    match (current, candidate) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn earliest_local_skip_retry_at(skipped: &[LocalSkippedProfile]) -> Option<DateTime<Utc>> {
+    let mut earliest: Option<DateTime<Utc>> = None;
+    for entry in skipped {
+        let ts = match &entry.reason {
+            SkipReason::Cooldown { until, .. } => Some(truncate_seconds(*until)),
+            SkipReason::HourlyCapExceeded { ready_at, .. }
+            | SkipReason::Rolling7dCapExceeded { ready_at, .. }
+            | SkipReason::MonthlyCapExceeded { ready_at, .. } => ready_at.map(truncate_seconds),
+        };
+        earliest = min_utc(earliest, ts);
+    }
+    earliest
+}
+
+fn earliest_local_retry_at(
+    skipped: &[LocalSkippedProfile],
+    attempts: &[LocalAttemptRecord],
+) -> Option<DateTime<Utc>> {
+    let mut earliest = earliest_local_skip_retry_at(skipped);
+    for attempt in attempts {
+        let ts = match &attempt.outcome {
+            LocalAttemptOutcome::RateLimited { cooldown_until, .. } => {
+                cooldown_until.map(truncate_seconds)
+            }
+            LocalAttemptOutcome::Completed { .. }
+            | LocalAttemptOutcome::GateFailed { .. }
+            | LocalAttemptOutcome::FailedTransient { .. }
+            | LocalAttemptOutcome::FailedConfig { .. } => None,
+        };
+        earliest = min_utc(earliest, ts);
+    }
+    earliest
+}
+
+fn fmt_wait_hint(subject: &str, retry_at: Option<DateTime<Utc>>) -> String {
+    match retry_at {
+        Some(ts) => format!("wait until {} for the {subject} to reset", fmt_ts(ts)),
+        None => format!("wait for the {subject} to reset before retrying"),
     }
 }
 
@@ -850,7 +1216,7 @@ pub fn write_human_dispatch<WO: Write, WE: Write>(
     report: &DispatchReport,
     fail_on_exhausted: bool,
 ) -> io::Result<()> {
-    if let Some(json_err) = dispatch_report_error(report, fail_on_exhausted) {
+    if let Some(json_err) = dispatch_report_error(report, fail_on_exhausted, None) {
         writeln!(err, "error: {}", json_err.message)?;
         match report {
             DispatchReport::AllExhausted { skipped, .. }
@@ -1765,11 +2131,7 @@ mod tests {
             "run",
             now,
             vec!["heads up".to_owned()],
-            JsonError {
-                code: "validation_error",
-                exit_code: 2,
-                message: "bad flag".to_owned(),
-            },
+            JsonError::new("validation_error", 2, "bad flag"),
         );
         let mut buf = Vec::new();
         write_json_envelope(&mut buf, &env).unwrap();
@@ -1789,6 +2151,432 @@ mod tests {
         assert_eq!(obj["error"]["code"], "validation_error");
         assert_eq!(obj["error"]["exit_code"], 2);
         assert_eq!(obj["error"]["message"], "bad flag");
+        let err_obj = obj["error"].as_object().unwrap();
+        assert!(!err_obj.contains_key("retryable"));
+        assert!(!err_obj.contains_key("retry_at"));
+        assert!(!err_obj.contains_key("remediation"));
+
+        // With all three optional metadata fields populated, top-level envelope stays 7 keys.
+        let full_env = JsonEnvelope::error(
+            "run",
+            now,
+            vec!["heads up".to_owned()],
+            JsonError::new("all_exhausted", 6, "exhausted")
+                .with_retryable(Some(true))
+                .with_retry_at(Some(
+                    utc(2026, 12, 17, 16, 0, 5) + chrono::TimeDelta::milliseconds(750),
+                ))
+                .with_remediation(Some(JsonRemediation::wait_until_retry_local(Some(utc(
+                    2026, 12, 17, 16, 0, 5,
+                ))))),
+        );
+        let mut full_buf = Vec::new();
+        write_json_envelope(&mut full_buf, &full_env).unwrap();
+        let full_parsed: Value = serde_json::from_slice(&full_buf).unwrap();
+        assert_eq!(full_parsed.as_object().unwrap().len(), 7);
+        assert_eq!(full_parsed["error"]["retryable"], true);
+        assert_eq!(full_parsed["error"]["retry_at"], "2026-12-17T16:00:05Z");
+        assert_eq!(
+            full_parsed["error"]["remediation"]["action"],
+            "wait_until_retry"
+        );
+        assert_eq!(
+            full_parsed["error"]["remediation"]["command"],
+            "secondchair status --json"
+        );
+    }
+
+    #[test]
+    fn run_report_error_handles_mixed_skipped_attempts_and_all_failed_classes() {
+        let t_early = utc(2026, 12, 18, 12, 5, 0);
+        let t_mid = utc(2026, 12, 18, 12, 10, 0);
+        let t_late = utc(2026, 12, 18, 12, 30, 0);
+
+        let skipped_mid = LocalSkippedProfile {
+            profile: ProviderName::try_from("p1").unwrap(),
+            bucket: BucketId::try_from("b1").unwrap(),
+            reason: SkipReason::Cooldown {
+                kind: CooldownKind::RateLimit,
+                until: t_mid,
+                reason: Some(CooldownReason::RateLimited),
+            },
+        };
+        let attempt_early_rl = LocalAttemptRecord {
+            profile: ProviderName::try_from("p2").unwrap(),
+            bucket: BucketId::try_from("b2").unwrap(),
+            outcome: LocalAttemptOutcome::RateLimited {
+                scope: LimitScope::RollingWindow,
+                retry_after_seconds: Some(300),
+                cooldown_until: Some(t_early + chrono::TimeDelta::milliseconds(900)),
+                reason: "rate_limited".to_owned(),
+            },
+            diff_filter: None,
+            diff_warnings: Vec::new(),
+        };
+        let attempt_transient = LocalAttemptRecord {
+            profile: ProviderName::try_from("p3").unwrap(),
+            bucket: BucketId::try_from("b3").unwrap(),
+            outcome: LocalAttemptOutcome::FailedTransient {
+                reason: "exit 1".to_owned(),
+                has_partial_stdout: false,
+                partial_stdout: None,
+                partial_stdout_truncated: false,
+                stderr: None,
+                stderr_truncated: false,
+            },
+            diff_filter: None,
+            diff_warnings: Vec::new(),
+        };
+        let attempt_config = LocalAttemptRecord {
+            profile: ProviderName::try_from("p4").unwrap(),
+            bucket: BucketId::try_from("b4").unwrap(),
+            outcome: LocalAttemptOutcome::FailedConfig {
+                reason: "binary not found".to_owned(),
+            },
+            diff_filter: None,
+            diff_warnings: Vec::new(),
+        };
+
+        // First-hit RateLimited with empty `skipped` still yields retry_at + wait_until_retry.
+        let first_hit = run_report_error(&LocalRunReport::AllExhausted {
+            skipped: Vec::new(),
+            attempts: vec![attempt_early_rl.clone()],
+        })
+        .unwrap();
+        assert_eq!(first_hit.retryable, Some(true));
+        assert_eq!(first_hit.retry_at, Some(t_early));
+        assert_eq!(
+            first_hit.remediation.as_ref().map(|r| r.action),
+            Some(RemediationAction::WaitUntilRetry)
+        );
+        assert_eq!(
+            first_hit
+                .remediation
+                .as_ref()
+                .and_then(|r| r.command.as_deref()),
+            Some("secondchair status --json")
+        );
+
+        // Mixed skipped + attempts picks earliest whole-second RFC 3339 timestamp.
+        let mixed = run_report_error(&LocalRunReport::AllExhausted {
+            skipped: vec![
+                skipped_mid.clone(),
+                LocalSkippedProfile {
+                    profile: ProviderName::try_from("p5").unwrap(),
+                    bucket: BucketId::try_from("b5").unwrap(),
+                    reason: SkipReason::MonthlyCapExceeded {
+                        used: 10,
+                        cap: std::num::NonZeroU32::new(10).unwrap(),
+                        ready_at: Some(t_late),
+                    },
+                },
+            ],
+            attempts: vec![attempt_early_rl.clone()],
+        })
+        .unwrap();
+        assert_eq!(mixed.retryable, Some(true));
+        assert_eq!(mixed.retry_at, Some(t_early));
+
+        // Empty skipped + empty attempts -> retryable: false + run_doctor.
+        let empty = run_report_error(&LocalRunReport::AllExhausted {
+            skipped: Vec::new(),
+            attempts: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(empty.retryable, Some(false));
+        assert_eq!(empty.retry_at, None);
+        assert_eq!(
+            empty
+                .remediation
+                .as_ref()
+                .and_then(|r| r.command.as_deref()),
+            Some("secondchair doctor --skip-versions --json")
+        );
+
+        // DryRunAllExhausted empty vs non-empty.
+        let dry_empty = run_report_error(&LocalRunReport::DryRunAllExhausted {
+            skipped: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(dry_empty.retryable, Some(false));
+        assert_eq!(
+            dry_empty.remediation.as_ref().map(|r| r.action),
+            Some(RemediationAction::RunDoctor)
+        );
+        let dry_cd = run_report_error(&LocalRunReport::DryRunAllExhausted {
+            skipped: vec![skipped_mid.clone()],
+        })
+        .unwrap();
+        assert_eq!(dry_cd.retryable, Some(true));
+        assert_eq!(dry_cd.retry_at, Some(t_mid));
+
+        // GateFailed -> retryable: false, no remediation.
+        let gate = run_report_error(&LocalRunReport::GateFailed {
+            profile: ProviderName::try_from("cr").unwrap(),
+            bucket: BucketId::try_from("cr").unwrap(),
+            exit_code: 2,
+            duration_ms: 5,
+            stdout: String::new(),
+            stderr: String::new(),
+            skipped: Vec::new(),
+            attempts: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(gate.retryable, Some(false));
+        assert_eq!(gate.retry_at, None);
+        assert!(gate.remediation.is_none());
+
+        // AllFailed: pure FailedConfig -> retryable: false + run_doctor.
+        let pure_cfg = run_report_error(&LocalRunReport::AllFailed {
+            skipped: Vec::new(),
+            attempts: vec![attempt_config.clone()],
+        })
+        .unwrap();
+        assert_eq!(pure_cfg.retryable, Some(false));
+        assert_eq!(pure_cfg.retry_at, None);
+        assert_eq!(
+            pure_cfg.remediation.as_ref().map(|r| r.action),
+            Some(RemediationAction::RunDoctor)
+        );
+
+        // AllFailed: FailedTransient + skipped cooldown -> retryable: true, retry_at: None.
+        let mixed_transient = run_report_error(&LocalRunReport::AllFailed {
+            skipped: vec![skipped_mid.clone()],
+            attempts: vec![attempt_transient, attempt_config],
+        })
+        .unwrap();
+        assert_eq!(mixed_transient.retryable, Some(true));
+        assert_eq!(mixed_transient.retry_at, None);
+        assert!(mixed_transient.remediation.is_none());
+
+        // AllFailed: RateLimited + skipped (no transient) -> retryable: true + earliest retry_at.
+        let rl_only = run_report_error(&LocalRunReport::AllFailed {
+            skipped: vec![skipped_mid],
+            attempts: vec![attempt_early_rl],
+        })
+        .unwrap();
+        assert_eq!(rl_only.retryable, Some(true));
+        assert_eq!(rl_only.retry_at, Some(t_early));
+        assert_eq!(
+            rl_only.remediation.as_ref().map(|r| r.action),
+            Some(RemediationAction::WaitUntilRetry)
+        );
+    }
+
+    #[test]
+    fn dispatch_and_reconcile_report_errors_cover_all_skip_and_repo_cases() {
+        let repo = RepoSlug::try_from("acme/repo").unwrap();
+        let cap = std::num::NonZeroU32::new(5).unwrap();
+        let ts = |min: i64| utc(2026, 12, 18, 12, 0, 0) + chrono::TimeDelta::minutes(min);
+        let skip = |name: &str, reason: PrSkipReason| SkippedProvider {
+            provider: ProviderName::try_from(name).unwrap(),
+            reason,
+        };
+
+        // Earliest retry_at across all 6 time-bounded variants (including AuthorCooldown).
+        let six = DispatchReport::DryRunAllExhausted {
+            skipped: vec![
+                skip(
+                    "p1",
+                    PrSkipReason::Cooldown {
+                        cooldown_kind: CooldownKind::RateLimit,
+                        until: ts(60),
+                        reason: None,
+                    },
+                ),
+                skip(
+                    "p2",
+                    PrSkipReason::AuthorCooldown {
+                        until: ts(7),
+                        reason: "rate_limited".to_owned(),
+                    },
+                ),
+                skip(
+                    "p3",
+                    PrSkipReason::BillingCycleExhausted {
+                        until: ts(120),
+                        reason: None,
+                    },
+                ),
+                skip(
+                    "p4",
+                    PrSkipReason::HourlyCapExceeded {
+                        count: 5,
+                        cap,
+                        ready_at: Some(ts(30)),
+                    },
+                ),
+                skip(
+                    "p5",
+                    PrSkipReason::Rolling7dCapExceeded {
+                        count: 5,
+                        cap,
+                        ready_at: Some(ts(90)),
+                    },
+                ),
+                skip(
+                    "p6",
+                    PrSkipReason::MonthlyCapExceeded {
+                        used: 5,
+                        cap,
+                        ready_at: Some(ts(180)),
+                    },
+                ),
+            ],
+        };
+        let err = dispatch_report_error(&six, true, Some(&repo)).unwrap();
+        assert_eq!(err.retryable, Some(true));
+        assert_eq!(err.retry_at, Some(ts(7)));
+        assert_eq!(
+            err.remediation.as_ref().and_then(|r| r.command.as_deref()),
+            Some("secondchair status --repo acme/repo --json")
+        );
+
+        // Without repo context, remediation is omitted.
+        let no_repo = dispatch_report_error(&six, true, None).unwrap();
+        assert_eq!(no_repo.retryable, Some(true));
+        assert_eq!(no_repo.retry_at, Some(ts(7)));
+        assert!(no_repo.remediation.is_none());
+
+        // QuotaDenied / billing_inactive without timestamp -> retryable: true, retry_at: None.
+        let billing_err = dispatch_report_error(
+            &DispatchReport::DryRunAllExhausted {
+                skipped: vec![skip(
+                    "p1",
+                    PrSkipReason::Rejected {
+                        disposition: AttemptDisposition::ConfigError {
+                            reason: "billing_inactive".to_owned(),
+                            billing_inactive: true,
+                        },
+                    },
+                )],
+            },
+            true,
+            Some(&repo),
+        )
+        .unwrap();
+        assert_eq!(billing_err.retryable, Some(true));
+        assert_eq!(billing_err.retry_at, None);
+        assert_eq!(
+            billing_err.remediation.as_ref().map(|r| r.action),
+            Some(RemediationAction::WaitUntilRetry)
+        );
+
+        // All Disabled / Ineligible / ConfigError(billing_inactive=false) / NoOp / Uncertain -> retryable: false.
+        let perm = dispatch_report_error(
+            &DispatchReport::DryRunAllExhausted {
+                skipped: vec![
+                    skip("p1", PrSkipReason::Disabled),
+                    skip("p2", PrSkipReason::AlreadyAttempted),
+                    skip(
+                        "p3",
+                        PrSkipReason::Rejected {
+                            disposition: AttemptDisposition::Ineligible {
+                                reason: "ineligible".to_owned(),
+                            },
+                        },
+                    ),
+                    skip(
+                        "p4",
+                        PrSkipReason::Rejected {
+                            disposition: AttemptDisposition::ConfigError {
+                                reason: "auth_rejected".to_owned(),
+                                billing_inactive: false,
+                            },
+                        },
+                    ),
+                    skip(
+                        "p5",
+                        PrSkipReason::Rejected {
+                            disposition: AttemptDisposition::NoOp {
+                                reason: "no_op".to_owned(),
+                            },
+                        },
+                    ),
+                    skip(
+                        "p6",
+                        PrSkipReason::Rejected {
+                            disposition: AttemptDisposition::Uncertain {
+                                reason: "uncertain".to_owned(),
+                            },
+                        },
+                    ),
+                ],
+            },
+            true,
+            Some(&repo),
+        )
+        .unwrap();
+        assert_eq!(perm.retryable, Some(false));
+        assert_eq!(perm.retry_at, None);
+        assert!(perm.remediation.is_none());
+
+        // Mixed TransientFailure + Cooldown -> retryable: true, retry_at: None, remediation: None.
+        let mixed_tr = dispatch_report_error(
+            &DispatchReport::DryRunAllExhausted {
+                skipped: vec![
+                    skip(
+                        "p1",
+                        PrSkipReason::Cooldown {
+                            cooldown_kind: CooldownKind::RateLimit,
+                            until: ts(15),
+                            reason: None,
+                        },
+                    ),
+                    skip(
+                        "p2",
+                        PrSkipReason::Rejected {
+                            disposition: AttemptDisposition::TransientFailure {
+                                reason: "transient_failure".to_owned(),
+                            },
+                        },
+                    ),
+                ],
+            },
+            true,
+            Some(&repo),
+        )
+        .unwrap();
+        assert_eq!(mixed_tr.retryable, Some(true));
+        assert_eq!(mixed_tr.retry_at, None);
+        assert!(mixed_tr.remediation.is_none());
+
+        // Empty skipped -> retryable: false.
+        let empty = dispatch_report_error(
+            &DispatchReport::DryRunAllExhausted {
+                skipped: Vec::new(),
+            },
+            true,
+            Some(&repo),
+        )
+        .unwrap();
+        assert_eq!(empty.retryable, Some(false));
+        assert!(empty.remediation.is_none());
+
+        // ReconcileBatch error -> retryable: true + check_status when repo known.
+        let batch = ReconcileBatchReport {
+            results: Vec::new(),
+            errors: vec![crate::pr::ReconcileItemError {
+                pr_number: crate::types::PrNumber::try_from(1u64).unwrap(),
+                provider: Some(ProviderName::try_from("coderabbit").unwrap()),
+                message: "timeout".to_owned(),
+            }],
+        };
+        let rec_err = reconcile_batch_error(&batch, Some(&repo)).unwrap();
+        assert_eq!(rec_err.retryable, Some(true));
+        assert_eq!(
+            rec_err
+                .remediation
+                .as_ref()
+                .and_then(|r| r.command.as_deref()),
+            Some("secondchair status --repo acme/repo --json")
+        );
+        assert!(
+            reconcile_batch_error(&batch, None)
+                .unwrap()
+                .remediation
+                .is_none()
+        );
     }
 
     #[test]

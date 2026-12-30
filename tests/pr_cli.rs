@@ -607,6 +607,16 @@ async fn dispatch_supports_dry_run_live_ci_fail_on_exhausted_and_auth_error() {
     assert_eq!(parsed["ok"], false);
     assert_eq!(parsed["error"]["code"], "all_exhausted");
     assert_eq!(parsed["error"]["exit_code"], 6);
+    assert_eq!(parsed["error"]["retryable"], true);
+    assert_eq!(
+        parsed["error"]["retry_at"],
+        (now + TimeDelta::minutes(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    assert_eq!(parsed["error"]["remediation"]["action"], "wait_until_retry");
+    assert_eq!(
+        parsed["error"]["remediation"]["command"],
+        "secondchair status --repo acme/repo --json"
+    );
 
     // 4. 401 from GitHub maps to exit 5 (`auth_error`) with no sentinel leaked.
     let gh_401 = MockServer::start().await;

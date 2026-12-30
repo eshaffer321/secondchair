@@ -150,11 +150,8 @@ fn handle_clap_error(err: clap::Error) -> ExitCode {
             command,
             SystemClock.now(),
             Vec::new(),
-            JsonError {
-                code: "usage_error",
-                exit_code: exit_code::USAGE_OR_VALIDATION,
-                message,
-            },
+            JsonError::new("usage_error", exit_code::USAGE_OR_VALIDATION, message)
+                .with_retryable(Some(false)),
         );
         let stdout = io::stdout();
         let mut out_lock = stdout.lock();
@@ -177,11 +174,7 @@ fn emit_startup_error(
             cli.command.name(),
             timestamp,
             Vec::new(),
-            JsonError {
-                code,
-                exit_code: status,
-                message,
-            },
+            JsonError::new(code, status, message),
         );
         let stdout = io::stdout();
         let mut out_lock = stdout.lock();

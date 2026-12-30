@@ -426,11 +426,18 @@ pub fn doctor_report_error(report: &DoctorReport) -> Option<JsonError> {
     if report.summary.fail == 0 {
         None
     } else {
-        Some(JsonError {
-            code: "doctor_failed",
-            exit_code: exit_code::RUNTIME,
-            message: format!("{} doctor check(s) failed", report.summary.fail),
-        })
+        let has_local_or_repo_fail = report.checks.iter().any(|check| {
+            check.status == DoctorStatus::Fail
+                && matches!(check.section, DoctorSection::Local | DoctorSection::Repo)
+        });
+        Some(
+            JsonError::new(
+                "doctor_failed",
+                exit_code::RUNTIME,
+                format!("{} doctor check(s) failed", report.summary.fail),
+            )
+            .with_retryable(has_local_or_repo_fail.then_some(false)),
+        )
     }
 }
 
@@ -3304,5 +3311,100 @@ mod tests {
         assert_eq!(multiline_sanitized, "tool 1.2.3 [REDACTED] suffix");
         assert!(!multiline_sanitized.contains("multiline_part1"));
         assert!(!multiline_sanitized.contains("multiline_part2"));
+    }
+
+    #[test]
+    fn doctor_report_error_never_emits_doctor_remediation_and_classifies_scope() {
+        let base_report = |checks: Vec<DoctorCheck>| DoctorReport {
+            version: env!("CARGO_PKG_VERSION"),
+            skip_versions: true,
+            summary: DoctorSummary {
+                fail: checks
+                    .iter()
+                    .filter(|c| c.status == DoctorStatus::Fail)
+                    .count(),
+                ..DoctorSummary::default()
+            },
+            checks,
+            local: DoctorLocalSection {
+                user_config: DoctorUserConfigReport {
+                    path: None,
+                    exists: false,
+                    valid: false,
+                    is_symlink: false,
+                    permissions_octal: None,
+                    permissions_warning: false,
+                },
+                profiles: Vec::new(),
+                local_state: DoctorLocalStateReport {
+                    path: None,
+                    exists: false,
+                    valid: false,
+                    symlink_refused: false,
+                    schema_version: None,
+                    bucket_count: 0,
+                    active_reservations: 0,
+                    stale_reservations: 0,
+                    active_cooldowns: 0,
+                    lock_status: LockContentionStatus::NotCreated,
+                },
+            },
+            repo: DoctorRepoSection {
+                repo_root: ".".to_owned(),
+                config_path: ".secondchair.toml".to_owned(),
+                config_exists: false,
+                config_valid: false,
+                config_symlink_refused: false,
+                sync: DoctorSyncReport {
+                    status: DoctorSyncStatus::Skipped,
+                    enabled: false,
+                    drifted_paths: Vec::new(),
+                    obsolete_kept: Vec::new(),
+                    warnings: Vec::new(),
+                },
+                native_auto_review_findings: Vec::new(),
+                workflow: DoctorWorkflowReport {
+                    path: ".github/workflows/secondchair.yml".to_owned(),
+                    exists: false,
+                    parsed: false,
+                    managed: false,
+                    symlink_refused: false,
+                    template_version: None,
+                    current_template_version: WORKFLOW_TEMPLATE_VERSION,
+                    trigger_mode: None,
+                    action_repo: None,
+                    action_ref: None,
+                    action_pinned_to_sha: false,
+                    action_annotated_version: None,
+                    action_pin_stale: false,
+                    expected_version_tag: "v0.0.0",
+                    checkout_pinned_to_sha: false,
+                    lint: Vec::new(),
+                },
+            },
+            remote: None,
+        };
+
+        assert!(doctor_report_error(&base_report(Vec::new())).is_none());
+
+        let local_err = doctor_report_error(&base_report(vec![DoctorCheck::fail(
+            "local.user_config",
+            DoctorSection::Local,
+            "missing",
+        )]))
+        .unwrap();
+        assert_eq!(local_err.retryable, Some(false));
+        assert!(local_err.retry_at.is_none());
+        assert!(local_err.remediation.is_none());
+
+        let remote_only_err = doctor_report_error(&base_report(vec![DoctorCheck::fail(
+            "remote.pr_read",
+            DoctorSection::Remote,
+            "timeout",
+        )]))
+        .unwrap();
+        assert_eq!(remote_only_err.retryable, None);
+        assert!(remote_only_err.retry_at.is_none());
+        assert!(remote_only_err.remediation.is_none());
     }
 }

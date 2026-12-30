@@ -178,6 +178,9 @@ fn help_version_and_usage_errors_emit_expected_codes_and_json() {
         assert!(env["data"].is_null());
         assert_eq!(env["error"]["code"], "usage_error");
         assert_eq!(env["error"]["exit_code"], 2);
+        assert_eq!(env["error"]["retryable"], false);
+        assert!(env["error"].get("retry_at").is_none());
+        assert!(env["error"].get("remediation").is_none());
     }
 
     // `status --repo` is now accepted by clap and fails cleanly with exit 5 when unauthenticated.
@@ -706,6 +709,13 @@ argv = [{fail}]
     assert_eq!(env["ok"], false);
     assert_eq!(env["data"]["action"], "all_exhausted");
     assert_eq!(env["error"]["code"], "all_exhausted");
+    assert_eq!(env["error"]["retryable"], true);
+    assert!(env["error"]["retry_at"].as_str().is_some());
+    assert_eq!(env["error"]["remediation"]["action"], "wait_until_retry");
+    assert_eq!(
+        env["error"]["remediation"]["command"],
+        "secondchair status --json"
+    );
 
     // 4. coderabbit-cli without --agent emits tracing::warn! strictly on stderr, JSON stays clean.
     let plain_repo = dir.path().join("plain-repo.toml");
@@ -801,6 +811,50 @@ argv = [{fail}]
     assert_eq!(env["ok"], false);
     assert_eq!(env["data"]["action"], "all_failed");
     assert_eq!(env["error"]["code"], "all_providers_failed");
+    assert_eq!(env["error"]["retryable"], true);
+    assert!(env["error"].get("retry_at").is_none());
+    assert!(env["error"].get("remediation").is_none());
+
+    // 6b. First-hit rate limit (skipped == [], attempts == [RateLimited]) keeps retry_at.
+    let first_rl_repo = dir.path().join("first-rl-repo.toml");
+    fs::write(
+        &first_rl_repo,
+        "schema_version = 1\n[local]\nprofiles = [\"rl\"]\n",
+    )
+    .unwrap();
+    let first_rl_state = dir.path().join("first-rl-state.json");
+    let first_rl_out = bin()
+        .current_dir(&work)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--config",
+            first_rl_repo.to_str().unwrap(),
+            "--state-file",
+            first_rl_state.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&first_rl_out),
+        i32::from(exit_code::ALL_EXHAUSTED)
+    );
+    let first_rl_env = parse_envelope(&first_rl_out);
+    assert_eq!(first_rl_env["data"]["skipped"], serde_json::json!([]));
+    assert_eq!(first_rl_env["error"]["retryable"], true);
+    assert!(first_rl_env["error"]["retry_at"].as_str().is_some());
+    assert_eq!(
+        first_rl_env["error"]["remediation"]["action"],
+        "wait_until_retry"
+    );
+    assert_eq!(
+        first_rl_env["error"]["remediation"]["command"],
+        "secondchair status --json"
+    );
 
     // 7. Human-mode run forwards child stdout verbatim and keeps summary on stderr.
     let human_ok = bin()
@@ -1579,6 +1633,19 @@ fn exclusive_ci_writer_guard_blocks_local_remote_writes_and_allows_dry_run_or_ci
             assert_eq!(env["command"], expected_cmd);
             assert_eq!(env["ok"], false);
             assert_eq!(env["error"]["code"], "validation_error");
+            assert_eq!(env["error"]["retryable"], false);
+            if expected_cmd == "reset" {
+                assert!(
+                    env["error"].get("remediation").is_none(),
+                    "reset must never emit remediation: {env}"
+                );
+            } else {
+                assert_eq!(
+                    env["error"]["remediation"]["action"],
+                    "run_workflow_dispatch"
+                );
+                assert_eq!(env["error"]["remediation"]["command"], expected_mode);
+            }
             let msg = env["error"]["message"].as_str().unwrap();
             assert!(msg.contains("GITHUB_ACTIONS=true"), "msg={msg}");
             assert!(msg.contains(expected_mode), "msg={msg}");
@@ -2521,7 +2588,29 @@ enabled = true
         exit_status_code(&fail_obs),
         i32::from(exit_code::SYNC_DRIFT)
     );
-    assert_eq!(parse_envelope(&fail_obs)["error"]["code"], "drift_detected");
+    let fail_obs_env = parse_envelope(&fail_obs);
+    assert_eq!(fail_obs_env["error"]["code"], "drift_detected");
+    assert_eq!(fail_obs_env["error"]["retryable"], false);
+    assert_eq!(
+        fail_obs_env["error"]["remediation"]["action"],
+        "preview_sync"
+    );
+    assert_eq!(
+        fail_obs_env["error"]["remediation"]["command"],
+        "secondchair sync --dry-run --json"
+    );
+    // Execute the exact suggested remediation command read-only and verify obsolete_kept surfaces without --prune.
+    let dry_rem = bin()
+        .current_dir(dir.path())
+        .args(["sync", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&dry_rem), 0);
+    let dry_rem_env = parse_envelope(&dry_rem);
+    assert_eq!(
+        dry_rem_env["data"]["obsolete_kept"],
+        serde_json::json!([".greptile/config.json"])
+    );
     assert!(dir.path().join(".greptile/config.json").exists());
     assert_eq!(
         fs::read_to_string(dir.path().join(".secondchair/sync.lock")).unwrap(),
@@ -3650,6 +3739,8 @@ fn run_instructions_validation_and_symlinks_fail_before_spawn_or_state_mutation(
             );
             let env = parse_envelope(&out);
             assert_eq!(env["error"]["code"], "validation_error");
+            assert_eq!(env["error"]["retryable"], false);
+            assert!(env["error"].get("remediation").is_none());
             // Static rule text names the reserved `.secondchair.toml` constant
             // in lowercase; raw caller input (including `.SecondChair.toml`)
             // must never be echoed.
@@ -4464,6 +4555,15 @@ fn init_workflow_upgrade_check_dry_run_and_fork_safety_lint_end_to_end() {
     let v1_check_env = parse_envelope(&v1_check);
     assert_eq!(v1_check_env["ok"], false);
     assert_eq!(v1_check_env["error"]["code"], "workflow_drift");
+    assert_eq!(v1_check_env["error"]["retryable"], false);
+    assert_eq!(
+        v1_check_env["error"]["remediation"]["action"],
+        "preview_workflow_upgrade"
+    );
+    assert_eq!(
+        v1_check_env["error"]["remediation"]["command"],
+        "secondchair init --upgrade-workflow --dry-run --json"
+    );
     assert_eq!(fs::read_to_string(&wf_path).unwrap(), v1_wf);
     assert_eq!(fs::read_dir(&wf_dir).unwrap().count(), 1);
 
@@ -4623,6 +4723,8 @@ fn init_workflow_upgrade_check_dry_run_and_fork_safety_lint_end_to_end() {
             let env = parse_envelope(&out);
             assert_eq!(env["ok"], false);
             assert_eq!(env["error"]["code"], "unmanaged_workflow");
+            assert_eq!(env["error"]["retryable"], false);
+            assert!(env["error"].get("remediation").is_none());
             assert_eq!(fs::read_to_string(&bad_wf_path).unwrap(), mutated);
             assert_eq!(fs::read_dir(&bad_wf_dir).unwrap().count(), 1);
         }
@@ -4670,6 +4772,8 @@ fn init_workflow_upgrade_check_dry_run_and_fork_safety_lint_end_to_end() {
             );
             let env = parse_envelope(&out);
             assert_eq!(env["error"]["code"], "unsafe_workflow");
+            assert_eq!(env["error"]["retryable"], false);
+            assert!(env["error"].get("remediation").is_none());
             assert!(
                 env["error"]["message"]
                     .as_str()
