@@ -37,7 +37,7 @@ use crate::types::{CommitSha, PrNumber, RepoSlug};
 pub const MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
-const MAX_OBSERVED_LINE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_OBSERVED_LINE_BYTES: usize = 2 * 1024 * 1024;
 const GIT_STDERR_CAP_BYTES: usize = 64 * 1024;
 const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(200);
 

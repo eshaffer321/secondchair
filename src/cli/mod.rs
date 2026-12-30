@@ -62,10 +62,14 @@ use crate::github::client::{
 };
 use crate::local::agy_cli::MAX_INSTRUCTIONS_BYTES;
 use crate::local::coderabbit_cli::{has_config_flag, strip_heartbeat_lines};
-use crate::local::greptile_cli::{
-    GreptileInstructionsLoadError, GreptileInstructionsPlan, has_instructions_flag,
-    load_greptile_instructions,
+use crate::local::cubic_cli::{
+    CUBIC_INSTRUCTIONS_SPEC, has_prompt_flag, is_stream_json_argv, load_cubic_instructions,
+    strip_progress_lines,
 };
+use crate::local::greptile_cli::{
+    GREPTILE_INSTRUCTIONS_SPEC, has_instructions_flag, load_greptile_instructions,
+};
+use crate::local::instructions::{InlineInstructionsLoadError, InlineInstructionsPlan};
 use crate::local::state::{
     FileLocalStore, LOCAL_STATE_SCHEMA_VERSION, LocalState, ResetOptions, default_local_state_path,
 };
@@ -254,19 +258,22 @@ pub struct RunArgs {
     pub dry_run: bool,
 
     /// Mark run as fresh for `coderabbit-cli` profiles (deduplicated if already in `argv`;
-    /// `agy-cli` is natively fresh on every invocation).
+    /// `agy-cli` and `cubic-cli` are natively fresh on every invocation).
     #[arg(long)]
     pub fresh: bool,
 
     /// Repo-relative instruction file forwarded to `coderabbit-cli` (via `-c`),
-    /// `greptile-cli` (as inline `--instructions=<TEXT>`, repeatable), and
+    /// `greptile-cli` (as inline `--instructions=<TEXT>`, repeatable),
+    /// `cubic-cli` (as inline `--prompt=<TEXT>`, repeatable), and
     /// `agy-cli` (injected into the review prompt).
     ///
     /// For `coderabbit-cli`, prepends `.coderabbit.yaml` first when present as a regular file.
     /// For `greptile-cli`, `.coderabbit.yaml` is excluded and combined contents exceeding
     /// 2,000 UTF-16 code units (or failing content checks) are omitted with a warning.
-    /// Inline `--instructions=<TEXT>` is visible to local process inspection (`ps` /
-    /// `/proc/<pid>/cmdline`); never pass secret-bearing files.
+    /// For `cubic-cli`, `.coderabbit.yaml` is excluded and combined contents exceeding
+    /// 24 KiB UTF-8 (or failing content checks) are omitted with a warning.
+    /// Inline `--instructions=<TEXT>` / `--prompt=<TEXT>` arguments are visible to local
+    /// process inspection (`ps` / `/proc/<pid>/cmdline`); never pass secret-bearing files.
     /// For `agy-cli`, `.coderabbit.yaml` is excluded and combined contents must be valid
     /// UTF-8 within 256 KiB.
     /// Never accepts `-c`/`--config` aliases (which collide with global `--config <PATH>`).
@@ -282,7 +289,9 @@ pub struct RunArgs {
     #[arg(long)]
     pub include_stderr: bool,
 
-    /// Preserve raw `coderabbit-cli` `"type": "heartbeat"` NDJSON frames in `--json` `data.stdout`
+    /// Preserve raw `coderabbit-cli` `"type": "heartbeat"` and `cubic-cli`
+    /// `stream-json` progress (`item.started`, `item.completed`,
+    /// `review.heartbeat`, `heartbeat`) NDJSON frames in `--json` `data.stdout`
     /// on successful runs.
     #[arg(long)]
     pub raw_stdout: bool,
@@ -1300,11 +1309,18 @@ async fn execute_run(
     let has_agy_cli = profile_kinds
         .values()
         .any(|&kind| kind == ProviderKind::AgyCli);
+    let has_cubic_cli = profile_kinds
+        .values()
+        .any(|&kind| kind == ProviderKind::CubicCli);
     if has_runtime_flags {
-        if args.fresh && !has_coderabbit_cli && !has_agy_cli {
+        if args.fresh && !has_coderabbit_cli && !has_agy_cli && !has_cubic_cli {
             return Err(ValidationError::NoCodeRabbitCliProfile.into());
         }
-        if !args.instructions.is_empty() && !has_coderabbit_cli && !has_greptile_cli && !has_agy_cli
+        if !args.instructions.is_empty()
+            && !has_coderabbit_cli
+            && !has_greptile_cli
+            && !has_agy_cli
+            && !has_cubic_cli
         {
             return Err(ValidationError::NoInstructionsCapableProfile.into());
         }
@@ -1326,6 +1342,14 @@ async fn execute_run(
                     }
                     .into());
                 }
+                if profile.kind() == ProviderKind::CubicCli
+                    && profile.argv().is_some_and(has_prompt_flag)
+                {
+                    return Err(ValidationError::CubicProfilePromptConflict {
+                        profile: (*profile_id).clone(),
+                    }
+                    .into());
+                }
             }
         }
     }
@@ -1338,7 +1362,16 @@ async fn execute_run(
     let greptile_instructions = if !validated_instructions.user_paths.is_empty() && has_greptile_cli
     {
         load_greptile_instructions(&worktree_root, &validated_instructions.user_paths).map_err(
-            |GreptileInstructionsLoadError::SymlinkRefused { path }| CliError::SymlinkRefused {
+            |InlineInstructionsLoadError::SymlinkRefused { path }| CliError::SymlinkRefused {
+                path: path.into(),
+            },
+        )?
+    } else {
+        None
+    };
+    let cubic_instructions = if !validated_instructions.user_paths.is_empty() && has_cubic_cli {
+        load_cubic_instructions(&worktree_root, &validated_instructions.user_paths).map_err(
+            |InlineInstructionsLoadError::SymlinkRefused { path }| CliError::SymlinkRefused {
                 path: path.into(),
             },
         )?
@@ -1389,6 +1422,7 @@ async fn execute_run(
         instructions: validated_instructions.user_paths,
         prepend_coderabbit_yaml: validated_instructions.prepend_coderabbit_yaml,
         greptile_instructions: greptile_instructions.clone(),
+        cubic_instructions: cubic_instructions.clone(),
         review_ignore,
     };
     let mut report = run_local(
@@ -1401,21 +1435,26 @@ async fn execute_run(
     )
     .await?;
 
-    // Strip `coderabbit-cli` liveness heartbeat frames from `--json` output on
-    // successful runs before checking whether `stdout` is non-empty for
-    // `--include-stderr`, unless `--raw-stdout` opts back in. Check `profiles`
-    // directly because `profile_kinds` is only populated when `--fresh` or
-    // `--instructions` is passed.
+    // Strip `coderabbit-cli` liveness heartbeat frames and `cubic-cli`
+    // `stream-json` progress frames from `--json` output on successful runs
+    // before checking whether `stdout` is non-empty for `--include-stderr`,
+    // unless `--raw-stdout` opts back in. Check `profiles` directly because
+    // `profile_kinds` is only populated when `--fresh` or `--instructions` is
+    // passed.
     if json
         && !args.raw_stdout
         && let LocalRunReport::Completed {
             profile, stdout, ..
         } = &mut report
-        && profiles
-            .iter()
-            .any(|(id, cfg)| *id == profile && cfg.kind() == ProviderKind::CodeRabbitCli)
+        && let Some((_, cfg)) = profiles.iter().find(|(id, _)| *id == profile)
     {
-        *stdout = strip_heartbeat_lines(stdout);
+        match cfg.kind() {
+            ProviderKind::CodeRabbitCli => *stdout = strip_heartbeat_lines(stdout),
+            ProviderKind::CubicCli if cfg.argv().is_some_and(is_stream_json_argv) => {
+                *stdout = strip_progress_lines(stdout);
+            }
+            _ => {}
+        }
     }
 
     // Keep calling agents' context windows clean: omit verbose child `stderr`
@@ -1436,6 +1475,7 @@ async fn execute_run(
             args.fresh,
             !args.instructions.is_empty(),
             greptile_instructions.as_ref(),
+            cubic_instructions.as_ref(),
         ));
     }
 
@@ -1683,14 +1723,15 @@ fn collect_runtime_flag_warnings(
     profile_kinds: &BTreeMap<ProviderName, ProviderKind>,
     fresh: bool,
     has_instructions: bool,
-    greptile_instructions: Option<&GreptileInstructionsPlan>,
+    greptile_instructions: Option<&InlineInstructionsPlan>,
+    cubic_instructions: Option<&InlineInstructionsPlan>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let fresh_ignored = if fresh {
         profiles_used_in_report(report, profile_kinds, |kind| {
             !matches!(
                 kind,
-                Some(ProviderKind::CodeRabbitCli | ProviderKind::AgyCli)
+                Some(ProviderKind::CodeRabbitCli | ProviderKind::AgyCli | ProviderKind::CubicCli)
             )
         })
     } else {
@@ -1701,7 +1742,10 @@ fn collect_runtime_flag_warnings(
             !matches!(
                 kind,
                 Some(
-                    ProviderKind::CodeRabbitCli | ProviderKind::GreptileCli | ProviderKind::AgyCli
+                    ProviderKind::CodeRabbitCli
+                        | ProviderKind::GreptileCli
+                        | ProviderKind::AgyCli
+                        | ProviderKind::CubicCli
                 )
             )
         })
@@ -1725,7 +1769,7 @@ fn collect_runtime_flag_warnings(
         }
     }
 
-    if let Some(GreptileInstructionsPlan::Omitted(reason)) = greptile_instructions {
+    if let Some(InlineInstructionsPlan::Omitted(reason)) = greptile_instructions {
         let greptile_used = profiles_used_in_report(report, profile_kinds, |kind| {
             kind == Some(ProviderKind::GreptileCli)
         });
@@ -1733,7 +1777,20 @@ fn collect_runtime_flag_warnings(
             let (noun, joined) = format_profile_list(&greptile_used);
             warnings.push(format!(
                 "omitted `--instructions` for `greptile-cli` {noun} {joined}: {}; Greptile will still apply repo `.greptile/` config",
-                reason.describe()
+                reason.describe(GREPTILE_INSTRUCTIONS_SPEC)
+            ));
+        }
+    }
+
+    if let Some(InlineInstructionsPlan::Omitted(reason)) = cubic_instructions {
+        let cubic_used = profiles_used_in_report(report, profile_kinds, |kind| {
+            kind == Some(ProviderKind::CubicCli)
+        });
+        if !cubic_used.is_empty() {
+            let (noun, joined) = format_profile_list(&cubic_used);
+            warnings.push(format!(
+                "omitted `--instructions` for `cubic-cli` {noun} {joined}: {}; cubic will still apply repo `cubic.yaml` and cloud context",
+                reason.describe(CUBIC_INSTRUCTIONS_SPEC)
             ));
         }
     }
@@ -3296,8 +3353,29 @@ mod tests {
             skipped: vec![],
         };
         assert!(
-            collect_runtime_flag_warnings(&dry_run_agy, &kinds_with_agy, true, true, None)
+            collect_runtime_flag_warnings(&dry_run_agy, &kinds_with_agy, true, true, None, None)
                 .is_empty()
+        );
+
+        let cubic = ProviderName::try_from("cubic-cli").unwrap();
+        let b_cubic = BucketId::try_from("cubic-cli").unwrap();
+        let mut kinds_with_cubic = kinds.clone();
+        kinds_with_cubic.insert(cubic.clone(), ProviderKind::CubicCli);
+        let dry_run_cubic = LocalRunReport::DryRunSelected {
+            profile: cubic,
+            bucket: b_cubic,
+            skipped: vec![],
+        };
+        assert!(
+            collect_runtime_flag_warnings(
+                &dry_run_cubic,
+                &kinds_with_cubic,
+                true,
+                true,
+                None,
+                None
+            )
+            .is_empty()
         );
 
         // Warning formatter: singular vs plural and flag combinations.

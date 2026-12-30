@@ -473,6 +473,7 @@ async fn env_allowlist_strips_secrets_and_passes_only_allowed_vars_to_subprocess
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
 
@@ -526,6 +527,7 @@ async fn placeholder_substitution_in_subprocess_does_not_split_words_or_mangle_j
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
 
@@ -589,6 +591,7 @@ async fn missing_api_key_env_returns_failed_config_refunds_and_cascades() {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
 
@@ -674,6 +677,7 @@ async fn git_diff_stdin_mode_pipes_diff_enforces_limit_and_handles_early_exit() 
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
 
@@ -723,6 +727,7 @@ async fn git_diff_stdin_mode_pipes_diff_enforces_limit_and_handles_early_exit() 
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
     assert!(matches!(
@@ -785,6 +790,7 @@ async fn command_adapter_exit_zero_stays_completed_and_nonzero_rate_limit_sets_c
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
 
@@ -869,6 +875,7 @@ async fn coderabbit_cli_ndjson_and_agentless_fallback_invariants() {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
 
@@ -1203,6 +1210,7 @@ async fn coderabbit_cli_rate_limit_fixture_sets_waittime_cooldown_cascades_and_r
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
 
@@ -1295,6 +1303,7 @@ async fn timeout_kills_surviving_descendant_holding_pipes_open_and_preserves_par
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
     let argv = vec![script];
@@ -1369,6 +1378,7 @@ async fn finished_child_with_lingering_descendant_returns_exited_promptly_and_ki
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
     let argv = vec![script];
@@ -1479,6 +1489,7 @@ fn env_allowlist_worker() {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
     let adapter = CommandAdapter::new(ProviderName::try_from("real-env").unwrap(), profile);
@@ -1556,6 +1567,7 @@ async fn cancelling_subprocess_future_kills_surviving_descendant() {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
     let argv = vec![script];
@@ -1613,6 +1625,7 @@ async fn output_exceeding_10_mib_per_stream_is_capped_without_deadlocking() {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
     let argv = vec![script];
@@ -1683,6 +1696,7 @@ async fn run_local_dry_run_writes_nothing_and_cascade_persists_per_profile_expir
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
 
@@ -1801,6 +1815,7 @@ async fn run_local_cascade_skips_exhausted_cooling_down_and_failed_profiles_and_
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
 
@@ -1889,6 +1904,7 @@ async fn coderabbit_cli_splices_extra_args_before_double_dash_and_command_ignore
         instructions: vec![".coderabbit.yaml".to_owned(), "doc-{base}.md".to_owned()],
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
 
@@ -1963,6 +1979,7 @@ async fn coderabbit_cli_splices_extra_args_before_double_dash_and_command_ignore
         instructions: vec!["bad\0secret.md".to_owned()],
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
     assert!(matches!(

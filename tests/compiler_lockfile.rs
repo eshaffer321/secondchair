@@ -521,6 +521,10 @@ severity = "low"
         vendor_config_kind(ProviderKind::GreptileCli, &repo),
         Some(VendorConfigKind::Greptile)
     );
+    assert_eq!(
+        vendor_config_kind(ProviderKind::CubicCli, &repo),
+        Some(VendorConfigKind::Cubic)
+    );
     assert_eq!(vendor_config_kind(ProviderKind::Command, &repo), None);
 
     let user = UserConfig::from_toml_str(
@@ -589,6 +593,24 @@ bucket = "gp"
     assert_eq!(
         collect_vendor_config_kinds(&repo_no_pr, &gp_resolved),
         BTreeSet::from([VendorConfigKind::Greptile])
+    );
+
+    // cubic-cli alone (with no PR cubic provider) still emits cubic.yaml.
+    let cb_only_user = UserConfig::from_toml_str(
+        r#"
+schema_version = 1
+default_order = ["cb"]
+
+[profiles.cb]
+kind = "cubic-cli"
+bucket = "cb"
+"#,
+    )
+    .unwrap();
+    let cb_resolved = resolve_local_profiles(&cb_only_user, Some(&repo_no_pr)).unwrap();
+    assert_eq!(
+        collect_vendor_config_kinds(&repo_no_pr, &cb_resolved),
+        BTreeSet::from([VendorConfigKind::Cubic])
     );
 }
 

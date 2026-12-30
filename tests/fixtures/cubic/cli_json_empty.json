@@ -1,0 +1,11 @@
+{
+  "issues": [],
+  "error": "No uncommitted changes to review.",
+  "repository_context": {
+    "status": "loaded",
+    "repository": "example-org/example-repo",
+    "settings": true,
+    "custom_agents": [],
+    "learnings": 5
+  }
+}

@@ -9,8 +9,10 @@
 pub mod agy_cli;
 pub mod coderabbit_cli;
 pub mod command;
+pub mod cubic_cli;
 pub mod diff_filter;
 pub mod greptile_cli;
+pub mod instructions;
 pub mod state;
 pub mod subprocess;
 
@@ -28,19 +30,24 @@ use tracing::debug;
 
 use crate::clock::Clock;
 use crate::config::{DEFAULT_COMMAND_TIMEOUT_SECONDS, LocalProfileConfig};
+use crate::duration::{MAX_HUMAN_DURATION_SECONDS, parse_human_duration};
 use crate::env::EnvLookup;
 use crate::error::{StateError, exit_code};
 use crate::local::agy_cli::{AgyCliAdapter, QUOTA_FLOOR_REACHED_REASON};
 use crate::local::coderabbit_cli::{CodeRabbitCliAdapter, PAID_CREDITS_CONFIRMATION_REASON};
 use crate::local::command::CommandAdapter;
+use crate::local::cubic_cli::CubicCliAdapter;
 use crate::local::diff_filter::DiffFilterSummary;
-use crate::local::greptile_cli::{GreptileCliAdapter, GreptileInstructionsPlan};
+use crate::local::greptile_cli::GreptileCliAdapter;
+use crate::local::instructions::InlineInstructionsPlan;
 use crate::local::state::{
     BucketCandidate, CooldownReason, CooldownSpec, FileLocalStore, ReservationSettlement,
     SkipReason,
 };
 use crate::local::subprocess::non_empty;
-use crate::quota::{clamped_retry_after_seconds, compute_rate_limit_until, truncate_seconds};
+use crate::quota::{
+    clamped_retry_after_seconds, compute_rate_limit_until, parse_http_date, truncate_seconds,
+};
 use crate::types::{BucketId, CommitSha, CooldownKind, LimitScope, ProviderName, RepoSlug};
 
 /// Maximum number of UTF-8 bytes retained per diagnostic stream (`stderr` /
@@ -65,7 +72,8 @@ pub struct LocalRuntime {
     pub fresh: bool,
     pub instructions: Vec<String>,
     pub prepend_coderabbit_yaml: bool,
-    pub greptile_instructions: Option<GreptileInstructionsPlan>,
+    pub greptile_instructions: Option<InlineInstructionsPlan>,
+    pub cubic_instructions: Option<InlineInstructionsPlan>,
     pub review_ignore: Vec<String>,
 }
 
@@ -80,6 +88,7 @@ impl fmt::Debug for LocalRuntime {
             .field("instructions_count", &self.instructions.len())
             .field("prepend_coderabbit_yaml", &self.prepend_coderabbit_yaml)
             .field("greptile_instructions", &self.greptile_instructions)
+            .field("cubic_instructions", &self.cubic_instructions)
             .field("review_ignore_count", &self.review_ignore.len())
             .field("env", &"[REDACTED]")
             .finish()
@@ -158,6 +167,9 @@ pub fn adapter_for_profile(
         }
         LocalProfileConfig::GreptileCli(cfg) => {
             Box::new(GreptileCliAdapter::new(profile_id, cfg.clone(), clock))
+        }
+        LocalProfileConfig::CubicCli(cfg) => {
+            Box::new(CubicCliAdapter::new(profile_id, cfg.clone(), clock))
         }
         LocalProfileConfig::Command(cfg) => Box::new(CommandAdapter::new(profile_id, cfg.clone())),
     }
@@ -964,6 +976,78 @@ fn skip_osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
+/// Extracts a positive retry delay from ANSI-stripped CLI output, preferring
+/// an explicit `Retry after <RFC 9110 HTTP-date>` phrase over human durations
+/// in prose (and returning `None` if an explicit HTTP-date is in the past).
+pub(crate) fn parse_retry_after(cleaned_text: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let lower = cleaned_text.to_ascii_lowercase();
+    let needle = "retry after ";
+    let mut offset = 0usize;
+    while let Some(rel_idx) = lower[offset..].find(needle) {
+        let start = offset + rel_idx + needle.len();
+        let rest = &cleaned_text[start..];
+        let line = rest.lines().next().unwrap_or(rest);
+        let candidate = line.trim().trim_end_matches('.').trim();
+        if let Some(target) = parse_http_date(candidate, now) {
+            let now_sec = truncate_seconds(now);
+            let diff = truncate_seconds(target)
+                .signed_duration_since(now_sec)
+                .num_seconds();
+            if diff <= 0 {
+                return None;
+            }
+            let secs = u64::try_from(diff)
+                .unwrap_or(MAX_HUMAN_DURATION_SECONDS)
+                .min(MAX_HUMAN_DURATION_SECONDS);
+            return Some(Duration::from_secs(secs));
+        }
+        offset = start;
+    }
+
+    parse_human_duration(cleaned_text)
+}
+
+#[derive(serde::Deserialize)]
+struct NdjsonTypeOnly {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+/// Returns `true` if `line` (ignoring surrounding whitespace) is a valid JSON
+/// object whose `"type"` string equals one of `types`.
+pub(crate) fn is_ndjson_event_of_type(line: &str, types: &[&str]) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return false;
+    }
+    serde_json::from_str::<NdjsonTypeOnly>(trimmed)
+        .ok()
+        .and_then(|event| event.kind)
+        .is_some_and(|kind| types.contains(&kind.as_str()))
+}
+
+/// Removes segments matching `should_drop` from `stdout`, preserving every
+/// other segment and its exact line ending (`\n`, `\r\n`, or absent trailing
+/// newline) byte-for-byte.
+pub(crate) fn strip_lines_matching(stdout: &str, should_drop: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(stdout.len());
+    for segment in stdout.split_inclusive('\n') {
+        if !should_drop(segment) {
+            out.push_str(segment);
+        }
+    }
+    out
+}
+
+/// Removes valid NDJSON lines whose `"type"` string matches any entry in
+/// `drop_types`, preserving every other segment and its exact line ending
+/// (`\n`, `\r\n`, or absent trailing newline) byte-for-byte.
+pub(crate) fn strip_ndjson_events_by_type(stdout: &str, drop_types: &[&str]) -> String {
+    strip_lines_matching(stdout, |segment| {
+        is_ndjson_event_of_type(segment, drop_types)
+    })
+}
+
 fn compute_cooldown_spec(
     now: DateTime<Utc>,
     profile: &LocalProfileConfig,
@@ -1075,6 +1159,7 @@ mod tests {
             instructions: Vec::new(),
             prepend_coderabbit_yaml: false,
             greptile_instructions: None,
+            cubic_instructions: None,
             review_ignore: Vec::new(),
         }
     }
@@ -1504,6 +1589,7 @@ mod tests {
             instructions: vec![".coderabbit/instructions/sk-secret.md".to_owned()],
             prepend_coderabbit_yaml: false,
             greptile_instructions: None,
+            cubic_instructions: None,
             review_ignore: vec![ignore_secret.to_owned()],
         };
         let debug = format!("{rt:?}");

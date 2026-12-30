@@ -628,8 +628,8 @@ pub fn write_human_remote_status<W: Write>(
         let mut rows: Vec<[String; 7]> = Vec::with_capacity(report.providers.len());
         for entry in &report.providers {
             let kind = match (entry.kind, entry.enabled) {
-                (Some(k), Some(false)) => format!("{} (off)", provider_kind_str(k)),
-                (Some(k), _) => provider_kind_str(k).to_owned(),
+                (Some(k), Some(false)) => format!("{} (off)", k.as_str()),
+                (Some(k), _) => k.as_str().to_owned(),
                 (None, _) => "-".to_owned(),
             };
             rows.push([
@@ -1152,19 +1152,6 @@ fn fmt_remote_breaker(entry: &RemoteProviderStatusEntry) -> String {
         return format!("{} author cooldown(s)", entry.author_cooldowns.len());
     }
     "ready".to_owned()
-}
-
-const fn provider_kind_str(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::CodeRabbit => "coderabbit",
-        ProviderKind::CodeRabbitCli => "coderabbit-cli",
-        ProviderKind::AgyCli => "agy-cli",
-        ProviderKind::GreptileCli => "greptile-cli",
-        ProviderKind::Greptile => "greptile",
-        ProviderKind::Cubic => "cubic",
-        ProviderKind::Sourcery => "sourcery",
-        ProviderKind::Command => "command",
-    }
 }
 
 const fn disposition_label(disposition: &AttemptDisposition) -> &'static str {

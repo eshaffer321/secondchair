@@ -2969,7 +2969,7 @@ fn doc_parity_guardrails_match_v0_2_1_contracts() {
         "action.yml github-write-token description must list Variables, Issues, and Pull requests (read/write); got: {write_token_desc}"
     );
 
-    // 2. `skills/secondchair/SKILL.md` mentions `agy-cli` for `--fresh` and `--instructions`.
+    // 2. `skills/secondchair/SKILL.md` mentions `agy-cli` and `cubic-cli` for `--fresh` and `--instructions`.
     let skill_md = fs::read_to_string(root.join("skills/secondchair/SKILL.md"))
         .expect("read skills/secondchair/SKILL.md");
     let runtime_flags_line = skill_md
@@ -2977,9 +2977,10 @@ fn doc_parity_guardrails_match_v0_2_1_contracts() {
         .find(|line| line.contains("--fresh") && line.contains("--instructions"))
         .expect("skills/secondchair/SKILL.md must describe --fresh and --instructions");
     assert!(
-        runtime_flags_line.contains("`agy-cli` is natively fresh")
+        runtime_flags_line.contains("`agy-cli` and `cubic-cli` are natively fresh")
             && runtime_flags_line.contains("`greptile-cli` ignores `--fresh`")
-            && runtime_flags_line.contains("for `coderabbit-cli`, `greptile-cli`, and `agy-cli`"),
+            && runtime_flags_line
+                .contains("for `coderabbit-cli`, `greptile-cli`, `cubic-cli`, and `agy-cli`"),
         "skills/secondchair/SKILL.md runtime-flags line drifted: {runtime_flags_line}"
     );
     assert!(
@@ -2987,7 +2988,7 @@ fn doc_parity_guardrails_match_v0_2_1_contracts() {
         "skills/secondchair/SKILL.md must not claim agy-cli ignores --fresh/--instructions"
     );
 
-    // 3. `README.md` lists `greptile-cli` alongside `coderabbit-cli`, `agy-cli`, and `command`.
+    // 3. `README.md` lists `greptile-cli` and `cubic-cli` alongside `coderabbit-cli`, `agy-cli`, and `command`.
     let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
     let supported_section = readme
         .split("## Supported Reviewers")
@@ -2997,6 +2998,7 @@ fn doc_parity_guardrails_match_v0_2_1_contracts() {
     for cli in [
         "`coderabbit-cli`",
         "`greptile-cli`",
+        "`cubic-cli`",
         "`agy-cli`",
         "`command`",
     ] {

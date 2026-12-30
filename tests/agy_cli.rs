@@ -105,6 +105,7 @@ fn runtime_for(repo: &Path) -> LocalRuntime {
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     }
 }

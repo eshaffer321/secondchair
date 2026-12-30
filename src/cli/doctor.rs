@@ -1111,6 +1111,7 @@ async fn inspect_local_profiles(
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        cubic_instructions: None,
         review_ignore: Vec::new(),
     };
 
@@ -1170,7 +1171,7 @@ async fn inspect_local_profiles(
                     severity_for_missing,
                     format!(
                         "profile `{profile_id}` ({}) executable not found on PATH{extra}",
-                        kind_label(kind)
+                        kind.as_str()
                     ),
                     Some("install the CLI or ensure its directory is on `PATH`".to_owned()),
                 )
@@ -1185,7 +1186,7 @@ async fn inspect_local_profiles(
                     severity_for_missing,
                     format!(
                         "profile `{profile_id}` ({}) binary exists but is not executable{extra}",
-                        kind_label(kind)
+                        kind.as_str()
                     ),
                     Some("grant execute permissions (`chmod +x`) on the configured binary".to_owned()),
                 )
@@ -1194,7 +1195,7 @@ async fn inspect_local_profiles(
                 severity_for_missing,
                 format!(
                     "profile `{profile_id}` ({}) executable found, but configured `api_key_env` is unset or empty",
-                    kind_label(kind)
+                    kind.as_str()
                 ),
                 Some(
                     "export the profile's configured API key environment variable in your shell"
@@ -1210,7 +1211,7 @@ async fn inspect_local_profiles(
                         DoctorStatus::Pass,
                         format!(
                             "profile `{profile_id}` ({}) ready{ver_note}",
-                            kind_label(kind)
+                            kind.as_str()
                         ),
                         None,
                     )
@@ -1219,7 +1220,7 @@ async fn inspect_local_profiles(
                     DoctorStatus::Pass,
                     format!(
                         "profile `{profile_id}` ({}) executable found (`--version` skipped)",
-                        kind_label(kind)
+                        kind.as_str()
                     ),
                     None,
                 ),
@@ -1227,7 +1228,7 @@ async fn inspect_local_profiles(
                     DoctorStatus::Warn,
                     format!(
                         "profile `{profile_id}` ({}) executable found, but `--version` probe exited non-zero",
-                        kind_label(kind)
+                        kind.as_str()
                     ),
                     Some(
                         "verify the CLI runs locally or pass `--skip-versions` if it does not support `--version`"
@@ -1238,13 +1239,13 @@ async fn inspect_local_profiles(
                     DoctorStatus::Warn,
                     format!(
                         "profile `{profile_id}` ({}) executable found, but `--version` probe timed out after 5s",
-                        kind_label(kind)
+                        kind.as_str()
                     ),
                     Some("verify the CLI responds promptly or pass `--skip-versions`".to_owned()),
                 ),
                 VersionProbeStatus::NotRun => (
                     DoctorStatus::Pass,
-                    format!("profile `{profile_id}` ({}) executable found", kind_label(kind)),
+                    format!("profile `{profile_id}` ({}) executable found", kind.as_str()),
                     None,
                 ),
             },
@@ -3118,19 +3119,6 @@ fn build_budget_tier_check(
         ),
         hint,
     )
-}
-
-const fn kind_label(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::CodeRabbit => "coderabbit",
-        ProviderKind::CodeRabbitCli => "coderabbit-cli",
-        ProviderKind::AgyCli => "agy-cli",
-        ProviderKind::GreptileCli => "greptile-cli",
-        ProviderKind::Greptile => "greptile",
-        ProviderKind::Cubic => "cubic",
-        ProviderKind::Sourcery => "sourcery",
-        ProviderKind::Command => "command",
-    }
 }
 
 const fn status_tag(status: DoctorStatus) -> &'static str {

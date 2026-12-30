@@ -1,0 +1,4 @@
+{"type":"review.started","schema_version":1,"review_id":"00000000-0000-4000-8000-000000000002","mode":"base-branch","session_id":"ses_sanitized_clean_0002","repository_context":{"status":"loaded","repository":"example-org/example-repo","settings":true,"custom_agents":[],"learnings":5}}
+{"type":"item.started","id":1,"tool":"bash","label":"Collect branch diff against review base"}
+{"type":"item.completed","id":1}
+{"type":"review.completed","outcome":"clean","elapsed_ms":15048,"issues":[]}
