@@ -205,6 +205,7 @@ impl GithubActionsVarStore {
                 }
                 Err(GitHubError::NotFound) => {
                     self.exists.store(false, Ordering::Release);
+                    self.last_state_bytes.store(0, Ordering::Release);
                     self.create(&payload).await
                 }
                 Err(err) => Err(StateError::GitHub(err)),
