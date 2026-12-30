@@ -1654,7 +1654,7 @@ fn write_reconcile_outcome_line<W: Write>(
     Ok(())
 }
 
-fn fmt_remote_breaker(entry: &RemoteProviderStatusEntry) -> String {
+pub(crate) fn fmt_remote_breaker(entry: &RemoteProviderStatusEntry) -> String {
     if let Some(until) = entry.exhausted_until {
         return match &entry.exhausted_reason {
             Some(reason) => format!("exhausted until {} ({reason})", fmt_ts(until)),
@@ -1746,7 +1746,7 @@ pub fn fmt_compact_duration(seconds: u64) -> String {
     }
 }
 
-fn fmt_remote_budget_line(report: &RemoteStatusReport) -> String {
+pub(crate) fn fmt_remote_budget_line(report: &RemoteStatusReport) -> String {
     let gauge = render_ascii_byte_gauge(
         report.state_bytes,
         report.submitting_limit_bytes,
@@ -1776,14 +1776,14 @@ fn fmt_remote_budget_line(report: &RemoteStatusReport) -> String {
     )
 }
 
-fn fmt_age_cell(age_secs: Option<u64>) -> String {
+pub(crate) fn fmt_age_cell(age_secs: Option<u64>) -> String {
     age_secs.map_or_else(
         || "-".to_owned(),
         |secs| format!("{} ago", fmt_compact_duration(secs)),
     )
 }
 
-fn fmt_next_slot_cell(
+pub(crate) fn fmt_next_slot_cell(
     disabled: bool,
     blocked_indefinitely: bool,
     next_slot_at: Option<DateTime<Utc>>,
@@ -1802,7 +1802,7 @@ fn fmt_next_slot_cell(
     }
 }
 
-const fn disposition_label(disposition: &AttemptDisposition) -> &'static str {
+pub(crate) const fn disposition_label(disposition: &AttemptDisposition) -> &'static str {
     match disposition {
         AttemptDisposition::Succeeded { .. } => "succeeded",
         AttemptDisposition::NoOp { .. } => "no_op",
@@ -1826,7 +1826,21 @@ fn write_skipped_providers<W: Write>(out: &mut W, skipped: &[SkippedProvider]) -
     Ok(())
 }
 
-fn format_pr_skip_reason(reason: &PrSkipReason) -> String {
+pub(crate) fn format_sanitized_disposition(disposition: &AttemptDisposition) -> String {
+    let sanitized = disposition.sanitized();
+    let label = disposition_label(&sanitized);
+    match sanitized {
+        AttemptDisposition::Succeeded { .. } => label.to_owned(),
+        AttemptDisposition::NoOp { reason }
+        | AttemptDisposition::Ineligible { reason }
+        | AttemptDisposition::TransientFailure { reason }
+        | AttemptDisposition::ConfigError { reason, .. }
+        | AttemptDisposition::QuotaDenied { reason, .. }
+        | AttemptDisposition::Uncertain { reason } => format!("{label} ({reason})"),
+    }
+}
+
+pub(crate) fn format_pr_skip_reason(reason: &PrSkipReason) -> String {
     match reason {
         PrSkipReason::Disabled => "disabled".to_owned(),
         PrSkipReason::AlreadyAttempted => "already attempted".to_owned(),
@@ -1873,19 +1887,7 @@ fn format_pr_skip_reason(reason: &PrSkipReason) -> String {
         PrSkipReason::MonthlyCapExceeded { used, cap, .. } => {
             format!("monthly cap exceeded ({used}/{cap})")
         }
-        PrSkipReason::Rejected { disposition } => {
-            let sanitized = disposition.sanitized();
-            let label = disposition_label(&sanitized);
-            match sanitized {
-                AttemptDisposition::Succeeded { .. } => label.to_owned(),
-                AttemptDisposition::NoOp { reason }
-                | AttemptDisposition::Ineligible { reason }
-                | AttemptDisposition::TransientFailure { reason }
-                | AttemptDisposition::ConfigError { reason, .. }
-                | AttemptDisposition::QuotaDenied { reason, .. }
-                | AttemptDisposition::Uncertain { reason } => format!("{label} ({reason})"),
-            }
-        }
+        PrSkipReason::Rejected { disposition } => format_sanitized_disposition(disposition),
     }
 }
 
@@ -2081,7 +2083,7 @@ fn format_attempt_outcome(outcome: &LocalAttemptOutcome) -> String {
     }
 }
 
-fn fmt_ratio(count: usize, cap: Option<u32>) -> String {
+pub(crate) fn fmt_ratio(count: usize, cap: Option<u32>) -> String {
     match cap {
         Some(limit) => format!("{count}/{limit}"),
         None => format!("{count}/-"),
@@ -2120,7 +2122,7 @@ fn write_table_row<W: Write, const N: usize>(
     Ok(())
 }
 
-fn fmt_ts(ts: DateTime<Utc>) -> String {
+pub(crate) fn fmt_ts(ts: DateTime<Utc>) -> String {
     truncate_seconds(ts).to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 

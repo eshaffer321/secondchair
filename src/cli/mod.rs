@@ -8,6 +8,7 @@
 pub mod doctor;
 pub mod init;
 pub mod output;
+pub mod step_summary;
 pub mod workflow;
 
 use std::collections::{BTreeMap, BTreeSet};
