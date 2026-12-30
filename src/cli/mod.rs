@@ -647,13 +647,36 @@ impl ErrorMeta {
 fn validation_error_meta(err: &ValidationError) -> ErrorMeta {
     match err {
         ValidationError::RemoteWriteRequiresCi { target } => match target {
-            RemoteWriteTarget::Dispatch { .. } | RemoteWriteTarget::Reconcile { .. } => ErrorMeta {
+            RemoteWriteTarget::Dispatch { .. } => ErrorMeta {
                 retryable: Some(false),
                 retry_at: None,
                 remediation: Some(JsonRemediation::run_workflow_dispatch(
+                    "run this dispatch through GitHub Actions workflow_dispatch",
                     target.workflow_command(),
                 )),
             },
+            RemoteWriteTarget::Reconcile { pr, sha, .. } => {
+                let hint = match (pr, sha) {
+                    (Some(n), _) => format!(
+                        "run reconcile-all through GitHub Actions workflow_dispatch (note: reconciles all pending PRs, not only PR #{n})"
+                    ),
+                    (None, Some(s)) => format!(
+                        "run reconcile-all through GitHub Actions workflow_dispatch (note: reconciles all pending PRs, not only commit {})",
+                        s.short()
+                    ),
+                    (None, None) => {
+                        "run reconcile-all through GitHub Actions workflow_dispatch".to_owned()
+                    }
+                };
+                ErrorMeta {
+                    retryable: Some(false),
+                    retry_at: None,
+                    remediation: Some(JsonRemediation::run_workflow_dispatch(
+                        hint,
+                        target.workflow_command(),
+                    )),
+                }
+            }
             RemoteWriteTarget::Reset { .. } => ErrorMeta::permanent(),
         },
         ValidationError::InvalidRepoSlug(_)
@@ -750,7 +773,32 @@ fn github_error_meta(err: &GitHubError) -> ErrorMeta {
                 remediation: Some(JsonRemediation::wait_until_retry_api(retry_at)),
             }
         }
-        GitHubError::Transport { .. } => ErrorMeta::retryable_now(),
+        GitHubError::Transport {
+            reason, is_timeout, ..
+        } => {
+            // Deterministic request-builder, URL/path, header, size-limit, and
+            // response-contract mismatches are not transient network failures.
+            let non_retryable_reason = matches!(
+                *reason,
+                "failed to build HTTP request"
+                    | "invalid GitHub API base URL path"
+                    | "exceeded maximum same-host redirect hops"
+                    | "GitHub API pull request number did not match request"
+                    | "GitHub API Actions variable name did not match request"
+                    | "non-ASCII GitHub pagination Link header"
+                    | "malformed GitHub pagination Link header"
+                    | "malformed URL in GitHub pagination Link header"
+                    | "GitHub API response body exceeded size limit"
+                    | "failed to decode HTTP response body"
+                    | "failed to decode GitHub API JSON response"
+                    | "invalid commit SHA in GitHub API response"
+            );
+            if non_retryable_reason && !is_timeout {
+                ErrorMeta::permanent()
+            } else {
+                ErrorMeta::retryable_now()
+            }
+        }
         GitHubError::HttpStatus { status } if *status >= 500 || *status == 429 => {
             ErrorMeta::retryable_now()
         }
@@ -894,7 +942,14 @@ pub fn render_outcome<WO: Write, WE: Write>(
             if cli.json {
                 match exec.report {
                     CommandReport::Run(report) => {
-                        let json_err = run_report_error(&report);
+                        let mut json_err = run_report_error(&report);
+                        if let Some(err) = json_err.as_mut() {
+                            err.omit_remediation_command_if_custom_context(
+                                cli.config.is_some(),
+                                cli.user_config.is_some(),
+                                cli.state_file.is_some(),
+                            );
+                        }
                         let envelope = JsonEnvelope::with_data(
                             exec.command,
                             timestamp,
@@ -948,11 +1003,18 @@ pub fn render_outcome<WO: Write, WE: Write>(
                         report,
                         fail_on_exhausted,
                     } => {
-                        let json_err = dispatch_report_error(
+                        let mut json_err = dispatch_report_error(
                             &report,
                             fail_on_exhausted,
                             command_repo(&cli.command),
                         );
+                        if let Some(err) = json_err.as_mut() {
+                            err.omit_remediation_command_if_custom_context(
+                                cli.config.is_some(),
+                                cli.user_config.is_some(),
+                                cli.state_file.is_some(),
+                            );
+                        }
                         let envelope = JsonEnvelope::with_data(
                             exec.command,
                             timestamp,
@@ -973,7 +1035,15 @@ pub fn render_outcome<WO: Write, WE: Write>(
                         write_json_envelope(out, &envelope)?;
                     }
                     CommandReport::ReconcileBatch(report) => {
-                        let json_err = reconcile_batch_error(&report, command_repo(&cli.command));
+                        let mut json_err =
+                            reconcile_batch_error(&report, command_repo(&cli.command));
+                        if let Some(err) = json_err.as_mut() {
+                            err.omit_remediation_command_if_custom_context(
+                                cli.config.is_some(),
+                                cli.user_config.is_some(),
+                                cli.state_file.is_some(),
+                            );
+                        }
                         let envelope = JsonEnvelope::with_data(
                             exec.command,
                             timestamp,
@@ -1097,12 +1167,14 @@ pub fn render_outcome<WO: Write, WE: Write>(
         Err(cli_err) => {
             let code = cli_err.exit_code();
             if cli.json {
-                let envelope = JsonEnvelope::error(
-                    cli.command.name(),
-                    timestamp,
-                    Vec::new(),
-                    cli_err.to_json_error_with_repo(command_repo(&cli.command)),
+                let mut json_err = cli_err.to_json_error_with_repo(command_repo(&cli.command));
+                json_err.omit_remediation_command_if_custom_context(
+                    cli.config.is_some(),
+                    cli.user_config.is_some(),
+                    cli.state_file.is_some(),
                 );
+                let envelope =
+                    JsonEnvelope::error(cli.command.name(), timestamp, Vec::new(), json_err);
                 write_json_envelope(out, &envelope)?;
             } else {
                 write_human_error(err, &cli_err.to_string(), &[], cli.quiet)?;
@@ -4293,6 +4365,22 @@ mod tests {
                 },
                 Some(true),
             ),
+            (
+                GitHubError::Transport {
+                    reason: "failed to build HTTP request",
+                    is_connect: true,
+                    is_timeout: false,
+                },
+                Some(false),
+            ),
+            (
+                GitHubError::Transport {
+                    reason: "GitHub API response body exceeded size limit",
+                    is_connect: false,
+                    is_timeout: false,
+                },
+                Some(false),
+            ),
             (GitHubError::Unauthorized, Some(false)),
             (
                 GitHubError::Forbidden {
@@ -4341,6 +4429,14 @@ mod tests {
                 .as_ref()
                 .and_then(|r| r.command.as_deref()),
             Some("gh workflow run secondchair.yml -R acme/repo -f mode=reconcile-all")
+        );
+        assert!(
+            reconcile_ci
+                .remediation
+                .as_ref()
+                .unwrap()
+                .hint
+                .contains("all pending PRs, not only PR #42")
         );
         assert_safe_remediation_command(&reconcile_ci);
 

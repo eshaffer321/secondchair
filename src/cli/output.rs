@@ -88,12 +88,8 @@ impl JsonRemediation {
     /// Remediation prompting the operator to trigger a non-destructive CI
     /// workflow dispatch (`dispatch` or `reconcile-all`; never `reset`).
     #[must_use]
-    pub fn run_workflow_dispatch(command: String) -> Self {
-        Self::new(
-            RemediationAction::RunWorkflowDispatch,
-            "run this remote write through GitHub Actions workflow_dispatch",
-            Some(command),
-        )
+    pub fn run_workflow_dispatch(hint: impl Into<String>, command: String) -> Self {
+        Self::new(RemediationAction::RunWorkflowDispatch, hint, Some(command))
     }
 
     /// Remediation pointing to local `secondchair status --json` while waiting
@@ -225,6 +221,47 @@ impl JsonError {
     pub fn with_remediation(mut self, remediation: Option<JsonRemediation>) -> Self {
         self.remediation = remediation;
         self
+    }
+
+    /// Drops `remediation.command` when a local command cannot preserve
+    /// explicit path flags without shell-interpolating or leaking paths.
+    pub(crate) fn omit_remediation_command_if_custom_context(
+        &mut self,
+        has_custom_config: bool,
+        has_custom_user_config: bool,
+        has_custom_state_file: bool,
+    ) {
+        let Some(rem) = self.remediation.as_mut() else {
+            return;
+        };
+        if rem.command.is_none() {
+            return;
+        }
+        let affected = match rem.action {
+            RemediationAction::RunWorkflowDispatch => false,
+            RemediationAction::PreviewSync
+            | RemediationAction::PreviewWorkflowUpgrade
+            | RemediationAction::CheckStatus => has_custom_config || has_custom_user_config,
+            RemediationAction::WaitUntilRetry => {
+                let is_remote = rem
+                    .command
+                    .as_deref()
+                    .is_some_and(|cmd| cmd.contains(" --repo "));
+                if is_remote {
+                    has_custom_config || has_custom_user_config
+                } else {
+                    has_custom_config || has_custom_user_config || has_custom_state_file
+                }
+            }
+            RemediationAction::RunDoctor => {
+                has_custom_config || has_custom_user_config || has_custom_state_file
+            }
+        };
+        if affected {
+            rem.command = None;
+            rem.hint
+                .push_str(" (re-pass your custom --config/--user-config/--state-file flags)");
+        }
     }
 }
 
@@ -2577,6 +2614,38 @@ mod tests {
                 .remediation
                 .is_none()
         );
+    }
+
+    #[test]
+    fn omit_remediation_command_preserves_workflow_dispatch_and_strips_custom_local_context() {
+        let repo = RepoSlug::try_from("acme/repo").unwrap();
+
+        let mut local_wait = JsonError::new("all_exhausted", 6, "exhausted")
+            .with_remediation(Some(JsonRemediation::wait_until_retry_local(None)));
+        local_wait.omit_remediation_command_if_custom_context(false, false, true);
+        let rem = local_wait.remediation.unwrap();
+        assert_eq!(rem.action, RemediationAction::WaitUntilRetry);
+        assert!(rem.command.is_none());
+        assert!(rem.hint.contains("--config/--user-config/--state-file"));
+
+        // `--state-file` does not affect remote `status --repo` commands.
+        let mut remote_wait = JsonError::new("all_exhausted", 6, "exhausted")
+            .with_remediation(Some(JsonRemediation::wait_until_retry_remote(&repo, None)));
+        remote_wait.omit_remediation_command_if_custom_context(false, false, true);
+        assert_eq!(
+            remote_wait.remediation.unwrap().command.as_deref(),
+            Some("secondchair status --repo acme/repo --json")
+        );
+
+        // `RunWorkflowDispatch` triggers GitHub Actions CI, so local flags do not strip it.
+        let mut wf = JsonError::new("validation_error", 2, "ci only").with_remediation(Some(
+            JsonRemediation::run_workflow_dispatch(
+                "run in CI",
+                "gh workflow run secondchair.yml -R acme/repo -f mode=dispatch -f pr=1".to_owned(),
+            ),
+        ));
+        wf.omit_remediation_command_if_custom_context(true, true, true);
+        assert!(wf.remediation.unwrap().command.is_some());
     }
 
     #[test]

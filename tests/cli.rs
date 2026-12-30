@@ -712,9 +712,15 @@ argv = [{fail}]
     assert_eq!(env["error"]["retryable"], true);
     assert!(env["error"]["retry_at"].as_str().is_some());
     assert_eq!(env["error"]["remediation"]["action"], "wait_until_retry");
-    assert_eq!(
-        env["error"]["remediation"]["command"],
-        "secondchair status --json"
+    assert!(
+        env["error"]["remediation"].get("command").is_none(),
+        "custom --user-config/--state-file must omit command so callers are not sent to default state: {env}"
+    );
+    assert!(
+        env["error"]["remediation"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--config/--user-config/--state-file")
     );
 
     // 4. coderabbit-cli without --agent emits tracing::warn! strictly on stderr, JSON stays clean.
@@ -851,9 +857,17 @@ argv = [{fail}]
         first_rl_env["error"]["remediation"]["action"],
         "wait_until_retry"
     );
-    assert_eq!(
-        first_rl_env["error"]["remediation"]["command"],
-        "secondchair status --json"
+    assert!(
+        first_rl_env["error"]["remediation"]
+            .get("command")
+            .is_none(),
+        "custom --config/--user-config/--state-file must omit command: {first_rl_env}"
+    );
+    assert!(
+        first_rl_env["error"]["remediation"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--config/--user-config/--state-file")
     );
 
     // 7. Human-mode run forwards child stdout verbatim and keeps summary on stderr.
