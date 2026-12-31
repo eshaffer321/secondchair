@@ -481,26 +481,8 @@ async fn filtered_diff_includes_omitted_metadata_in_stdin_payload() {
     // Untracked files aren't in `git diff main`, so stage & modify a tracked ignored file
     // plus a tracked minified file (>16 KiB single line) to exercise both filter branches.
     fs::write(repo.join("bundle.min.js"), "var a=1;\n").unwrap();
-    let status = Command::new("git")
-        .args(["add", "ignored.gen.rs", "bundle.min.js"])
-        .current_dir(&repo)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let status = Command::new("git")
-        .args([
-            "-c",
-            "user.name=Test User",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "add generated",
-        ])
-        .current_dir(&repo)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    common::run_git(&repo, &["add", "ignored.gen.rs", "bundle.min.js"]);
+    common::run_git(&repo, &["commit", "-m", "add generated"]);
     fs::write(repo.join("ignored.gen.rs"), "pub fn generated_v2() {}\n").unwrap();
     fs::write(
         repo.join("bundle.min.js"),
@@ -608,6 +590,98 @@ async fn oversized_final_agent_message_line_under_10mib_is_not_dropped_and_turn_
                 if matches!(attempts[0].outcome, LocalAttemptOutcome::FailedConfig { .. })
         ),
         "expected FailedConfig from terminal turn.failed, got {report2:?}"
+    );
+
+    // F2b: quoted model name containing `rate_limit` must still classify as FailedConfig.
+    let quoted_bin = write_script(
+        dir.path(),
+        "codex-quoted-rl",
+        "cat >/dev/null\n\
+         printf '{\"type\":\"turn.failed\",\"error\":{\"message\":\"The '\''rate_limit-model'\'' model is not supported when using Codex with a ChatGPT account.\"}}\\n'\n\
+         exit 1",
+    );
+    let cfg3 = UserConfig::from_toml_str(&format!(
+        "schema_version = 1\ndefault_order = [\"codex\"]\n[profiles.codex]\nkind = \"codex-cli\"\nbucket = \"b3\"\nbinary = \"{quoted_bin}\"\n"
+    ))
+    .unwrap();
+    let profiles3 = resolve_local_profiles(&cfg3, None).unwrap();
+    let report3 = run_local(
+        &profiles3,
+        &store,
+        &runtime_for(&repo, MapEnv::base_unix()),
+        LocalRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            report3,
+            LocalRunReport::AllFailed { ref attempts, .. }
+                if matches!(attempts[0].outcome, LocalAttemptOutcome::FailedConfig { .. })
+        ),
+        "expected FailedConfig for quoted model name containing rate_limit, got {report3:?}"
+    );
+}
+
+#[tokio::test]
+async fn oversized_final_message_past_10mib_fails_closed_instead_of_returning_preamble() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo, true);
+
+    let ndjson_path = dir.path().join("truncated_oversized_final.ndjson");
+    let big_tool_pad = "x".repeat(1024);
+    let mut content = String::new();
+    content.push_str(
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"interim preamble\"}}\n",
+    );
+    for idx in 0..((MAX_OUTPUT_BYTES / 1024) + 128) {
+        content.push_str(&format!(
+            "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"c{idx}\",\"type\":\"command_execution\",\"aggregated_output\":\"{big_tool_pad}\"}}}}\n"
+        ));
+    }
+    let oversized_text = "a".repeat(2 * 1024 * 1024 + 4096);
+    content.push_str(&format!(
+        "{}\n",
+        serde_json::json!({
+            "type": "item.completed",
+            "item": { "id": "i2", "type": "agent_message", "text": oversized_text }
+        })
+    ));
+    content.push_str("{\"type\":\"turn.completed\"}\n");
+    fs::write(&ndjson_path, content).unwrap();
+
+    let bin = write_script(
+        dir.path(),
+        "codex-trunc-drop",
+        &format!("cat >/dev/null\ncat '{}'", ndjson_path.display()),
+    );
+    let cfg = UserConfig::from_toml_str(&format!(
+        "schema_version = 1\ndefault_order = [\"codex\"]\n[profiles.codex]\nkind = \"codex-cli\"\nbucket = \"b-drop\"\nbinary = \"{bin}\"\n"
+    ))
+    .unwrap();
+    let profiles = resolve_local_profiles(&cfg, None).unwrap();
+    let store = FileLocalStore::with_clock(dir.path().join("state.json"), fixed_clock());
+    let report = run_local(
+        &profiles,
+        &store,
+        &runtime_for(&repo, MapEnv::base_unix()),
+        LocalRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            report,
+            LocalRunReport::AllFailed { ref attempts, .. }
+                if matches!(
+                    attempts[0].outcome,
+                    LocalAttemptOutcome::FailedTransient { ref reason, .. }
+                        if reason.contains("oversized final review message")
+                )
+        ),
+        "expected FailedTransient when final >2MiB message dropped past 10MiB, got {report:?}"
     );
 }
 

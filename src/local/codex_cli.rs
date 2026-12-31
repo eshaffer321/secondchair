@@ -32,6 +32,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -48,7 +49,7 @@ use crate::local::instructions::{
 };
 use crate::local::subprocess::{
     SubprocessOutcome, SubprocessSpec, collect_git_diff, format_signal_reason, non_empty,
-    run_subprocess_with_stdin_and_line_observer,
+    run_subprocess_with_stdin_and_line_observer_with_drops,
 };
 use crate::local::{
     LocalAdapter, LocalOutcome, LocalRuntime, parse_retry_after, strip_terminal_and_control,
@@ -278,22 +279,41 @@ impl LocalAdapter for CodexCliAdapter {
         };
 
         let mut acc = CodexStreamAccumulator::default();
+        let dropped_possible_agent_message = AtomicBool::new(false);
         let mut observe_line = |line: &[u8]| {
             if let Ok(text) = std::str::from_utf8(line) {
+                let prev_count = acc.agent_message_count;
                 acc.observe_line(text);
+                if acc.agent_message_count > prev_count {
+                    dropped_possible_agent_message.store(false, Ordering::Relaxed);
+                }
             }
         };
-        let outcome = run_subprocess_with_stdin_and_line_observer(
+        let mut observe_oversized = |prefix: &[u8]| {
+            let text = String::from_utf8_lossy(prefix);
+            // Only ignore oversized lines clearly identified as tool command
+            // output; any other oversized line (including `agent_message`)
+            // marks the current message potentially stale until a later
+            // complete `agent_message` arrives.
+            if !text.contains("\"command_execution\"") {
+                dropped_possible_agent_message.store(true, Ordering::Relaxed);
+            }
+        };
+        let outcome = run_subprocess_with_stdin_and_line_observer_with_drops(
             &spec,
             rt,
             remaining,
             Some(&payload),
             &mut observe_line,
+            &mut observe_oversized,
         )
         .await;
+        let mut observed = acc.finish();
+        observed.dropped_possible_agent_message =
+            dropped_possible_agent_message.load(Ordering::Relaxed);
 
         let classified =
-            classify_review_outcome(outcome, acc.finish(), elapsed_ms(started), self.clock.now());
+            classify_review_outcome(outcome, observed, elapsed_ms(started), self.clock.now());
         (classified, diff_summary, diff_warnings)
     }
 }
@@ -337,6 +357,7 @@ pub(crate) fn build_codex_stdin_payload(
 struct ObservedCodexStream {
     saw_turn_completed: bool,
     saw_turn_failed: bool,
+    dropped_possible_agent_message: bool,
     last_agent_message: Option<String>,
     last_turn_failed_message: Option<String>,
     last_error_message: Option<String>,
@@ -354,6 +375,7 @@ impl ObservedCodexStream {
 #[derive(Default)]
 struct CodexStreamAccumulator {
     observed: ObservedCodexStream,
+    agent_message_count: usize,
 }
 
 impl CodexStreamAccumulator {
@@ -411,6 +433,7 @@ impl CodexStreamAccumulator {
                         .filter(|s| !s.trim().is_empty())
                 {
                     self.observed.last_agent_message = Some(text.to_owned());
+                    self.agent_message_count = self.agent_message_count.saturating_add(1);
                 }
             }
             _ => {}
@@ -526,6 +549,16 @@ fn classify_review_outcome(
             }
 
             if observed.saw_turn_completed {
+                if stdout_truncated && observed.dropped_possible_agent_message {
+                    return LocalOutcome::FailedTransient {
+                        reason: "codex-cli dropped an oversized final review message past the 2 MiB line observer cap"
+                            .to_owned(),
+                        partial_stdout: non_empty(stdout),
+                        partial_stdout_truncated: stdout_truncated,
+                        stderr: non_empty(stderr),
+                        stderr_truncated,
+                    };
+                }
                 if let Some(msg) = observed.last_agent_message {
                     return LocalOutcome::Completed {
                         exit_code: 0,
@@ -570,19 +603,20 @@ fn classify_failure_text(
     let clean_stderr = strip_terminal_and_control(stderr);
 
     // Prioritize the terminal `turn.failed` event over earlier non-fatal
-    // `error` events or `stderr` warnings so a transient rate-limit warning
-    // cannot mask a definite auth/model configuration failure.
+    // `error` events or `stderr` warnings, and check auth/model config
+    // templates before rate-limit substrings within each source so a quoted
+    // model name like `rate_limit-model` cannot trigger a false cooldown.
     for source in [&clean_turn_failed, &clean_error, &clean_stderr] {
+        if matches_any_template(source, CONFIG_OR_AUTH_ERROR_TEMPLATES) {
+            return Some(LocalOutcome::FailedConfig {
+                reason: "codex-cli configuration or authentication error".to_owned(),
+            });
+        }
         if matches_any_template(source, RATE_LIMIT_ERROR_TEMPLATES) {
             return Some(LocalOutcome::RateLimited {
                 retry_after: parse_retry_after(source, now),
                 scope: LimitScope::RollingWindow,
                 reason: "codex-cli rate limited".to_owned(),
-            });
-        }
-        if matches_any_template(source, CONFIG_OR_AUTH_ERROR_TEMPLATES) {
-            return Some(LocalOutcome::FailedConfig {
-                reason: "codex-cli configuration or authentication error".to_owned(),
             });
         }
     }

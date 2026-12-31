@@ -2392,6 +2392,7 @@ fn doctor_cli_parsing_infer_json_and_backend_matrix() {
     assert!(check_backend_and_ci(&remote_cli.command, StateBackendArg::File, &ci_env).is_err());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn codex_cli_profile_passes_doctor_and_redacts_sensitive_fields() {
     let dir = tempdir().unwrap();
