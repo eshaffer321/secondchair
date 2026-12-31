@@ -5,10 +5,10 @@ use std::num::NonZeroU32;
 
 use crate::compiler::merge::resolve_rule_ids;
 use crate::config::{
-    AgyCliProfile, CONFIG_SCHEMA_VERSION, LocalProfileConfig, MAX_MIN_REMAINING_BPS, RepoConfig,
-    RepoOverridesConfig, RepoReviewConfig, SUPPORTED_CODERABBIT_SCHEMA_VERSIONS,
-    SUPPORTED_CODERABBIT_SCHEMA_VERSIONS_LABEL, UserConfig, default_clock,
-    is_valid_state_file_name,
+    AgyCliProfile, CONFIG_SCHEMA_VERSION, CodexCliProfile, LocalProfileConfig,
+    MAX_MIN_REMAINING_BPS, RepoConfig, RepoOverridesConfig, RepoReviewConfig,
+    SUPPORTED_CODERABBIT_SCHEMA_VERSIONS, SUPPORTED_CODERABBIT_SCHEMA_VERSIONS_LABEL, UserConfig,
+    default_clock, is_valid_state_file_name,
 };
 use crate::error::ValidationError;
 use crate::github::client::parse_base_url;
@@ -322,6 +322,8 @@ fn validate_local_profile(
         }
     } else if let LocalProfileConfig::AgyCli(agy) = profile {
         validate_agy_cli_profile(id, agy)?;
+    } else if let LocalProfileConfig::CodexCli(codex) = profile {
+        validate_codex_cli_profile(id, codex)?;
     }
 
     if let Some(cap) = profile.hourly_cap() {
@@ -398,58 +400,107 @@ fn validate_local_profile(
     Ok(())
 }
 
-pub(crate) fn validate_agy_model(id: &ProviderName, model: &str) -> Result<(), ValidationError> {
+fn validate_binary_field(binary: &str) -> Result<(), &'static str> {
+    if binary.contains('\0') {
+        return Err("must not contain NUL bytes");
+    }
+    let basename = extract_program_basename(binary);
+    if basename.is_empty() {
+        return Err("must specify a non-empty executable");
+    }
+    if binary.trim() != binary {
+        return Err("must not have leading or trailing whitespace");
+    }
+    Ok(())
+}
+
+fn validate_model_field(model: &str) -> Result<(), &'static str> {
     if model.is_empty() {
-        return Err(ValidationError::InvalidAgyModel {
-            profile: id.clone(),
-            reason: "must not be empty",
-        });
+        return Err("must not be empty");
     }
     if model.trim() != model || model.chars().any(char::is_whitespace) {
-        return Err(ValidationError::InvalidAgyModel {
-            profile: id.clone(),
-            reason: "must not contain whitespace",
-        });
+        return Err("must not contain whitespace");
     }
     if model.chars().any(char::is_control) {
-        return Err(ValidationError::InvalidAgyModel {
-            profile: id.clone(),
-            reason: "must not contain control or NUL characters",
-        });
+        return Err("must not contain control or NUL characters");
     }
     if model.starts_with('-') {
-        return Err(ValidationError::InvalidAgyModel {
+        return Err("must not start with `-`");
+    }
+    Ok(())
+}
+
+fn validate_prompt_field(prompt: &str) -> Result<(), &'static str> {
+    if prompt.contains('\0') {
+        return Err("must not contain NUL bytes");
+    }
+    if prompt.trim().is_empty() {
+        return Err("must not be empty or whitespace-only");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_agy_model(id: &ProviderName, model: &str) -> Result<(), ValidationError> {
+    validate_model_field(model).map_err(|reason| ValidationError::InvalidAgyModel {
+        profile: id.clone(),
+        reason,
+    })
+}
+
+fn validate_codex_cli_profile(
+    id: &ProviderName,
+    codex: &CodexCliProfile,
+) -> Result<(), ValidationError> {
+    if let Err(reason) = validate_binary_field(&codex.binary) {
+        return Err(ValidationError::InvalidCodexBinary {
             profile: id.clone(),
-            reason: "must not start with `-`",
+            reason,
+        });
+    }
+    if is_forbidden_shell(&codex.binary) {
+        return Err(ValidationError::ShellCommandForbidden {
+            profile: id.clone(),
+            command: extract_program_basename(&codex.binary).to_owned(),
+        });
+    }
+    if let Some(ref model) = codex.model
+        && let Err(reason) = validate_model_field(model)
+    {
+        return Err(ValidationError::InvalidCodexModel {
+            profile: id.clone(),
+            reason,
+        });
+    }
+    if let Some(ref prompt) = codex.prompt
+        && let Err(reason) = validate_prompt_field(prompt)
+    {
+        return Err(ValidationError::InvalidCodexPrompt {
+            profile: id.clone(),
+            reason,
+        });
+    }
+    if !(MIN_MAX_STDIN_BYTES..=MAX_MAX_STDIN_BYTES).contains(&codex.max_stdin_bytes) {
+        return Err(ValidationError::InvalidMaxStdinBytes {
+            profile: id.clone(),
+            value: codex.max_stdin_bytes,
+            min: MIN_MAX_STDIN_BYTES,
+            max: MAX_MAX_STDIN_BYTES,
         });
     }
     Ok(())
 }
 
 fn validate_agy_cli_profile(id: &ProviderName, agy: &AgyCliProfile) -> Result<(), ValidationError> {
-    if agy.binary.contains('\0') {
+    if let Err(reason) = validate_binary_field(&agy.binary) {
         return Err(ValidationError::InvalidAgyBinary {
             profile: id.clone(),
-            reason: "must not contain NUL bytes",
-        });
-    }
-    let basename = extract_program_basename(&agy.binary);
-    if basename.is_empty() {
-        return Err(ValidationError::InvalidAgyBinary {
-            profile: id.clone(),
-            reason: "must specify a non-empty executable",
+            reason,
         });
     }
     if is_forbidden_shell(&agy.binary) {
         return Err(ValidationError::ShellCommandForbidden {
             profile: id.clone(),
-            command: basename.to_owned(),
-        });
-    }
-    if agy.binary.trim() != agy.binary {
-        return Err(ValidationError::InvalidAgyBinary {
-            profile: id.clone(),
-            reason: "must not have leading or trailing whitespace",
+            command: extract_program_basename(&agy.binary).to_owned(),
         });
     }
 
@@ -462,20 +513,13 @@ fn validate_agy_cli_profile(id: &ProviderName, agy: &AgyCliProfile) -> Result<()
     }
 
     if let Some(ref prompt) = agy.prompt {
-        if prompt.contains('\0') {
+        if let Err(reason) = validate_prompt_field(prompt) {
             return Err(ValidationError::InvalidAgyPrompt {
                 profile: id.clone(),
-                reason: "must not contain NUL bytes",
+                reason,
             });
         }
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() {
-            return Err(ValidationError::InvalidAgyPrompt {
-                profile: id.clone(),
-                reason: "must not be empty or whitespace-only",
-            });
-        }
-        if trimmed.starts_with('/') {
+        if prompt.trim().starts_with('/') {
             return Err(ValidationError::InvalidAgyPrompt {
                 profile: id.clone(),
                 reason: "must not start with `/` (slash commands are disallowed in stream-json reviews)",

@@ -214,6 +214,24 @@ pub enum ValidationError {
         reason: &'static str,
     },
 
+    #[error("profile `{profile}` has invalid `binary`: {reason}")]
+    InvalidCodexBinary {
+        profile: ProviderName,
+        reason: &'static str,
+    },
+
+    #[error("profile `{profile}` has invalid `model`: {reason}")]
+    InvalidCodexModel {
+        profile: ProviderName,
+        reason: &'static str,
+    },
+
+    #[error("profile `{profile}` has invalid `prompt`: {reason}")]
+    InvalidCodexPrompt {
+        profile: ProviderName,
+        reason: &'static str,
+    },
+
     #[error(
         "profile `{profile}` could not infer `quota_group` from `model` (expected `gemini-*`, `claude-*`, or `gpt-*`); set `quota_group = \"third_party\"` or `\"gemini\"` explicitly"
     )]
@@ -331,12 +349,12 @@ pub enum ValidationError {
     InvalidInstructionsPath { reason: &'static str },
 
     #[error(
-        "`--fresh` requires at least one resolved `coderabbit-cli`, `agy-cli`, or `cubic-cli` profile"
+        "`--fresh` requires at least one resolved `coderabbit-cli`, `agy-cli`, `codex-cli`, or `cubic-cli` profile"
     )]
     NoCodeRabbitCliProfile,
 
     #[error(
-        "`--instructions` requires at least one resolved `coderabbit-cli`, `greptile-cli`, `agy-cli`, or `cubic-cli` profile"
+        "`--instructions` requires at least one resolved `coderabbit-cli`, `greptile-cli`, `agy-cli`, `codex-cli`, or `cubic-cli` profile"
     )]
     NoInstructionsCapableProfile,
 
