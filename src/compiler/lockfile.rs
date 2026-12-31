@@ -95,15 +95,16 @@ impl SyncLockfile {
             .map_err(|message| SyncError::lockfile(path.map(Path::to_path_buf), message))
     }
 
-    /// Validates `schema_version`, every relative key (must be one of the
-    /// canonical [`VendorConfigKind`] output paths), and every SHA-256 digest.
+    /// Validates `schema_version`, every relative key (must pass the
+    /// [`VendorConfigKind::owner_of_relative_path`] allowlist per `ADR-015`),
+    /// and every SHA-256 digest.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != SYNC_LOCK_SCHEMA_VERSION {
             return Err("unsupported sync lockfile schema_version (expected 1)");
         }
         for (rel_path, digest) in &self.files {
             validate_relative_target_path(rel_path)?;
-            if VendorConfigKind::from_relative_path(rel_path).is_none() {
+            if VendorConfigKind::owner_of_relative_path(rel_path).is_none() {
                 return Err("sync lockfile contains an unmanaged target path");
             }
             if !is_valid_sha256_digest(digest) {
@@ -603,7 +604,7 @@ pub(crate) fn diff_targets(
                     })?;
                 diffs.push(SyncTargetDiff {
                     path: rel.to_owned(),
-                    vendor: VendorConfigKind::from_relative_path(rel),
+                    vendor: VendorConfigKind::owner_of_relative_path(rel),
                     status: SyncDiffStatus::Prune,
                     diff: unified_diff(rel, Some(&existing_text), None),
                 });
@@ -1031,10 +1032,10 @@ fn order_and_validate_targets(
             path: PathBuf::from(rel),
             message,
         })?;
-        if rel != target.vendor.relative_path() {
+        if !target.vendor.owns_relative_path(rel) {
             return Err(SyncError::Render {
                 path: PathBuf::from(rel),
-                message: "target path does not match canonical vendor output path",
+                message: "target path is not owned by the planned vendor",
             });
         }
         if ordered.insert(rel, target).is_some() {

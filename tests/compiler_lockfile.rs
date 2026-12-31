@@ -20,8 +20,8 @@ use secondchair::compiler::merge::{
     slugify_rule_name,
 };
 use secondchair::compiler::{
-    PlannedTarget, SyncApplyOptions, SyncPlan, VendorConfigKind, apply_sync, check_sync,
-    collect_vendor_config_kinds, vendor_config_kind,
+    PlannedTarget, SyncApplyOptions, SyncDiffStatus, SyncPlan, VendorConfigKind, apply_sync,
+    check_sync, collect_vendor_config_kinds, diff_sync, vendor_config_kind,
 };
 use secondchair::config::{
     ClaudeReviewMdMode, DEFAULT_CODERABBIT_SCHEMA_VERSION, RepoConfig, RepoSyncConfig,
@@ -1525,4 +1525,241 @@ fn check_targets_reports_obsolete_entries_and_enforces_precedence() {
         assert_eq!(sym_err.exit_code(), exit_code::OVERWRITE_OR_SYMLINK);
         assert!(matches!(sym_err, SyncError::SymlinkRefused { .. }));
     }
+}
+
+#[test]
+fn multi_file_coderabbit_instruction_allowlist_and_lifecycle() {
+    // 1. Allowlist acceptance/rejection matrix.
+    for valid in [
+        ".coderabbit.yaml",
+        ".coderabbit/instructions/_global.md",
+        ".coderabbit/instructions/global.md",
+        ".coderabbit/instructions/no-drops.md",
+        ".coderabbit/instructions/rule-2.md",
+    ] {
+        assert_eq!(
+            VendorConfigKind::owner_of_relative_path(valid),
+            Some(VendorConfigKind::CodeRabbit),
+            "expected CodeRabbit to own {valid}"
+        );
+        assert!(VendorConfigKind::CodeRabbit.owns_relative_path(valid));
+        for other in [
+            VendorConfigKind::Greptile,
+            VendorConfigKind::Cubic,
+            VendorConfigKind::Sourcery,
+            VendorConfigKind::Claude,
+        ] {
+            assert!(
+                !other.owns_relative_path(valid),
+                "expected {other:?} NOT to own {valid}"
+            );
+        }
+    }
+
+    for invalid in [
+        ".coderabbit/instructions/../escape.md",
+        ".coderabbit/instructions/nested/a.md",
+        ".coderabbit/instructions/UPPER.md",
+        ".coderabbit/instructions/bad_id.md",
+        ".coderabbit/instructions/a.txt",
+        ".coderabbit/instructions/.md",
+        ".coderabbit/instructions/a.MD",
+        ".coderabbit/instructions/a\nb.md",
+        ".coderabbit/instructions/_other.md",
+        "CLAUDE.md",
+    ] {
+        assert_eq!(
+            VendorConfigKind::owner_of_relative_path(invalid),
+            None,
+            "expected {invalid:?} to be rejected by allowlist"
+        );
+    }
+
+    let valid_digest = sha256_digest(b"ok\n");
+    let mut lock = SyncLockfile::new();
+    lock.files.insert(
+        ".coderabbit/instructions/_global.md".to_owned(),
+        valid_digest.clone(),
+    );
+    lock.files.insert(
+        ".coderabbit/instructions/no-drops.md".to_owned(),
+        valid_digest.clone(),
+    );
+    lock.validate().expect("valid multi-file lockfile");
+
+    let wrong_owner = vec![PlannedTarget {
+        vendor: VendorConfigKind::Cubic,
+        relative_path: ".coderabbit/instructions/no-drops.md".to_owned(),
+        contents: "x\n".to_owned(),
+    }];
+    let err = apply_targets(
+        tempdir().unwrap().path(),
+        &wrong_owner,
+        SyncApplyOptions::default(),
+        &FixedClock(1_700_000_000),
+    )
+    .unwrap_err();
+    assert!(matches!(err, SyncError::Render { .. }));
+
+    // 2. Lifecycle: apply multi-file CodeRabbit targets -> remove rule -> obsolete_kept /
+    //    fail-on-obsolete / diff_targets Prune / hand-edit & symlink refusal / prune keeping dir.
+    let dir = tempdir().unwrap();
+    let clock = FixedClock(1_700_000_100);
+    let global_rel = ".coderabbit/instructions/_global.md";
+    let rule_rel = ".coderabbit/instructions/no-drops.md";
+    let full_targets = vec![
+        target(VendorConfigKind::CodeRabbit, "version: 3\n"),
+        PlannedTarget {
+            vendor: VendorConfigKind::CodeRabbit,
+            relative_path: global_rel.to_owned(),
+            contents: "# Global\n".to_owned(),
+        },
+        PlannedTarget {
+            vendor: VendorConfigKind::CodeRabbit,
+            relative_path: rule_rel.to_owned(),
+            contents: "# No drops\n".to_owned(),
+        },
+    ];
+    apply_targets(
+        dir.path(),
+        &full_targets,
+        SyncApplyOptions::default(),
+        &clock,
+    )
+    .unwrap();
+
+    // Remove both instruction files while keeping `.coderabbit.yaml` unchanged:
+    // both instruction files become obsolete_kept (exit 0 without fail_on_obsolete, exit 4 with).
+    let cr_only = vec![target(VendorConfigKind::CodeRabbit, "version: 3\n")];
+    let check_report = check_targets(dir.path(), &cr_only, false).unwrap();
+    assert_eq!(check_report.obsolete_kept, vec![global_rel, rule_rel]);
+    let obs_err = check_targets(dir.path(), &cr_only, true).unwrap_err();
+    assert_eq!(obs_err.exit_code(), exit_code::SYNC_DRIFT);
+
+    // Downgrade to v2 (`.coderabbit.yaml` only): diff_sync(..., prune=true) marks both as Prune.
+    let v2_only = vec![target(VendorConfigKind::CodeRabbit, "version: 2\n")];
+
+    let v2_plan = SyncPlan {
+        enabled: true,
+        targets: v2_only.clone(),
+        warnings: Vec::new(),
+    };
+    let diff_prune = diff_sync(
+        dir.path(),
+        &v2_plan,
+        &RepoSyncConfig::default(),
+        SyncApplyOptions {
+            force: false,
+            backup: false,
+            prune: true,
+        },
+    )
+    .unwrap();
+    let prune_diffs: Vec<_> = diff_prune
+        .diffs
+        .iter()
+        .filter(|d| d.status == SyncDiffStatus::Prune)
+        .collect();
+    assert_eq!(prune_diffs.len(), 2);
+    for d in prune_diffs {
+        assert_eq!(d.vendor, Some(VendorConfigKind::CodeRabbit));
+    }
+
+    // Hand-edited stale file refuses prune even with --force (exit 3).
+    fs::write(dir.path().join(rule_rel), "hand-edited\n").unwrap();
+    let hand_err = apply_targets(
+        dir.path(),
+        &v2_only,
+        SyncApplyOptions {
+            force: true,
+            backup: false,
+            prune: true,
+        },
+        &clock,
+    )
+    .unwrap_err();
+    assert_eq!(hand_err.exit_code(), exit_code::OVERWRITE_OR_SYMLINK);
+    assert!(matches!(hand_err, SyncError::OverwriteRefused { .. }));
+
+    // Symlinked stale file refuses prune even with --force (exit 3).
+    #[cfg(unix)]
+    {
+        let outside = tempdir().unwrap();
+        let victim = outside.path().join("victim.md");
+        fs::write(&victim, "# No drops\n").unwrap();
+        fs::remove_file(dir.path().join(rule_rel)).unwrap();
+        symlink(&victim, dir.path().join(rule_rel)).unwrap();
+        let sym_err = apply_targets(
+            dir.path(),
+            &v2_only,
+            SyncApplyOptions {
+                force: true,
+                backup: false,
+                prune: true,
+            },
+            &clock,
+        )
+        .unwrap_err();
+        assert_eq!(sym_err.exit_code(), exit_code::OVERWRITE_OR_SYMLINK);
+        assert!(matches!(sym_err, SyncError::SymlinkRefused { .. }));
+        assert!(victim.exists());
+        fs::remove_file(dir.path().join(rule_rel)).unwrap();
+    }
+
+    // Restoring matching bytes allows --prune; empty `.coderabbit/instructions/` dir remains.
+    fs::write(dir.path().join(rule_rel), "# No drops\n").unwrap();
+    let pruned = apply_targets(
+        dir.path(),
+        &v2_only,
+        SyncApplyOptions {
+            force: false,
+            backup: false,
+            prune: true,
+        },
+        &clock,
+    )
+    .unwrap();
+    assert_eq!(pruned.pruned, vec![global_rel, rule_rel]);
+    assert!(!dir.path().join(global_rel).exists());
+    assert!(!dir.path().join(rule_rel).exists());
+    assert!(dir.path().join(".coderabbit/instructions").is_dir());
+
+    // 3. Mid-flight failure after `.coderabbit.yaml` leaves `sync.lock` absent and recovers with --force.
+    let crash_dir = tempdir().unwrap();
+    let mut hook = |count: usize, rel: &str| {
+        if count == 1 {
+            Err(SyncError::Io {
+                path: crash_dir.path().join(rel),
+                source: std::io::Error::other("simulated crash after .coderabbit.yaml"),
+            })
+        } else {
+            Ok(())
+        }
+    };
+    let crash = apply_targets_with_hook_for_tests(
+        crash_dir.path(),
+        &full_targets,
+        SyncApplyOptions::default(),
+        &clock,
+        &mut hook,
+    )
+    .unwrap_err();
+    assert_eq!(crash.exit_code(), exit_code::RUNTIME);
+    assert!(crash_dir.path().join(".coderabbit.yaml").exists());
+    assert!(!crash_dir.path().join(SYNC_LOCK_RELATIVE_PATH).exists());
+
+    let recovered = apply_targets(
+        crash_dir.path(),
+        &full_targets,
+        SyncApplyOptions {
+            force: true,
+            backup: false,
+            prune: false,
+        },
+        &clock,
+    )
+    .unwrap();
+    assert_eq!(recovered.unchanged, vec![".coderabbit.yaml"]);
+    assert_eq!(recovered.written, vec![global_rel, rule_rel]);
+    assert!(crash_dir.path().join(SYNC_LOCK_RELATIVE_PATH).is_file());
 }
