@@ -557,6 +557,7 @@ impl GitHubHttpCore {
             reason: "invalid GitHub API base URL path",
             is_connect: true,
             is_timeout: false,
+            is_retryable: false,
         })
     }
 
@@ -635,6 +636,7 @@ impl GitHubHttpCore {
                         reason: "exceeded maximum same-host redirect hops",
                         is_connect: false,
                         is_timeout: false,
+                        is_retryable: false,
                     });
                 }
                 debug!(
@@ -1035,6 +1037,7 @@ impl GitHubReadClient for GitHubReadHttpClient {
                 reason: "GitHub API pull request number did not match request",
                 is_connect: false,
                 is_timeout: false,
+                is_retryable: false,
             });
         }
         Ok(pr)
@@ -1339,6 +1342,7 @@ impl GitHubWriteClient for GitHubWriteHttpClient {
                 reason: "GitHub API Actions variable name did not match request",
                 is_connect: false,
                 is_timeout: false,
+                is_retryable: false,
             });
         }
         Ok(wire)
@@ -1496,6 +1500,7 @@ fn parse_link_headers(
                 reason: "non-ASCII GitHub pagination Link header",
                 is_connect: false,
                 is_timeout: false,
+                is_retryable: false,
             });
         };
         let bytes = text.as_bytes();
@@ -1512,6 +1517,7 @@ fn parse_link_headers(
                     reason: "malformed GitHub pagination Link header",
                     is_connect: false,
                     is_timeout: false,
+                    is_retryable: false,
                 });
             }
             i += 1;
@@ -1524,6 +1530,7 @@ fn parse_link_headers(
                     reason: "malformed GitHub pagination Link header",
                     is_connect: false,
                     is_timeout: false,
+                    is_retryable: false,
                 });
             }
             let target_raw = text[url_start..i].trim();
@@ -1581,6 +1588,7 @@ fn parse_link_headers(
                     reason: "malformed URL in GitHub pagination Link header",
                     is_connect: false,
                     is_timeout: false,
+                    is_retryable: false,
                 })?;
             if !same_origin(base_url, &resolved) {
                 return Err(GitHubError::CrossHostRedirect);
@@ -1676,6 +1684,7 @@ pub(crate) async fn decode_json_with_limit<T: DeserializeOwned>(
             reason: "GitHub API response body exceeded size limit",
             is_connect: false,
             is_timeout: false,
+            is_retryable: false,
         });
     }
     let mut buf = Vec::new();
@@ -1689,6 +1698,7 @@ pub(crate) async fn decode_json_with_limit<T: DeserializeOwned>(
                 reason: "GitHub API response body exceeded size limit",
                 is_connect: false,
                 is_timeout: false,
+                is_retryable: false,
             });
         }
         buf.extend_from_slice(&chunk);
@@ -1697,6 +1707,7 @@ pub(crate) async fn decode_json_with_limit<T: DeserializeOwned>(
         reason: "failed to decode GitHub API JSON response",
         is_connect: false,
         is_timeout: false,
+        is_retryable: false,
     })
 }
 
@@ -1705,6 +1716,7 @@ fn parse_wire_sha(raw: &str) -> Result<CommitSha, GitHubError> {
         reason: "invalid commit SHA in GitHub API response",
         is_connect: false,
         is_timeout: false,
+        is_retryable: false,
     })
 }
 

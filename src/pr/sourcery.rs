@@ -892,6 +892,7 @@ mod tests {
                     reason: "request timed out",
                     is_connect: false,
                     is_timeout: true,
+                    is_retryable: true,
                 },
                 TriggerResult::Ambiguous {
                     reason: "transient_failure".to_owned(),
@@ -902,6 +903,7 @@ mod tests {
                     reason: "failed to connect to GitHub API",
                     is_connect: true,
                     is_timeout: false,
+                    is_retryable: true,
                 },
                 TriggerResult::Rejected(AttemptDisposition::TransientFailure {
                     reason: "connect_error".to_owned(),

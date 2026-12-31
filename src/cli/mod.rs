@@ -797,30 +797,11 @@ fn github_error_meta(err: &GitHubError) -> ErrorMeta {
                 remediation: Some(JsonRemediation::wait_until_retry_api(retry_at)),
             }
         }
-        GitHubError::Transport {
-            reason, is_timeout, ..
-        } => {
-            // Deterministic request-builder, URL/path, header, size-limit, and
-            // response-contract mismatches are not transient network failures.
-            let non_retryable_reason = matches!(
-                *reason,
-                "failed to build HTTP request"
-                    | "invalid GitHub API base URL path"
-                    | "exceeded maximum same-host redirect hops"
-                    | "GitHub API pull request number did not match request"
-                    | "GitHub API Actions variable name did not match request"
-                    | "non-ASCII GitHub pagination Link header"
-                    | "malformed GitHub pagination Link header"
-                    | "malformed URL in GitHub pagination Link header"
-                    | "GitHub API response body exceeded size limit"
-                    | "failed to decode HTTP response body"
-                    | "failed to decode GitHub API JSON response"
-                    | "invalid commit SHA in GitHub API response"
-            );
-            if non_retryable_reason && !is_timeout {
-                ErrorMeta::permanent()
-            } else {
+        GitHubError::Transport { is_retryable, .. } => {
+            if *is_retryable {
                 ErrorMeta::retryable_now()
+            } else {
+                ErrorMeta::permanent()
             }
         }
         GitHubError::HttpStatus { status } if *status >= 500 || *status == 429 => {
@@ -4544,6 +4525,7 @@ mod tests {
                     reason: "request timed out",
                     is_connect: false,
                     is_timeout: true,
+                    is_retryable: true,
                 },
                 Some(true),
             ),
@@ -4552,6 +4534,7 @@ mod tests {
                     reason: "failed to build HTTP request",
                     is_connect: true,
                     is_timeout: false,
+                    is_retryable: false,
                 },
                 Some(false),
             ),
@@ -4560,8 +4543,27 @@ mod tests {
                     reason: "GitHub API response body exceeded size limit",
                     is_connect: false,
                     is_timeout: false,
+                    is_retryable: false,
                 },
                 Some(false),
+            ),
+            (
+                GitHubError::Transport {
+                    reason: "reworded permanent contract error",
+                    is_connect: false,
+                    is_timeout: false,
+                    is_retryable: false,
+                },
+                Some(false),
+            ),
+            (
+                GitHubError::Transport {
+                    reason: "failed to build HTTP request",
+                    is_connect: false,
+                    is_timeout: false,
+                    is_retryable: true,
+                },
+                Some(true),
             ),
             (GitHubError::Unauthorized, Some(false)),
             (

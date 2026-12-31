@@ -641,6 +641,7 @@ async fn cross_host_redirects_and_link_headers_are_rejected_and_same_host_redire
             GitHubError::Transport {
                 is_connect: false,
                 is_timeout: false,
+                is_retryable: false,
                 ..
             }
         ),
@@ -1304,6 +1305,7 @@ async fn post_timeout_never_retries_and_reports_ambiguous_transport_error() {
             GitHubError::Transport {
                 is_connect: false,
                 is_timeout: true,
+                is_retryable: true,
                 ..
             }
         ),
@@ -1644,7 +1646,13 @@ async fn get_actions_variable_rejects_mismatched_name_after_redirect() {
         .get_actions_variable(&repo(), "SECONDCHAIR_STATE")
         .await
         .unwrap_err();
-    assert!(matches!(err, GitHubError::Transport { .. }));
+    assert!(matches!(
+        err,
+        GitHubError::Transport {
+            is_retryable: false,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
