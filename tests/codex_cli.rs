@@ -478,9 +478,11 @@ async fn filtered_diff_includes_omitted_metadata_in_stdin_payload() {
     let profiles = resolve_local_profiles(&cfg, None).unwrap();
     let store = FileLocalStore::with_clock(dir.path().join("state.json"), fixed_clock());
 
-    // Untracked files aren't in `git diff main`, so stage & modify a tracked ignored file.
+    // Untracked files aren't in `git diff main`, so stage & modify a tracked ignored file
+    // plus a tracked minified file (>16 KiB single line) to exercise both filter branches.
+    fs::write(repo.join("bundle.min.js"), "var a=1;\n").unwrap();
     let status = Command::new("git")
-        .args(["add", "ignored.gen.rs"])
+        .args(["add", "ignored.gen.rs", "bundle.min.js"])
         .current_dir(&repo)
         .status()
         .unwrap();
@@ -492,8 +494,12 @@ async fn filtered_diff_includes_omitted_metadata_in_stdin_payload() {
         .unwrap();
     assert!(status.success());
     fs::write(repo.join("ignored.gen.rs"), "pub fn generated_v2() {}\n").unwrap();
+    fs::write(
+        repo.join("bundle.min.js"),
+        format!("var a='{}';\n", "x".repeat(20 * 1024)),
+    )
+    .unwrap();
 
-    // Also include a minified/large file trigger or just assert ignore excludes ignored.gen.rs.
     let mut rt = runtime_for(&repo, MapEnv::base_unix());
     rt.review_ignore = vec!["*.gen.rs".to_owned()];
 
@@ -504,13 +510,97 @@ async fn filtered_diff_includes_omitted_metadata_in_stdin_payload() {
     let stdin_text = fs::read_to_string(&stdin_log).unwrap();
     assert!(!stdin_text.contains("generated_v2"));
     assert!(stdin_text.contains("pub fn beta() -> i32 { 3 }"));
+    assert!(stdin_text.contains("ignored.gen.rs"));
+    assert!(stdin_text.contains("bundle.min.js"));
     if let LocalRunReport::Completed { attempts, .. } = report {
         let df = attempts[0]
             .diff_filter
             .as_ref()
             .expect("diff_filter summary recorded");
         assert!(df.ignored_files_count >= 1);
+        assert!(df.omitted_files_count >= 1);
     }
+}
+
+#[tokio::test]
+async fn oversized_final_agent_message_line_under_10mib_is_not_dropped_and_turn_failed_beats_warning()
+ {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo, true);
+
+    // F1: interim <2 MiB preamble + final >2 MiB agent_message + turn.completed (total <10 MiB).
+    let oversized_text = format!("FINAL_LARGE_REVIEW: {}", "a".repeat(2 * 1024 * 1024 + 4096));
+    let ndjson_path = dir.path().join("oversized_line.ndjson");
+    let lines = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({
+            "type": "item.completed",
+            "item": { "id": "i1", "type": "agent_message", "text": "interim preamble" }
+        }),
+        serde_json::json!({
+            "type": "item.completed",
+            "item": { "id": "i2", "type": "agent_message", "text": oversized_text }
+        }),
+        serde_json::json!({ "type": "turn.completed" }),
+    );
+    fs::write(&ndjson_path, lines).unwrap();
+    let big_msg_bin = write_script(
+        dir.path(),
+        "codex-big-msg",
+        &format!("cat >/dev/null\ncat '{}'", ndjson_path.display()),
+    );
+    let cfg = UserConfig::from_toml_str(&format!(
+        "schema_version = 1\ndefault_order = [\"codex\"]\n[profiles.codex]\nkind = \"codex-cli\"\nbucket = \"b1\"\nbinary = \"{big_msg_bin}\"\n"
+    ))
+    .unwrap();
+    let profiles = resolve_local_profiles(&cfg, None).unwrap();
+    let store = FileLocalStore::with_clock(dir.path().join("state.json"), fixed_clock());
+    let report = run_local(
+        &profiles,
+        &store,
+        &runtime_for(&repo, MapEnv::base_unix()),
+        LocalRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    let LocalRunReport::Completed { stdout, .. } = report else {
+        panic!("expected Completed, got {report:?}");
+    };
+    assert!(stdout.starts_with("FINAL_LARGE_REVIEW: "));
+    assert!(!stdout.contains("interim preamble"));
+
+    // F2: non-fatal `error` mentioning "rate limit" must NOT override terminal `turn.failed` config error.
+    let f2_bin = write_script(
+        dir.path(),
+        "codex-f2",
+        "cat >/dev/null\n\
+         printf '{\"type\":\"error\",\"message\":\"reconnecting after rate limit\"}\\n'\n\
+         printf '{\"type\":\"turn.failed\",\"error\":{\"message\":\"The bad-model model is not supported when using Codex with a ChatGPT account.\"}}\\n'\n\
+         exit 1",
+    );
+    let cfg2 = UserConfig::from_toml_str(&format!(
+        "schema_version = 1\ndefault_order = [\"codex\"]\n[profiles.codex]\nkind = \"codex-cli\"\nbucket = \"b2\"\nbinary = \"{f2_bin}\"\n"
+    ))
+    .unwrap();
+    let profiles2 = resolve_local_profiles(&cfg2, None).unwrap();
+    let report2 = run_local(
+        &profiles2,
+        &store,
+        &runtime_for(&repo, MapEnv::base_unix()),
+        LocalRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            report2,
+            LocalRunReport::AllFailed { ref attempts, .. }
+                if matches!(attempts[0].outcome, LocalAttemptOutcome::FailedConfig { .. })
+        ),
+        "expected FailedConfig from terminal turn.failed, got {report2:?}"
+    );
 }
 
 #[tokio::test]

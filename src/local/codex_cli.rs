@@ -15,8 +15,10 @@
 //!    and `-m` always precedes `-`).
 //!    // WHY: `--ignore-user-config --ignore-rules --no-subagents` blocks the
 //!    // user's personal MCP servers and execpolicy rules from running against
-//!    // an untrusted diff while preserving `$CODEX_HOME` OAuth/`CODEX_API_KEY`
-//!    // authentication under `env_clear()`.
+//!    // an untrusted diff while preserving default `$HOME/.codex` OAuth auth
+//!    // under `env_clear()` (custom `$CODEX_HOME` paths require
+//!    // `env_passthrough = ["CODEX_HOME"]`, and API-key users set
+//!    // `api_key_env = "CODEX_API_KEY"`).
 //! 4. Streams stdout via [`run_subprocess_with_stdin_and_line_observer`] past
 //!    the `10 MiB` retained prefix and unwraps the **last** non-empty
 //!    `item.completed` `agent_message` before `turn.completed` (live probes
@@ -134,7 +136,8 @@ impl CodexCliAdapter {
     fn review_base_argv(&self) -> Vec<String> {
         // WHY: `--ignore-user-config --ignore-rules --no-subagents` isolates
         // automated review from personal MCP servers and execpolicy rules
-        // while keeping `$CODEX_HOME` auth intact under `env_clear()`.
+        // while keeping default `$HOME/.codex` auth intact under `env_clear()`.
+        // Custom `$CODEX_HOME` directories require `env_passthrough = ["CODEX_HOME"]`.
         vec![
             self.profile.binary.clone(),
             "exec".to_owned(),
@@ -478,7 +481,20 @@ fn classify_review_outcome(
             stderr_truncated,
             ..
         } => {
-            let observed = if observed.has_terminal_or_error() {
+            // When `stdout` was NOT truncated (`<= 10 MiB`), rescan the complete
+            // retained buffer so a single JSONL line exceeding the streaming
+            // observer's `2 MiB` line cap (`MAX_OBSERVED_LINE_BYTES`) cannot be
+            // silently dropped in favor of an earlier interim `agent_message`.
+            // Fall back to the streaming observer only when `stdout_truncated`
+            // is true (or if the observer saw a terminal/error event past 10 MiB).
+            let observed = if !stdout_truncated {
+                let rescanned = parse_observed_stream(&stdout);
+                if rescanned.has_terminal_or_error() || !observed.has_terminal_or_error() {
+                    rescanned
+                } else {
+                    observed
+                }
+            } else if observed.has_terminal_or_error() {
                 observed
             } else {
                 parse_observed_stream(&stdout)
@@ -553,27 +569,22 @@ fn classify_failure_text(
     let clean_error = strip_terminal_and_control(error_msg);
     let clean_stderr = strip_terminal_and_control(stderr);
 
-    if matches_any_template(&clean_turn_failed, RATE_LIMIT_ERROR_TEMPLATES)
-        || matches_any_template(&clean_error, RATE_LIMIT_ERROR_TEMPLATES)
-        || matches_any_template(&clean_stderr, RATE_LIMIT_ERROR_TEMPLATES)
-    {
-        let retry_after = parse_retry_after(&clean_turn_failed, now)
-            .or_else(|| parse_retry_after(&clean_error, now))
-            .or_else(|| parse_retry_after(&clean_stderr, now));
-        return Some(LocalOutcome::RateLimited {
-            retry_after,
-            scope: LimitScope::RollingWindow,
-            reason: "codex-cli rate limited".to_owned(),
-        });
-    }
-
-    if matches_any_template(&clean_turn_failed, CONFIG_OR_AUTH_ERROR_TEMPLATES)
-        || matches_any_template(&clean_error, CONFIG_OR_AUTH_ERROR_TEMPLATES)
-        || matches_any_template(&clean_stderr, CONFIG_OR_AUTH_ERROR_TEMPLATES)
-    {
-        return Some(LocalOutcome::FailedConfig {
-            reason: "codex-cli configuration or authentication error".to_owned(),
-        });
+    // Prioritize the terminal `turn.failed` event over earlier non-fatal
+    // `error` events or `stderr` warnings so a transient rate-limit warning
+    // cannot mask a definite auth/model configuration failure.
+    for source in [&clean_turn_failed, &clean_error, &clean_stderr] {
+        if matches_any_template(source, RATE_LIMIT_ERROR_TEMPLATES) {
+            return Some(LocalOutcome::RateLimited {
+                retry_after: parse_retry_after(source, now),
+                scope: LimitScope::RollingWindow,
+                reason: "codex-cli rate limited".to_owned(),
+            });
+        }
+        if matches_any_template(source, CONFIG_OR_AUTH_ERROR_TEMPLATES) {
+            return Some(LocalOutcome::FailedConfig {
+                reason: "codex-cli configuration or authentication error".to_owned(),
+            });
+        }
     }
 
     None
