@@ -758,6 +758,7 @@ fn validation_error_meta(err: &ValidationError) -> ErrorMeta {
         | ValidationError::InvalidTimeoutBreakerThreshold { .. }
         | ValidationError::InvalidStateMaxBytes { .. }
         | ValidationError::InvalidReserveHeadroomBytes { .. }
+        | ValidationError::InvalidDiffLineRange { .. }
         | ValidationError::NoProvidersConfigured
         | ValidationError::StoreRepositoryMismatch { .. }
         | ValidationError::InvalidStateRetention { .. }
@@ -4650,6 +4651,13 @@ mod tests {
             Some("secondchair init --upgrade-workflow --dry-run --json")
         );
         assert_safe_remediation_command(&wf_drift);
+
+        let diff_range =
+            CliError::Validation(ValidationError::InvalidDiffLineRange { min: 50, max: 10 })
+                .to_json_error();
+        assert_eq!(diff_range.retryable, Some(false));
+        assert!(diff_range.remediation.is_none());
+        assert_safe_remediation_command(&diff_range);
 
         let sync_drift = CliError::Sync(SyncError::DriftDetected {
             paths: vec![PathBuf::from(".coderabbit.yaml")],

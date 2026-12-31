@@ -1752,6 +1752,12 @@ struct WirePullRequest {
     labels: Vec<WireLabel>,
     head: WirePullRef,
     base: WirePullBase,
+    #[serde(default)]
+    additions: Option<u64>,
+    #[serde(default)]
+    deletions: Option<u64>,
+    #[serde(default)]
+    changed_files: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1794,6 +1800,9 @@ impl WirePullRequest {
             author: self.user,
             labels: self.labels.into_iter().map(|l| l.name).collect(),
             base_ref: self.base.ref_name,
+            additions: self.additions,
+            deletions: self.deletions,
+            changed_files: self.changed_files,
         })
     }
 }

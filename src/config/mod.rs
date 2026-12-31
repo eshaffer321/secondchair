@@ -2411,6 +2411,10 @@ struct RawRepoDispatchTriggerConfig {
     include_base_branches: Vec<String>,
     #[serde(default)]
     ignore_base_branches: Vec<String>,
+    #[serde(default)]
+    min_diff_lines: Option<u64>,
+    #[serde(default)]
+    max_diff_lines: Option<u64>,
 }
 
 impl Default for RawRepoDispatchTriggerConfig {
@@ -2427,6 +2431,8 @@ impl Default for RawRepoDispatchTriggerConfig {
             ignore_labels: d.ignore_labels,
             include_base_branches: d.include_base_branches,
             ignore_base_branches: d.ignore_base_branches,
+            min_diff_lines: d.min_diff_lines,
+            max_diff_lines: d.max_diff_lines,
         }
     }
 }
@@ -2773,6 +2779,8 @@ impl TryFrom<RawRepoConfig> for RepoConfig {
                     ignore_labels: raw.triggers.dispatch.ignore_labels,
                     include_base_branches: raw.triggers.dispatch.include_base_branches,
                     ignore_base_branches: raw.triggers.dispatch.ignore_base_branches,
+                    min_diff_lines: raw.triggers.dispatch.min_diff_lines,
+                    max_diff_lines: raw.triggers.dispatch.max_diff_lines,
                 },
                 vendor_native: RepoVendorNativeTriggerConfig {
                     auto_review: raw.triggers.vendor_native.auto_review,
@@ -4904,5 +4912,29 @@ check_name = "  {sentinel}-check  "
             assert_eq!(ctrl_err.exit_code(), 2);
             assert_error_chain_redacts(&ctrl_err, sentinel, "sourcery control char sentinel");
         }
+    }
+
+    #[test]
+    fn repo_dispatch_diff_line_thresholds_parse_and_validate() {
+        let default_cfg = RepoConfig::from_toml_str("schema_version = 1\n").unwrap();
+        assert_eq!(default_cfg.triggers.dispatch.min_diff_lines, None);
+        assert_eq!(default_cfg.triggers.dispatch.max_diff_lines, None);
+
+        let equal_cfg = RepoConfig::from_toml_str(
+            "schema_version = 1\n[triggers.dispatch]\nmin_diff_lines = 10\nmax_diff_lines = 10\n",
+        )
+        .unwrap();
+        assert_eq!(equal_cfg.triggers.dispatch.min_diff_lines, Some(10));
+        assert_eq!(equal_cfg.triggers.dispatch.max_diff_lines, Some(10));
+
+        let err = RepoConfig::from_toml_str(
+            "schema_version = 1\n[triggers.dispatch]\nmin_diff_lines = 50\nmax_diff_lines = 10\n",
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(
+            err,
+            ConfigError::Validation(ValidationError::InvalidDiffLineRange { min: 50, max: 10 })
+        ));
     }
 }

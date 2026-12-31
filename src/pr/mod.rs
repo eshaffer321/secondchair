@@ -698,6 +698,8 @@ pub struct PrDispatchTriggerConfig {
     pub ignore_labels: Vec<String>,
     pub include_base_branches: Vec<String>,
     pub ignore_base_branches: Vec<String>,
+    pub min_diff_lines: Option<u64>,
+    pub max_diff_lines: Option<u64>,
 }
 
 impl Default for PrDispatchTriggerConfig {
@@ -713,6 +715,8 @@ impl Default for PrDispatchTriggerConfig {
             ignore_labels: vec!["secondchair-ignore".to_owned(), "no-ai-review".to_owned()],
             include_base_branches: Vec::new(),
             ignore_base_branches: Vec::new(),
+            min_diff_lines: None,
+            max_diff_lines: None,
         }
     }
 }
@@ -870,6 +874,11 @@ impl PrEngineConfig {
                 value: 0,
             });
         }
+        if let (Some(min), Some(max)) = (self.triggers.min_diff_lines, self.triggers.max_diff_lines)
+            && min > max
+        {
+            return Err(ValidationError::InvalidDiffLineRange { min, max });
+        }
 
         let mut seen = BTreeSet::new();
         for entry in &self.providers {
@@ -995,6 +1004,8 @@ pub enum PrSkipRuleReason {
     BaseBranchIgnored,
     EventActionDisabled,
     EventActionUnsupported,
+    DiffTooSmall,
+    DiffTooLarge,
 }
 
 impl PrSkipRuleReason {
@@ -1012,6 +1023,8 @@ impl PrSkipRuleReason {
             Self::BaseBranchIgnored => "base_branch_ignored",
             Self::EventActionDisabled => "event_action_disabled",
             Self::EventActionUnsupported => "event_action_unsupported",
+            Self::DiffTooSmall => "diff_too_small",
+            Self::DiffTooLarge => "diff_too_large",
         }
     }
 }
@@ -1095,7 +1108,35 @@ pub fn evaluate_event_action_skip(
     }
 }
 
-/// Evaluates full `dispatch` skip rules (live PR checks followed by `event_action`).
+/// Evaluates raw GitHub diff-line thresholds (`additions + deletions`) for
+/// `dispatch` only. Returns `None` when either count is absent so missing
+/// metadata never causes a false skip.
+#[must_use]
+pub fn evaluate_diff_line_skip(
+    pr: &GhPullRequest,
+    triggers: &PrDispatchTriggerConfig,
+) -> Option<PrSkipRuleReason> {
+    let (Some(additions), Some(deletions)) = (pr.additions, pr.deletions) else {
+        return None;
+    };
+    let total = additions.saturating_add(deletions);
+    if triggers.min_diff_lines.is_some_and(|min| total < min) {
+        return Some(PrSkipRuleReason::DiffTooSmall);
+    }
+    if triggers.max_diff_lines.is_some_and(|max| total > max) {
+        return Some(PrSkipRuleReason::DiffTooLarge);
+    }
+    None
+}
+
+/// Evaluates full `dispatch` skip rules (live PR checks, `event_action`, then
+/// dispatch-only diff-line thresholds).
+// WHY (ADR-016): Diff-line thresholds run strictly in `evaluate_dispatch_skip_rules`
+// after `event_action` using single-PR `additions + deletions` (never in
+// `evaluate_live_pr_skip_rules` or `reconcile`). This saves quota with zero extra
+// GitHub API calls and guarantees tightening thresholds or pushing commits never
+// evicts an in-flight receipt; paginating `/pulls/{n}/files` to subtract
+// `[review].ignore` was rejected to preserve API budget.
 #[must_use]
 pub fn evaluate_dispatch_skip_rules(
     pr: &GhPullRequest,
@@ -1104,6 +1145,7 @@ pub fn evaluate_dispatch_skip_rules(
 ) -> Option<PrSkipRuleReason> {
     evaluate_live_pr_skip_rules(pr, triggers)
         .or_else(|| evaluate_event_action_skip(event_action, triggers))
+        .or_else(|| evaluate_diff_line_skip(pr, triggers))
 }
 
 /// Resolves the [`MarkerTrustPolicy`] for comment-marker recovery (`03 §6`).

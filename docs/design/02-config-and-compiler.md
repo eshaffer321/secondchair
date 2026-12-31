@@ -90,6 +90,8 @@ ignore_authors = ["dependabot[bot]", "renovate[bot]"]
 ignore_labels = ["secondchair-ignore", "no-ai-review"]
 include_base_branches = []              # empty = all
 ignore_base_branches = []
+# min_diff_lines = 10                   # optional raw GitHub additions+deletions floor (includes lockfiles/generated files)
+# max_diff_lines = 2000                 # optional ceiling; must satisfy min_diff_lines <= max_diff_lines; dispatch-only
 
 # Ordered PR providers (index 0 = highest priority). Tagged via `#[serde(tag = "kind")]`.
 # v0.1 ships ONE trigger mode per vendor: CodeRabbit = comment, Greptile = REST API.

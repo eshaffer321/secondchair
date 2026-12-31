@@ -682,6 +682,9 @@ fn config_validation_and_skip_rules_handle_edge_cases() {
         author: None,
         labels: Vec::new(),
         base_ref: "main".to_owned(),
+        additions: None,
+        deletions: None,
+        changed_files: None,
     };
     assert_eq!(evaluate_live_pr_skip_rules(&base_pr, &triggers), None);
     assert_eq!(
@@ -6006,4 +6009,285 @@ async fn dispatch_returns_auth_failed_when_non_billing_exhausted_providers_all_f
             );
         }
     }
+}
+
+#[tokio::test]
+async fn diff_line_skip_rules_apply_only_on_dispatch_not_reconcile_or_cascade() {
+    let head = sha('d');
+    let triggers = PrDispatchTriggerConfig {
+        min_diff_lines: Some(10),
+        max_diff_lines: Some(100),
+        ..Default::default()
+    };
+
+    // Pure boundary checks, missing counts, saturation, and event_action precedence.
+    let make_pr = |additions: Option<u64>, deletions: Option<u64>| GhPullRequest {
+        number: pr(77),
+        repo_id: REPO_ID,
+        head_sha: head.clone(),
+        state: "open".to_owned(),
+        merged: false,
+        draft: false,
+        is_fork: false,
+        author: Some(GhActor {
+            id: 1,
+            login: "octocat".to_owned(),
+            user_type: "User".to_owned(),
+        }),
+        labels: Vec::new(),
+        base_ref: "main".to_owned(),
+        additions,
+        deletions,
+        changed_files: Some(1),
+    };
+
+    assert_eq!(
+        evaluate_dispatch_skip_rules(&make_pr(None, Some(1)), Some("opened"), &triggers),
+        None
+    );
+    assert_eq!(
+        evaluate_dispatch_skip_rules(&make_pr(Some(1), None), Some("opened"), &triggers),
+        None
+    );
+    assert_eq!(
+        evaluate_dispatch_skip_rules(&make_pr(Some(4), Some(5)), Some("opened"), &triggers)
+            .map(|r| r.as_str()),
+        Some("diff_too_small")
+    );
+    assert_eq!(
+        evaluate_dispatch_skip_rules(&make_pr(Some(5), Some(5)), Some("opened"), &triggers),
+        None
+    );
+    assert_eq!(
+        evaluate_dispatch_skip_rules(&make_pr(Some(60), Some(40)), Some("opened"), &triggers),
+        None
+    );
+    assert_eq!(
+        evaluate_dispatch_skip_rules(&make_pr(Some(60), Some(41)), Some("opened"), &triggers)
+            .map(|r| r.as_str()),
+        Some("diff_too_large")
+    );
+    assert_eq!(
+        evaluate_dispatch_skip_rules(&make_pr(Some(u64::MAX), Some(5)), Some("opened"), &triggers)
+            .map(|r| r.as_str()),
+        Some("diff_too_large")
+    );
+    assert_eq!(
+        evaluate_dispatch_skip_rules(&make_pr(Some(1), Some(0)), Some("reopened"), &triggers)
+            .map(|r| r.as_str()),
+        Some("event_action_disabled")
+    );
+    assert_eq!(
+        evaluate_live_pr_skip_rules(&make_pr(Some(1), Some(0)), &triggers),
+        None
+    );
+
+    // Invalid min > max fails PrEngineConfig validation.
+    let invalid = PrEngineConfig::new(
+        PrEngineRoutingConfig::default(),
+        PrDispatchTriggerConfig {
+            min_diff_lines: Some(25),
+            max_diff_lines: Some(10),
+            ..Default::default()
+        },
+        CompactionConfig::default(),
+        vec![coderabbit_provider("coderabbit")],
+    );
+    assert!(matches!(
+        invalid,
+        Err(ValidationError::InvalidDiffLineRange { min: 25, max: 10 })
+    ));
+
+    // Wiremock: dispatch skips too-small / too-large PRs with zero vendor calls.
+    for (pr_num, additions, deletions, expected) in [
+        (78u64, 1u64, 2u64, "diff_too_small"),
+        (79u64, 150u64, 5u64, "diff_too_large"),
+    ] {
+        let srv = MockServer::start().await;
+        let clock = StepClock::new(utc(12, 0, 0));
+        VarBackend::new(None).mount(&srv).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/acme/secondchair/pulls/{pr_num}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "number": pr_num,
+                "state": "open",
+                "draft": false,
+                "user": { "id": 1, "login": "octocat", "type": "User" },
+                "labels": [],
+                "head": { "sha": head.as_str(), "repo": { "id": REPO_ID } },
+                "base": { "ref": "main", "repo": { "id": REPO_ID } },
+                "additions": additions,
+                "deletions": deletions,
+                "changed_files": 1
+            })))
+            .mount(&srv)
+            .await;
+
+        let stub = Arc::new(StubAdapter::new(
+            "coderabbit",
+            ProviderKind::CodeRabbit,
+            TriggerMode::Comment,
+            EvidenceRequirements::default(),
+        ));
+        let cfg = PrEngineConfig::new(
+            PrEngineRoutingConfig {
+                comment_marker_idempotency: false,
+                ..Default::default()
+            },
+            triggers.clone(),
+            CompactionConfig::default(),
+            vec![
+                ConfiguredPrProvider::new(
+                    policy("coderabbit", ProviderKind::CodeRabbit, TriggerMode::Comment),
+                    Arc::clone(&stub) as _,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let (rt, store) = build_harness(&srv.uri(), &clock);
+        let report = dispatch_pr(
+            &repo(),
+            pr(pr_num),
+            &cfg,
+            &store,
+            &rt,
+            &clock,
+            DispatchOptions {
+                event_action: Some("opened"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stub.triggers(), 0);
+        assert!(matches!(
+            report,
+            DispatchReport::Skipped { reason, .. } if reason == expected
+        ));
+    }
+
+    // Wiremock: reconcile on an active pending receipt outside diff bounds does NOT evict,
+    // and its timeout cascade (DispatchMode::Cascade) does NOT skip on diff lines.
+    let srv = MockServer::start().await;
+    let clock = StepClock::new(utc(12, 10, 0));
+    let mut state = PrState::empty_for_repo(REPO_ID, utc(12, 0, 0));
+    state.revision = 1;
+    state.pending_dispatches.insert(
+        pr(80),
+        PendingReceipt {
+            attempt_id: format_attempt_id(pr(80), &head, 1),
+            pr_number: pr(80),
+            sha: head.clone(),
+            provider: pname("coderabbit"),
+            provider_kind: ProviderKind::CodeRabbit,
+            trigger_mode: TriggerMode::Comment,
+            attempt: 1,
+            status: AttemptStatus::Pending,
+            pr_author: "octocat".to_owned(),
+            dispatched_at: utc(12, 0, 0),
+            first_in_progress_at: None,
+            trigger_comment_id: Some(10),
+            baseline_check_run_id: None,
+            baseline_status_id: None,
+            baseline_review_id: None,
+            remote_review_id: None,
+            charged_window_start: None,
+            charged_credits: 0,
+            reservation_settled: false,
+        },
+    );
+    state.attempt_ledger.push(AttemptLedgerEntry {
+        pr_number: pr(80),
+        sha: head.clone(),
+        last_attempt: 1,
+        attempted_providers: vec![pname("coderabbit")],
+        completed_provider: None,
+        terminal_state: None,
+        exhausted_notified: false,
+        updated_at: utc(12, 0, 0),
+    });
+    let backend = VarBackend::new(Some(&state));
+    backend.mount(&srv).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/80"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 80,
+            "state": "open",
+            "draft": false,
+            "user": { "id": 1, "login": "octocat", "type": "User" },
+            "labels": [],
+            "head": { "sha": head.as_str(), "repo": { "id": REPO_ID } },
+            "base": { "ref": "main", "repo": { "id": REPO_ID } },
+            "additions": 1,
+            "deletions": 0,
+            "changed_files": 1
+        })))
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/issues/80/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&srv)
+        .await;
+
+    let cr_stub = Arc::new(StubAdapter::new(
+        "coderabbit",
+        ProviderKind::CodeRabbit,
+        TriggerMode::Comment,
+        EvidenceRequirements::default(),
+    ));
+    let gp_stub = Arc::new(StubAdapter::new(
+        "greptile",
+        ProviderKind::Greptile,
+        TriggerMode::Api,
+        EvidenceRequirements::default(),
+    ));
+    gp_stub.push_trigger(TriggerResult::Accepted {
+        trigger_comment_id: None,
+        dispatched_at_override: None,
+        remote_review_id: Some("rev-cascade-80".to_owned()),
+    });
+    let cfg = PrEngineConfig::new(
+        PrEngineRoutingConfig {
+            comment_marker_idempotency: false,
+            ..Default::default()
+        },
+        triggers,
+        CompactionConfig::default(),
+        vec![
+            ConfiguredPrProvider::new(
+                policy("coderabbit", ProviderKind::CodeRabbit, TriggerMode::Comment),
+                Arc::clone(&cr_stub) as _,
+            )
+            .unwrap(),
+            ConfiguredPrProvider::new(
+                policy("greptile", ProviderKind::Greptile, TriggerMode::Api),
+                Arc::clone(&gp_stub) as _,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let (rt, store) = build_harness(&srv.uri(), &clock);
+    let outcome = reconcile_pr(
+        &repo(),
+        pr(80),
+        &cfg,
+        &store,
+        &rt,
+        &clock,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome.settlement,
+        ReconcileSettlement::TimedOut { .. }
+    ));
+    assert_eq!(gp_stub.triggers(), 1);
+    assert!(matches!(
+        outcome.cascade.as_ref(),
+        Some(DispatchReport::Dispatched { receipt, .. }) if receipt.provider == pname("greptile")
+    ));
 }
