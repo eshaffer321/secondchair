@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 
 ## [Unreleased]
 
+### Added
+- **Dispatch-only `min_diff_lines` and `max_diff_lines` skip rules (#54):**
+  - Adds optional `additions`, `deletions`, and `changed_files` to `WirePullRequest`/`GhPullRequest` (`GET /repos/{owner}/{repo}/pulls/{n}`) and optional `min_diff_lines`/`max_diff_lines` under `[triggers.dispatch]` (validating `min_diff_lines <= max_diff_lines`, exit `2`).
+  - Evaluates raw GitHub `additions + deletions` (saturating, skipped safely when either field is absent; includes lockfiles/generated files and does not subtract `[review].ignore`) strictly inside `evaluate_dispatch_skip_rules` after `event_action` checks so `reconcile` never evicts in-flight receipts and cascades never skip on diff size.
+
 ### Pending
 - Capture remaining live `M0.8` `cubic` (paid/rolling rate-limit and benign-noop) and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11; cubic identity, `"cubic · AI code reviewer"` check run, `COMMENTED` review, `cubic.yaml` `reviews.enabled: false`, and manual `@cubic-dev-ai review this PR` + marker dispatch/reconcile verified via PR #67 and PR #68; cubic quoted trial-review-limit reply comment with zero check runs verified via PR #84 and PR #85.)*
 - Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).

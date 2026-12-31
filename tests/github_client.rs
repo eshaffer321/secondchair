@@ -1656,6 +1656,47 @@ async fn get_actions_variable_rejects_mismatched_name_after_redirect() {
 }
 
 #[tokio::test]
+async fn get_pull_request_deserializes_optional_diff_line_counts() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/70"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 70,
+            "state": "open",
+            "head": { "sha": sha('a').as_str(), "repo": { "id": 10 } },
+            "base": { "ref": "main", "repo": { "id": 10 } }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/71"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 71,
+            "state": "open",
+            "head": { "sha": sha('b').as_str(), "repo": { "id": 10 } },
+            "base": { "ref": "main", "repo": { "id": 10 } },
+            "additions": 12,
+            "deletions": 8,
+            "changed_files": 3
+        })))
+        .mount(&server)
+        .await;
+
+    let cfg = validated_mock_cfg(server.uri());
+    let read = GitHubReadHttpClient::new(&cfg, READ_TOKEN).unwrap();
+
+    let missing = read.get_pull_request(&repo(), pr(70)).await.unwrap();
+    assert_eq!(missing.additions, None);
+    assert_eq!(missing.deletions, None);
+    assert_eq!(missing.changed_files, None);
+
+    let present = read.get_pull_request(&repo(), pr(71)).await.unwrap();
+    assert_eq!(present.additions, Some(12));
+    assert_eq!(present.deletions, Some(8));
+    assert_eq!(present.changed_files, Some(3));
+}
+
+#[tokio::test]
 async fn pagination_rel_last_without_next_traverses_or_reports_truncated() {
     let server = MockServer::start().await;
     let base = server.uri();

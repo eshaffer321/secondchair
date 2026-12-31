@@ -73,6 +73,12 @@ pub struct GhPullRequest {
     pub author: Option<GhActor>,
     pub labels: Vec<String>,
     pub base_ref: String,
+    #[serde(default)]
+    pub additions: Option<u64>,
+    #[serde(default)]
+    pub deletions: Option<u64>,
+    #[serde(default)]
+    pub changed_files: Option<u64>,
 }
 
 impl GhPullRequest {

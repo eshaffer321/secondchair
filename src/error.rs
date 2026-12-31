@@ -409,6 +409,9 @@ pub enum ValidationError {
     )]
     InvalidReserveHeadroomBytes { value: usize, max_exclusive: usize },
 
+    #[error("triggers.dispatch.min_diff_lines ({min}) must not exceed max_diff_lines ({max})")]
+    InvalidDiffLineRange { min: u64, max: u64 },
+
     #[error("at least one PR provider must be configured for dispatch")]
     NoProvidersConfigured,
 
