@@ -5757,6 +5757,27 @@ fn run_explain_zero_side_effects_zero_agy_execution_and_dry_run_unchanged() {
         "agy",
         &format!("printf 'RAN' > {}\nexit 99\n", sh_quote(&agy_sentinel)),
     );
+    let real_git = {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|p| p.join("git"))
+            .find(|p| {
+                p.is_file()
+                    && p.metadata()
+                        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            })
+            .expect("real git executable on PATH")
+    };
+    let git_diff_sentinel = dir.path().join("git-diff-was-executed");
+    let _fake_git = write_script(
+        &fake_bin,
+        "git",
+        &format!(
+            "for arg in \"$@\"; do\n  if [ \"$arg\" = \"diff\" ]; then\n    printf 'DIFF\\n' >> {}\n  fi\ndone\nexec {} \"$@\"\n",
+            sh_quote(&git_diff_sentinel),
+            sh_quote(&real_git),
+        ),
+    );
     let user_cfg = dir.path().join("user.toml");
     fs::write(
         &user_cfg,
@@ -5824,6 +5845,7 @@ usage_check = "off"
         assert!(!state_file.exists(), "must not create local-state.json");
         assert!(!lock_file.exists(), "must not create lockfile");
         assert!(!agy_sentinel.exists(), "must not execute agy binary");
+        assert!(!git_diff_sentinel.exists(), "must not invoke git diff");
 
         let env = parse_envelope(&out);
         assert_eq!(env["schema_version"], 1);
