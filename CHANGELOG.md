@@ -6,14 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 
 ## [Unreleased]
 
-### Added
-- **Dispatch-only `min_diff_lines` and `max_diff_lines` skip rules (#54):**
-  - Adds optional `additions`, `deletions`, and `changed_files` to `WirePullRequest`/`GhPullRequest` (`GET /repos/{owner}/{repo}/pulls/{n}`) and optional `min_diff_lines`/`max_diff_lines` under `[triggers.dispatch]` (validating `min_diff_lines <= max_diff_lines`, exit `2`).
-  - Evaluates raw GitHub `additions + deletions` (saturating, skipped safely when either field is absent; includes lockfiles/generated files and does not subtract `[review].ignore`) strictly inside `evaluate_dispatch_skip_rules` after `event_action` checks so `reconcile` never evicts in-flight receipts and cascades never skip on diff size.
-
 ### Pending
 - Capture remaining live `M0.8` `cubic` (paid/rolling rate-limit and benign-noop) and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11; cubic identity, `"cubic · AI code reviewer"` check run, `COMMENTED` review, `cubic.yaml` `reviews.enabled: false`, and manual `@cubic-dev-ai review this PR` + marker dispatch/reconcile verified via PR #67 and PR #68; cubic quoted trial-review-limit reply comment with zero check runs verified via PR #84 and PR #85.)*
 - Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).
+
+## [0.9.0] - 2026-12-30
+
+### Added
+- **First-class `codex-cli` local review adapter (PR #109 / #107):**
+  - Adds `ProviderKind::CodexCli` (`kind = "codex-cli"` in trusted `UserConfig`, rejected in `.secondchair.toml` per ADR-006), `CodexCliProfile` (`binary`, optional `model`, optional `prompt`, `max_stdin_bytes`, `timeout_seconds = 600`, redacted `Debug`), and `ValidationError::{InvalidCodexBinary, InvalidCodexModel, InvalidCodexPrompt}` backed by shared validation helpers in `src/config/validate.rs`.
+  - Implements `CodexCliAdapter` (`src/local/codex_cli.rs`): runs `codex exec --sandbox read-only --ephemeral --ignore-user-config --ignore-rules --no-subagents --json -` (isolating personal MCP servers and avoiding cold build/test sandbox timeouts; custom `$CODEX_HOME` paths require `env_passthrough = ["CODEX_HOME"]` and API-key users set `api_key_env = "CODEX_API_KEY"`), skips empty diffs (`review_skipped: true`, releasing quota), treats `codex-cli` as natively `--fresh`, extracts a shared 256 KiB UTF-8 prompt-instruction loader (`src/local/instructions.rs`, excluding `.coderabbit.yaml`, symlink-refused) reused with `agy-cli`, unwraps the last non-empty `item.completed` `agent_message` across `>10 MiB` streams (rescanning retained `stdout` when `!stdout_truncated` and tracking `>2 MiB` oversized dropped lines via `run_subprocess_with_stdin_and_line_observer_with_drops` in `src/local/subprocess.rs`), and classifies failures `turn.failed`-first / config-before-rate-limit without scanning review prose.
+  - Adds 4 sanitized live `codex-cli 0.179.0` fixtures under `tests/fixtures/codex/` (`stream_clean.ndjson`, `stream_findings.ndjson`, `invalid_model.ndjson`, `unauthenticated.stderr`) and 10 integration tests in `tests/codex_cli.rs` plus a `#[cfg(unix)]` `doctor` redaction test in `tests/doctor.rs`.
+- **Dispatch-only `min_diff_lines` and `max_diff_lines` skip rules (PR #108 / #54):**
+  - Adds optional `additions`, `deletions`, and `changed_files` to `WirePullRequest`/`GhPullRequest` (`GET /repos/{owner}/{repo}/pulls/{n}`) and optional `min_diff_lines`/`max_diff_lines` under `[triggers.dispatch]` (validating `min_diff_lines <= max_diff_lines`, exit `2`).
+  - Evaluates raw GitHub `additions + deletions` (saturating, skipped safely when either field is absent; includes lockfiles/generated files and does not subtract `[review].ignore`) strictly inside `evaluate_dispatch_skip_rules` after `event_action` checks so `reconcile` never evicts in-flight receipts and cascades never skip on diff size.
+
+### Changed
+- **Typed retryability on `GitHubError::Transport` (PR #103):**
+  - Replaces brittle transport-error message substring matching in `github_error_meta` with an explicit `is_retryable: bool` field.
 
 ## [0.8.0] - 2026-12-30
 
