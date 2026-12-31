@@ -176,7 +176,7 @@ secondchair sync --check --fail-on-obsolete  # also exit 4 if obsolete managed e
 
 | Target (Enabled Source) | Generated Path | Notes |
 | :--- | :--- | :--- |
-| CodeRabbit (`coderabbit`, `coderabbit-cli`) | `.coderabbit.yaml` | `sync.coderabbit_schema_version = 2` (default) or `3`; post-merge `tone_instructions <= 250` Unicode scalar values. |
+| CodeRabbit (`coderabbit`, `coderabbit-cli`) | `.coderabbit.yaml` (+ `.coderabbit/instructions/*.md` in v3) | `sync.coderabbit_schema_version = 2` (default) or `3` (emits `_global.md` and `<rule-id>.md` wired via `reviews.behavior.code_guidelines.filePatterns`); post-merge `tone_instructions <= 250` Unicode scalar values. |
 | Greptile (`greptile`, `greptile-cli`) | `.greptile/config.json` | Inverted `strictness`: `1` = verbose, `2` = default, `3` = critical-only. Warns on `rebase = true` without `incremental = true`. |
 | cubic (`cubic`, `cubic-cli`) | `cubic.yaml` | Rules under `reviews.custom_rules`; `reviews.enabled: false` preserves `@cubic-dev-ai review this PR` (verified live on PR #67/#68). |
 | Sourcery (`sourcery`) | `.sourcery.yaml` | Double-quotes `*`-prefixed globs and numeric strings (`"1"`). |

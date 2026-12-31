@@ -95,15 +95,16 @@ impl SyncLockfile {
             .map_err(|message| SyncError::lockfile(path.map(Path::to_path_buf), message))
     }
 
-    /// Validates `schema_version`, every relative key (must be one of the
-    /// canonical [`VendorConfigKind`] output paths), and every SHA-256 digest.
+    /// Validates `schema_version`, every relative key (must pass the
+    /// [`VendorConfigKind::owner_of_relative_path`] allowlist per `ADR-015`),
+    /// and every SHA-256 digest.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != SYNC_LOCK_SCHEMA_VERSION {
             return Err("unsupported sync lockfile schema_version (expected 1)");
         }
         for (rel_path, digest) in &self.files {
             validate_relative_target_path(rel_path)?;
-            if VendorConfigKind::from_relative_path(rel_path).is_none() {
+            if VendorConfigKind::owner_of_relative_path(rel_path).is_none() {
                 return Err("sync lockfile contains an unmanaged target path");
             }
             if !is_valid_sha256_digest(digest) {
@@ -126,6 +127,12 @@ impl SyncLockfile {
             message: "failed to serialize sync lockfile as JSON",
         })?;
         rendered.push('\n');
+        if rendered.len() as u64 > MAX_LOCKFILE_BYTES {
+            return Err(SyncError::lockfile(
+                Some(PathBuf::from(SYNC_LOCK_RELATIVE_PATH)),
+                "serialized sync lockfile exceeds 1 MiB size limit",
+            ));
+        }
         Ok(rendered)
     }
 }
@@ -603,7 +610,7 @@ pub(crate) fn diff_targets(
                     })?;
                 diffs.push(SyncTargetDiff {
                     path: rel.to_owned(),
-                    vendor: VendorConfigKind::from_relative_path(rel),
+                    vendor: VendorConfigKind::owner_of_relative_path(rel),
                     status: SyncDiffStatus::Prune,
                     diff: unified_diff(rel, Some(&existing_text), None),
                 });
@@ -824,9 +831,26 @@ fn apply_targets_inner(
         new_files,
     } = prepare_apply(repo_root, targets, options)?;
 
+    // Validate and serialize `sync.lock` before staging any target so an
+    // oversized manifest fails fast with zero disk mutations.
+    let new_lockfile = SyncLockfile {
+        schema_version: SYNC_LOCK_SCHEMA_VERSION,
+        files: new_files,
+    };
+    let should_write_lockfile =
+        new_lockfile != existing_lockfile || (!lockfile_existed && !new_lockfile.files.is_empty());
+    let rendered_lockfile = if should_write_lockfile {
+        Some(new_lockfile.to_json_string()?)
+    } else {
+        None
+    };
+
     // --- Phase 2: Ensure parent dirs and stage all target writes + `sync.lock` ---
-    // Declared BEFORE staged `NamedTempFile`s so temp files drop before
+    // Declared BEFORE staged `TempPath`s so temp files drop before
     // `CreatedDirsGuard::drop` removes any empty directories we created.
+    // Converting each `NamedTempFile` to `TempPath` closes the OS file
+    // descriptor immediately so large plans do not hit `EMFILE` while still
+    // preserving atomic `persist`/`persist_noclobber` and cleanup on drop.
     // Staging `sync.lock` here fails fast (e.g. read-only `.secondchair/`)
     // before Phase 3/4 writes any backups or targets, while still persisting it
     // last in Phase 6.
@@ -847,18 +871,12 @@ fn apply_targets_inner(
             .map_err(|source| SyncError::Io {
                 path: item.abs_path.clone(),
                 source,
-            })?;
+            })?
+            .into_temp_path();
         staged.push((item, tmp));
     }
 
-    let new_lockfile = SyncLockfile {
-        schema_version: SYNC_LOCK_SCHEMA_VERSION,
-        files: new_files,
-    };
-    let should_write_lockfile =
-        new_lockfile != existing_lockfile || (!lockfile_existed && !new_lockfile.files.is_empty());
-    let staged_lockfile = if should_write_lockfile {
-        let rendered = new_lockfile.to_json_string()?;
+    let staged_lockfile = if let Some(rendered) = rendered_lockfile {
         ensure_parent_dirs(
             repo_root,
             &canonical_root,
@@ -874,7 +892,8 @@ fn apply_targets_inner(
                 .map_err(|source| SyncError::Io {
                     path: lockfile_abs.clone(),
                     source,
-                })?;
+                })?
+                .into_temp_path();
         Some((lockfile_abs, tmp))
     } else {
         None
@@ -1031,10 +1050,10 @@ fn order_and_validate_targets(
             path: PathBuf::from(rel),
             message,
         })?;
-        if rel != target.vendor.relative_path() {
+        if !target.vendor.owns_relative_path(rel) {
             return Err(SyncError::Render {
                 path: PathBuf::from(rel),
-                message: "target path does not match canonical vendor output path",
+                message: "target path is not owned by the planned vendor",
             });
         }
         if ordered.insert(rel, target).is_some() {

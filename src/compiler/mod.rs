@@ -25,6 +25,18 @@ use crate::config::{ClaudeReviewMdMode, LocalProfileConfig, RepoConfig, RepoSync
 use crate::error::SyncError;
 use crate::types::{ProviderKind, ProviderName};
 
+/// Directory containing generated CodeRabbit v3 guideline Markdown files.
+pub const CODERABBIT_INSTRUCTIONS_DIR: &str = ".coderabbit/instructions";
+
+/// Canonical prefix matching generated CodeRabbit v3 guideline Markdown files.
+pub const CODERABBIT_INSTRUCTIONS_PREFIX: &str = ".coderabbit/instructions/";
+
+/// Filename stem for global `review.instructions` under
+/// [`CODERABBIT_INSTRUCTIONS_DIR`]. Leading `_` is forbidden by
+/// [`merge::is_valid_rule_id`], preventing collision with a rule whose ID is
+/// `"global"`.
+pub const CODERABBIT_GLOBAL_INSTRUCTIONS_STEM: &str = "_global";
+
 /// Canonical native vendor configuration target emitted by `secondchair sync`
 /// (`02 §6.1–§6.2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -78,6 +90,36 @@ impl VendorConfigKind {
         Self::ALL
             .into_iter()
             .find(|kind| kind.relative_path() == relative_path)
+    }
+
+    /// Returns the [`VendorConfigKind`] allowed to manage `relative_path` in
+    /// `.secondchair/sync.lock` and sync plans (`ADR-015`).
+    ///
+    /// In addition to each vendor's primary [`Self::relative_path`],
+    /// [`Self::CodeRabbit`] exclusively owns direct `.md` children under
+    /// `.coderabbit/instructions/` whose stem is `"_global"` or passes
+    /// [`merge::is_valid_rule_id`].
+    #[must_use]
+    pub fn owner_of_relative_path(relative_path: &str) -> Option<Self> {
+        if let Some(kind) = Self::from_relative_path(relative_path) {
+            return Some(kind);
+        }
+        let rest = relative_path.strip_prefix(CODERABBIT_INSTRUCTIONS_PREFIX)?;
+        let stem = rest.strip_suffix(".md")?;
+        if stem.contains('/') {
+            return None;
+        }
+        if stem == CODERABBIT_GLOBAL_INSTRUCTIONS_STEM || merge::is_valid_rule_id(stem) {
+            Some(Self::CodeRabbit)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if `self` is allowed to manage `relative_path` (`ADR-015`).
+    #[must_use]
+    pub fn owns_relative_path(self, relative_path: &str) -> bool {
+        Self::owner_of_relative_path(relative_path) == Some(self)
     }
 }
 
@@ -363,11 +405,7 @@ pub fn plan_sync(
     for kind in kinds {
         let emitted = emitters::emit_vendor(kind, repo_root, repo_cfg, &rule_ids)?;
         warnings.extend(emitted.warnings);
-        targets.push(PlannedTarget {
-            vendor: kind,
-            relative_path: kind.relative_path().to_owned(),
-            contents: emitted.contents,
-        });
+        targets.extend(emitted.targets);
     }
     targets.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(SyncPlan {
