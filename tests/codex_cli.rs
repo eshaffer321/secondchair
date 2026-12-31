@@ -488,7 +488,15 @@ async fn filtered_diff_includes_omitted_metadata_in_stdin_payload() {
         .unwrap();
     assert!(status.success());
     let status = Command::new("git")
-        .args(["commit", "-m", "add generated"])
+        .args([
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "add generated",
+        ])
         .current_dir(&repo)
         .status()
         .unwrap();
@@ -861,6 +869,7 @@ fn cli_fresh_instructions_coderabbit_yaml_exclusion_and_symlink_refusal() {
     //    succeeds with zero warnings, excludes `.coderabbit.yaml`, and keeps instructions off argv.
     let ok = Command::new(exe)
         .current_dir(&repo)
+        .env_remove("GITHUB_ACTIONS")
         .args([
             "run",
             "--user-config",
@@ -896,6 +905,7 @@ fn cli_fresh_instructions_coderabbit_yaml_exclusion_and_symlink_refusal() {
     // 2. Symlink instruction file is refused with exit 3.
     let sym = Command::new(exe)
         .current_dir(&repo)
+        .env_remove("GITHUB_ACTIONS")
         .args([
             "run",
             "--user-config",
