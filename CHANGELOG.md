@@ -10,6 +10,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 - Capture remaining live `M0.8` `cubic` (paid/rolling rate-limit and benign-noop) and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11; cubic identity, `"cubic · AI code reviewer"` check run, `COMMENTED` review, `cubic.yaml` `reviews.enabled: false`, and manual `@cubic-dev-ai review this PR` + marker dispatch/reconcile verified via PR #67 and PR #68; cubic quoted trial-review-limit reply comment with zero check runs verified via PR #84 and PR #85.)*
 - Capture a raw live Greptile HTTP `403` `billing_denied` wire fixture under `tests/fixtures/greptile/` (`M0.3`).
 
+## [0.10.0] - 2026-12-31
+
+### Added
+- **Multi-file `.secondchair/sync.lock` ownership and CodeRabbit v3 code guidelines (PR #112 / #48):**
+  - Keeps `.secondchair/sync.lock` at `schema_version = 1` while replacing 1:1 path checks with `VendorConfigKind::owner_of_relative_path` (`ADR-015`), permitting direct `.md` children under `.coderabbit/instructions/` whose stem is `_global` or passes `merge::is_valid_rule_id` exclusively under `VendorConfigKind::CodeRabbit`.
+  - Enforces the 1 MiB `MAX_LOCKFILE_BYTES` cap inside `SyncLockfile::to_json_string()` before Phase 2 target staging (aborting oversized plans with zero disk mutations) and converts staged `NamedTempFile` handles to `TempPath` via `.into_temp_path()` to close OS file descriptors immediately while preserving atomic `persist`/`persist_noclobber` and drop cleanup.
+  - Upgrades `emit_coderabbit_v3` (`sync.coderabbit_schema_version = 3`) to compile `review.instructions` and `[[review.rules]]` into deterministic `.coderabbit/instructions/{_global,<rule-id>}.md` documents with YAML front matter (`id: secondchair_global` for `_global.md` to satisfy CodeRabbit's alphanumeric-leading ID rule without colliding with a `"global"` rule; `id`/`name`/optional `paths`/`exclude` for rules) wired via `reviews.behavior.code_guidelines.filePatterns` with explicit `applyTo: "**"` for repo-wide scope.
+  - Enforces CodeRabbit v3 Unicode scalar value limits (`id` and `name` <= 50 chars; body <= 20,000 chars) with sanitized `SyncError::Render` errors (v2 output unchanged), warns when more than 100 guideline/instruction documents are emitted, warns on `exclude`, empty `instruction`, blank `paths`, scope widening when all `paths` are blank, commas in `paths`, and risky `[overrides.coderabbit]` keys, and adds golden fixtures (`tests/golden/coderabbit_v3.yaml`, `tests/golden/coderabbit_v3_global.md`, `tests/golden/coderabbit_v3_rule.md`).
+
 ## [0.9.0] - 2026-12-30
 
 ### Added
