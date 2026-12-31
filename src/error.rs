@@ -606,6 +606,10 @@ pub enum GitHubError {
         is_connect: bool,
         /// `true` when the underlying request timed out.
         is_timeout: bool,
+        /// `true` for transient network/timeout/body-stream errors; `false`
+        /// for deterministic request-builder, URL/path, redirect-limit, header,
+        /// size-limit, or response-contract errors.
+        is_retryable: bool,
     },
 
     #[error("GitHub API attempted a redirect or pagination link to a different origin")]
@@ -619,29 +623,30 @@ impl GitHubError {
     pub(crate) fn from_reqwest_error(err: &reqwest::Error) -> Self {
         let is_connect = err.is_connect() || err.is_builder();
         let is_timeout = err.is_timeout();
-        let reason = if err.is_builder() {
-            "failed to build HTTP request"
+        let (reason, is_retryable) = if err.is_builder() {
+            ("failed to build HTTP request", false)
         } else if err.is_timeout() && err.is_connect() {
-            "connection timed out"
+            ("connection timed out", true)
         } else if err.is_timeout() {
-            "request timed out"
+            ("request timed out", true)
         } else if err.is_connect() {
-            "failed to connect to GitHub API"
+            ("failed to connect to GitHub API", true)
         } else if err.is_redirect() {
-            "redirect rejected or exceeded limit"
+            ("redirect rejected or exceeded limit", false)
         } else if err.is_body() {
-            "failed to read or write HTTP body"
+            ("failed to read or write HTTP body", true)
         } else if err.is_decode() {
-            "failed to decode HTTP response body"
+            ("failed to decode HTTP response body", false)
         } else if err.is_request() {
-            "HTTP request error"
+            ("HTTP request error", true)
         } else {
-            "unexpected HTTP transport error"
+            ("unexpected HTTP transport error", true)
         };
         Self::Transport {
             reason,
             is_connect,
             is_timeout,
+            is_retryable,
         }
     }
 
@@ -1319,6 +1324,7 @@ mod tests {
                 reason: "request timed out",
                 is_connect: false,
                 is_timeout: true,
+                is_retryable: true,
             },
             GitHubError::CrossHostRedirect,
         ];
@@ -1330,6 +1336,20 @@ mod tests {
             assert_eq!(wrapped.exit_code(), exit_code::RUNTIME);
             assert!(wrapped.source().is_none());
         }
+
+        let build_err = reqwest::Client::new()
+            .get("not a valid url")
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            GitHubError::from_reqwest_error(&build_err),
+            GitHubError::Transport {
+                reason: "failed to build HTTP request",
+                is_connect: true,
+                is_timeout: false,
+                is_retryable: false,
+            }
+        );
 
         assert_eq!(StateError::Conflict.exit_code(), exit_code::RUNTIME);
 
