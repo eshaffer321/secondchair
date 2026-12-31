@@ -1763,3 +1763,33 @@ fn multi_file_coderabbit_instruction_allowlist_and_lifecycle() {
     assert_eq!(recovered.written, vec![global_rel, rule_rel]);
     assert!(crash_dir.path().join(SYNC_LOCK_RELATIVE_PATH).is_file());
 }
+
+#[test]
+fn oversized_manifest_rejected_before_writing_any_target() {
+    let dir = tempdir().unwrap();
+    let pad = "a".repeat(52);
+    let mut targets = Vec::with_capacity(6_201);
+    targets.push(target(VendorConfigKind::CodeRabbit, "version: 3\n"));
+    for i in 0..6_200 {
+        let rule_id = format!("rule-{i:05}-{pad}");
+        debug_assert_eq!(rule_id.len(), 63);
+        targets.push(PlannedTarget {
+            vendor: VendorConfigKind::CodeRabbit,
+            relative_path: format!(".coderabbit/instructions/{rule_id}.md"),
+            contents: "# rule\n".to_owned(),
+        });
+    }
+
+    let err = apply_targets(
+        dir.path(),
+        &targets,
+        SyncApplyOptions::default(),
+        &FixedClock(1_700_000_200),
+    )
+    .unwrap_err();
+    assert!(matches!(err, SyncError::Lockfile { .. }), "got: {err:?}");
+    assert!(err.to_string().contains("1 MiB"));
+    assert!(!dir.path().join(".coderabbit.yaml").exists());
+    assert!(!dir.path().join(".coderabbit").exists());
+    assert!(!dir.path().join(SYNC_LOCK_RELATIVE_PATH).exists());
+}

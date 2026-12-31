@@ -766,7 +766,7 @@ kind = "coderabbit"
     assert!(
         plan.targets[1]
             .contents
-            .starts_with("---\nid: _global\nname: Review Instructions\n---\n")
+            .starts_with("---\nid: secondchair_global\nname: Review Instructions\n---\n")
     );
     assert!(plan.targets[3].contents.contains("exclude:\n  - dist/**\n"));
     assert!(plan.targets[3].contents.contains("id: global\n"));
@@ -968,6 +968,199 @@ kind = "coderabbit"
             .exists()
     );
     assert!(life_repo.path().join(".coderabbit/instructions").is_dir());
+}
+
+#[test]
+fn coderabbit_v3_document_limits_and_count_warning() {
+    let dir = tempdir().unwrap();
+
+    // 1. Over-50-char `id` fails in v3 without leaking sentinel text.
+    let long_id = format!("rule-{}", "a".repeat(46)); // 51 chars (valid rule ID <= 63)
+    let id_cfg = RepoConfig::from_toml_str(&format!(
+        r#"
+schema_version = 1
+[sync]
+coderabbit_schema_version = 3
+[[review.rules]]
+id = "{long_id}"
+name = "Short"
+instruction = "SECRET_ID_SENTINEL"
+severity = "low"
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#
+    ))
+    .unwrap();
+    let id_err = plan_sync(dir.path(), &id_cfg, &[]).unwrap_err();
+    assert!(matches!(
+        &id_err,
+        SyncError::Render { path, message }
+            if path == std::path::Path::new(&format!(".coderabbit/instructions/{long_id}.md"))
+                && message.contains("`id` exceeds 50 characters")
+    ));
+    assert!(!id_err.to_string().contains("SECRET_ID_SENTINEL"));
+
+    // 2. Multibyte Unicode `name`: 50 scalar values (>50 bytes) succeeds; 51 fails.
+    let ok_name = "é".repeat(50);
+    assert!(ok_name.len() > 50);
+    let ok_name_cfg = RepoConfig::from_toml_str(&format!(
+        r#"
+schema_version = 1
+[sync]
+coderabbit_schema_version = 3
+[[review.rules]]
+id = "ok-name"
+name = "{ok_name}"
+instruction = "Check."
+severity = "low"
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#
+    ))
+    .unwrap();
+    assert!(plan_sync(dir.path(), &ok_name_cfg, &[]).is_ok());
+
+    let bad_name = "é".repeat(51);
+    let bad_name_cfg = RepoConfig::from_toml_str(&format!(
+        r#"
+schema_version = 1
+[sync]
+coderabbit_schema_version = 3
+[[review.rules]]
+id = "bad-name"
+name = "{bad_name}"
+instruction = "SECRET_NAME_SENTINEL"
+severity = "low"
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#
+    ))
+    .unwrap();
+    let name_err = plan_sync(dir.path(), &bad_name_cfg, &[]).unwrap_err();
+    assert!(matches!(
+        &name_err,
+        SyncError::Render { path, message }
+            if path == std::path::Path::new(".coderabbit/instructions/bad-name.md")
+                && message.contains("`name` exceeds 50 characters")
+    ));
+    assert!(!name_err.to_string().contains("SECRET_NAME_SENTINEL"));
+    assert!(!name_err.to_string().contains(&bad_name));
+
+    // 3. Over-20,000-char instruction body fails for both `_global.md` and rule docs
+    //    without leaking content, while v2 remains unchanged.
+    let long_body = format!("{}SECRET_BODY_SENTINEL", "x".repeat(20_000));
+    let global_body_cfg = RepoConfig::from_toml_str(&format!(
+        r#"
+schema_version = 1
+[review]
+instructions = "{long_body}"
+[sync]
+coderabbit_schema_version = 3
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#
+    ))
+    .unwrap();
+    let global_err = plan_sync(dir.path(), &global_body_cfg, &[]).unwrap_err();
+    assert!(matches!(
+        &global_err,
+        SyncError::Render { path, message }
+            if path == std::path::Path::new(".coderabbit/instructions/_global.md")
+                && message.contains("exceeds 20,000 characters")
+    ));
+    assert!(!global_err.to_string().contains("SECRET_BODY_SENTINEL"));
+
+    let rule_body_cfg = RepoConfig::from_toml_str(&format!(
+        r#"
+schema_version = 1
+[sync]
+coderabbit_schema_version = 3
+[[review.rules]]
+id = "long-rule"
+name = "Long rule"
+instruction = "{long_body}"
+severity = "low"
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#
+    ))
+    .unwrap();
+    let rule_err = plan_sync(dir.path(), &rule_body_cfg, &[]).unwrap_err();
+    assert!(matches!(
+        &rule_err,
+        SyncError::Render { path, message }
+            if path == std::path::Path::new(".coderabbit/instructions/long-rule.md")
+                && message.contains("exceeds 20,000 characters")
+    ));
+    assert!(!rule_err.to_string().contains("SECRET_BODY_SENTINEL"));
+
+    let v2_long_cfg = RepoConfig::from_toml_str(&format!(
+        r#"
+schema_version = 1
+[review]
+instructions = "{long_body}"
+[sync]
+coderabbit_schema_version = 2
+[[review.rules]]
+id = "{long_id}"
+name = "{bad_name}"
+instruction = "{long_body}"
+severity = "low"
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#
+    ))
+    .unwrap();
+    assert!(plan_sync(dir.path(), &v2_long_cfg, &[]).is_ok());
+
+    // 4. 100 instruction documents (global + 99 rules) does not warn; 101 warns.
+    let mut toml_99 = String::from(
+        "schema_version = 1\n[review]\ninstructions = \"Global.\"\n[sync]\ncoderabbit_schema_version = 3\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    );
+    for i in 0..99 {
+        toml_99.push_str(&format!(
+            "[[review.rules]]\nid = \"r-{i}\"\nname = \"Rule {i}\"\ninstruction = \"Check {i}.\"\nseverity = \"low\"\n"
+        ));
+    }
+    let plan_100 = plan_sync(
+        dir.path(),
+        &RepoConfig::from_toml_str(&toml_99).unwrap(),
+        &[],
+    )
+    .unwrap();
+    assert!(
+        !plan_100
+            .warnings
+            .iter()
+            .any(|w| w.contains("100-document per-review limit")),
+        "unexpected warning for 100 docs: {:?}",
+        plan_100.warnings
+    );
+
+    let mut toml_100 = toml_99;
+    toml_100.push_str(
+        "[[review.rules]]\nid = \"r-99\"\nname = \"Rule 99\"\ninstruction = \"Check 99.\"\nseverity = \"low\"\n",
+    );
+    let plan_101 = plan_sync(
+        dir.path(),
+        &RepoConfig::from_toml_str(&toml_100).unwrap(),
+        &[],
+    )
+    .unwrap();
+    assert!(
+        plan_101
+            .warnings
+            .iter()
+            .any(|w| w.contains("101 instruction documents") && w.contains("100-document")),
+        "missing >100-document warning: {:?}",
+        plan_101.warnings
+    );
 }
 
 #[test]

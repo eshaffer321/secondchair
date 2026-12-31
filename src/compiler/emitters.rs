@@ -257,6 +257,48 @@ fn emit_coderabbit_v2(
     ))
 }
 
+/// Document `id` written into `.coderabbit/instructions/_global.md` front
+/// matter. CodeRabbit requires document IDs to start with a letter or digit,
+/// and `_` is forbidden by [`merge::is_valid_rule_id`], preventing collisions
+/// with any user rule ID while keeping the `_global.md` filename unchanged.
+const CODERABBIT_GLOBAL_DOCUMENT_ID: &str = "secondchair_global";
+
+/// Maximum Unicode scalar value count allowed in CodeRabbit v3 document `id`
+/// and `name` front-matter fields.
+const MAX_CODERABBIT_V3_DOC_FIELD_CHARS: usize = 50;
+
+/// Maximum Unicode scalar value count allowed in CodeRabbit v3 instruction
+/// document Markdown bodies.
+const MAX_CODERABBIT_V3_DOC_BODY_CHARS: usize = 20_000;
+
+/// Maximum number of CodeRabbit v3 guideline/instruction documents read per
+/// review.
+const MAX_CODERABBIT_V3_DOCUMENTS: usize = 100;
+
+fn ensure_v3_document_within_limits(
+    rel_path: &str,
+    id: &str,
+    name: Option<&str>,
+    body: &str,
+) -> Result<(), SyncError> {
+    let render_error = |message: &'static str| SyncError::Render {
+        path: PathBuf::from(rel_path),
+        message,
+    };
+    if id.chars().count() > MAX_CODERABBIT_V3_DOC_FIELD_CHARS {
+        return Err(render_error("CodeRabbit v3 `id` exceeds 50 characters"));
+    }
+    if name.is_some_and(|v| v.chars().count() > MAX_CODERABBIT_V3_DOC_FIELD_CHARS) {
+        return Err(render_error("CodeRabbit v3 `name` exceeds 50 characters"));
+    }
+    if body.chars().count() > MAX_CODERABBIT_V3_DOC_BODY_CHARS {
+        return Err(render_error(
+            "CodeRabbit v3 instruction body exceeds 20,000 characters",
+        ));
+    }
+    Ok(())
+}
+
 fn emit_coderabbit_v3(
     repo_cfg: &RepoConfig,
     rule_ids: &[String],
@@ -297,17 +339,24 @@ fn emit_coderabbit_v3(
         let mut fm = Map::new();
         fm.insert(
             "id".to_owned(),
-            Value::String(CODERABBIT_GLOBAL_INSTRUCTIONS_STEM.to_owned()),
+            Value::String(CODERABBIT_GLOBAL_DOCUMENT_ID.to_owned()),
         );
         fm.insert(
             "name".to_owned(),
             Value::String("Review Instructions".to_owned()),
         );
         let front_matter = render_yaml_body(&rel_path, &fm)?;
-        let mut md =
-            format!("---\n{front_matter}---\n{CLAUDE_HEADER}\n\n# Review Instructions\n\n");
+        let header_block = format!("---\n{front_matter}---\n");
+        let body_start = header_block.len();
+        let mut md = format!("{header_block}{CLAUDE_HEADER}\n\n# Review Instructions\n\n");
         md.push_str(&normalize_lf(instructions));
         ensure_single_trailing_lf(&mut md);
+        ensure_v3_document_within_limits(
+            &rel_path,
+            CODERABBIT_GLOBAL_DOCUMENT_ID,
+            Some("Review Instructions"),
+            &md[body_start..],
+        )?;
         targets.push(PlannedTarget {
             vendor: VendorConfigKind::CodeRabbit,
             relative_path: rel_path.clone(),
@@ -378,8 +427,10 @@ fn emit_coderabbit_v3(
             fm.insert("paths".to_owned(), string_array(&paths_owned));
         }
         let front_matter = render_yaml_body(&rel_path, &fm)?;
+        let header_block = format!("---\n{front_matter}---\n");
+        let body_start = header_block.len();
         let mut md = format!(
-            "---\n{front_matter}---\n{CLAUDE_HEADER}\n\n# {rule_name} (`{rule_id}`)\n\n- **Severity:** {}\n",
+            "{header_block}{CLAUDE_HEADER}\n\n# {rule_name} (`{rule_id}`)\n\n- **Severity:** {}\n",
             severity_str(rule.severity)
         );
         if !instruction.is_empty() {
@@ -387,6 +438,12 @@ fn emit_coderabbit_v3(
             md.push_str(&instruction);
         }
         ensure_single_trailing_lf(&mut md);
+        ensure_v3_document_within_limits(
+            &rel_path,
+            rule_id,
+            (!rule_name.is_empty()).then_some(rule_name.as_str()),
+            &md[body_start..],
+        )?;
         targets.push(PlannedTarget {
             vendor: VendorConfigKind::CodeRabbit,
             relative_path: rel_path.clone(),
@@ -406,6 +463,12 @@ fn emit_coderabbit_v3(
 
     let has_guidelines = !file_patterns.is_empty();
     if has_guidelines {
+        if file_patterns.len() > MAX_CODERABBIT_V3_DOCUMENTS {
+            warnings.push(format!(
+                "CodeRabbit v3 emitted {} instruction documents, exceeding CodeRabbit's {MAX_CODERABBIT_V3_DOCUMENTS}-document per-review limit; excess guideline files may be ignored or rejected",
+                file_patterns.len()
+            ));
+        }
         let mut code_guidelines = Map::new();
         code_guidelines.insert("enabled".to_owned(), Value::Bool(true));
         code_guidelines.insert("filePatterns".to_owned(), Value::Array(file_patterns));
