@@ -12,7 +12,8 @@ reviews:
     code_guidelines:
       enabled: true
       filePatterns:
-        - .coderabbit/instructions/_global.md
+        - applyTo: "**"
+          files: .coderabbit/instructions/_global.md
         - applyTo: "**/*.sql"
           files: .coderabbit/instructions/no-drops.md
     path_filters:

@@ -703,6 +703,13 @@ name = "Repo wide"
 instruction = "Applies everywhere."
 severity = "medium"
 
+[[review.rules]]
+id = "blank-paths"
+name = "Blank paths"
+paths = ["   "]
+instruction = "Widens explicitly."
+severity = "low"
+
 [sync]
 coderabbit_schema_version = 3
 
@@ -729,20 +736,45 @@ kind = "coderabbit"
         vec![
             ".coderabbit.yaml",
             ".coderabbit/instructions/_global.md",
+            ".coderabbit/instructions/blank-paths.md",
             ".coderabbit/instructions/global.md",
             ".coderabbit/instructions/repo-wide.md",
         ]
     );
     let cr_yaml = &plan.targets[0].contents;
-    // Empty `paths` emits plain string `files` entry; comma-containing glob is joined as-is.
-    assert!(cr_yaml.contains("- .coderabbit/instructions/_global.md\n"));
-    assert!(cr_yaml.contains("- .coderabbit/instructions/repo-wide.md\n"));
+    // Global, empty-`paths`, and all-blank-`paths` rules emit explicit `applyTo: "**"`.
+    assert!(
+        cr_yaml
+            .contains("- applyTo: \"**\"\n          files: .coderabbit/instructions/_global.md\n"),
+        "expected explicit applyTo ** for _global.md:\n{cr_yaml}"
+    );
+    assert!(
+        cr_yaml.contains(
+            "- applyTo: \"**\"\n          files: .coderabbit/instructions/repo-wide.md\n"
+        ),
+        "expected explicit applyTo ** for repo-wide.md:\n{cr_yaml}"
+    );
+    assert!(
+        cr_yaml.contains(
+            "- applyTo: \"**\"\n          files: .coderabbit/instructions/blank-paths.md\n"
+        ),
+        "expected explicit applyTo ** for blank-paths.md:\n{cr_yaml}"
+    );
     assert!(cr_yaml.contains("applyTo: \"**/*.{ts,tsx}\"\n"));
     assert!(cr_yaml.contains("files: .coderabbit/instructions/global.md\n"));
+    // Verify YAML front matter in generated instruction documents (incl. `exclude` in global.md).
+    assert!(
+        plan.targets[1]
+            .contents
+            .starts_with("---\nid: _global\nname: Review Instructions\n---\n")
+    );
+    assert!(plan.targets[3].contents.contains("exclude:\n  - dist/**\n"));
+    assert!(plan.targets[3].contents.contains("id: global\n"));
     for expected_substr in [
         "exclude",
         "empty `instruction`",
         "blank entry at `paths[1]`",
+        "widening to repository-wide scope",
         "contains `,`",
         "reviews.tone_instructions",
         "enabled = false",

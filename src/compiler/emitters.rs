@@ -294,7 +294,18 @@ fn emit_coderabbit_v3(
     if let Some(instructions) = trimmed_non_empty(repo_cfg.review.instructions.as_deref()) {
         let rel_path =
             format!("{CODERABBIT_INSTRUCTIONS_PREFIX}{CODERABBIT_GLOBAL_INSTRUCTIONS_STEM}.md");
-        let mut md = format!("{CLAUDE_HEADER}\n\n# Review Instructions\n\n");
+        let mut fm = Map::new();
+        fm.insert(
+            "id".to_owned(),
+            Value::String(CODERABBIT_GLOBAL_INSTRUCTIONS_STEM.to_owned()),
+        );
+        fm.insert(
+            "name".to_owned(),
+            Value::String("Review Instructions".to_owned()),
+        );
+        let front_matter = render_yaml_body(&rel_path, &fm)?;
+        let mut md =
+            format!("---\n{front_matter}---\n{CLAUDE_HEADER}\n\n# Review Instructions\n\n");
         md.push_str(&normalize_lf(instructions));
         ensure_single_trailing_lf(&mut md);
         targets.push(PlannedTarget {
@@ -302,13 +313,25 @@ fn emit_coderabbit_v3(
             relative_path: rel_path.clone(),
             contents: md,
         });
-        file_patterns.push(Value::String(rel_path));
+        // Explicit `applyTo: "**"` is required: a bare string entry in
+        // `filePatterns` is scoped only to `.coderabbit/instructions/**`.
+        let mut entry = Map::new();
+        entry.insert("applyTo".to_owned(), Value::String("**".to_owned()));
+        entry.insert("files".to_owned(), Value::String(rel_path));
+        file_patterns.push(Value::Object(entry));
     }
 
     for (rule, rule_id) in repo_cfg.review.rules.iter().zip(rule_ids) {
+        let exclude_globs: Vec<String> = rule
+            .exclude
+            .iter()
+            .map(|e| e.trim())
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned)
+            .collect();
         if !rule.exclude.is_empty() {
             warnings.push(format!(
-                "review rule `{rule_id}` sets `exclude`, which CodeRabbit v3 `reviews.behavior.code_guidelines.filePatterns` does not support; ignoring `exclude` for `.coderabbit.yaml`"
+                "review rule `{rule_id}` sets `exclude`, which CodeRabbit v3 `reviews.behavior.code_guidelines.filePatterns` does not support (preserved in instruction front matter)"
             ));
         }
         let instruction = normalize_lf(rule.instruction.trim());
@@ -317,23 +340,6 @@ fn emit_coderabbit_v3(
                 "review rule `{rule_id}` has an empty `instruction`; emitting minimal guideline file `.coderabbit/instructions/{rule_id}.md`"
             ));
         }
-
-        let rel_path = format!("{CODERABBIT_INSTRUCTIONS_PREFIX}{rule_id}.md");
-        let rule_name = normalize_lf(rule.name.trim());
-        let mut md = format!(
-            "{CLAUDE_HEADER}\n\n# {rule_name} (`{rule_id}`)\n\n- **Severity:** {}\n",
-            severity_str(rule.severity)
-        );
-        if !instruction.is_empty() {
-            md.push('\n');
-            md.push_str(&instruction);
-        }
-        ensure_single_trailing_lf(&mut md);
-        targets.push(PlannedTarget {
-            vendor: VendorConfigKind::CodeRabbit,
-            relative_path: rel_path.clone(),
-            contents: md,
-        });
 
         let mut apply_to_globs = Vec::with_capacity(rule.paths.len());
         for (idx, raw_path) in rule.paths.iter().enumerate() {
@@ -351,18 +357,51 @@ fn emit_coderabbit_v3(
             }
             apply_to_globs.push(trimmed);
         }
-
-        if apply_to_globs.is_empty() {
-            file_patterns.push(Value::String(rel_path));
-        } else {
-            let mut entry = Map::new();
-            entry.insert(
-                "applyTo".to_owned(),
-                Value::String(apply_to_globs.join(",")),
-            );
-            entry.insert("files".to_owned(), Value::String(rel_path));
-            file_patterns.push(Value::Object(entry));
+        if !rule.paths.is_empty() && apply_to_globs.is_empty() {
+            warnings.push(format!(
+                "review rule `{rule_id}` had only blank entries in `paths`; widening to repository-wide scope (`**`) in CodeRabbit v3"
+            ));
         }
+
+        let rel_path = format!("{CODERABBIT_INSTRUCTIONS_PREFIX}{rule_id}.md");
+        let rule_name = normalize_lf(rule.name.trim());
+        let mut fm = Map::new();
+        if !exclude_globs.is_empty() {
+            fm.insert("exclude".to_owned(), string_array(&exclude_globs));
+        }
+        fm.insert("id".to_owned(), Value::String(rule_id.clone()));
+        if !rule_name.is_empty() {
+            fm.insert("name".to_owned(), Value::String(rule_name.clone()));
+        }
+        if !apply_to_globs.is_empty() {
+            let paths_owned: Vec<String> = apply_to_globs.iter().map(|s| (*s).to_owned()).collect();
+            fm.insert("paths".to_owned(), string_array(&paths_owned));
+        }
+        let front_matter = render_yaml_body(&rel_path, &fm)?;
+        let mut md = format!(
+            "---\n{front_matter}---\n{CLAUDE_HEADER}\n\n# {rule_name} (`{rule_id}`)\n\n- **Severity:** {}\n",
+            severity_str(rule.severity)
+        );
+        if !instruction.is_empty() {
+            md.push('\n');
+            md.push_str(&instruction);
+        }
+        ensure_single_trailing_lf(&mut md);
+        targets.push(PlannedTarget {
+            vendor: VendorConfigKind::CodeRabbit,
+            relative_path: rel_path.clone(),
+            contents: md,
+        });
+
+        let apply_to = if apply_to_globs.is_empty() {
+            "**".to_owned()
+        } else {
+            apply_to_globs.join(",")
+        };
+        let mut entry = Map::new();
+        entry.insert("applyTo".to_owned(), Value::String(apply_to));
+        entry.insert("files".to_owned(), Value::String(rel_path));
+        file_patterns.push(Value::Object(entry));
     }
 
     let has_guidelines = !file_patterns.is_empty();
@@ -926,7 +965,7 @@ fn emit_claude(repo_cfg: &RepoConfig, rule_ids: &[String]) -> EmittedVendorTarge
     EmittedVendorTargets::single(VendorConfigKind::Claude, out, Vec::new())
 }
 
-fn render_yaml(path: &str, header: &str, doc: &Map<String, Value>) -> Result<String, SyncError> {
+fn render_yaml_body(path: &str, doc: &Map<String, Value>) -> Result<String, SyncError> {
     let mut options = SerializerOptions::default();
     options.indent_step = 2;
     options.compact_list_indent = false;
@@ -943,6 +982,12 @@ fn render_yaml(path: &str, header: &str, doc: &Map<String, Value>) -> Result<Str
         options.prefer_block_scalars = false;
         body = serde_saphyr::to_string_with_options(doc, options).map_err(map_err)?;
     }
+    ensure_single_trailing_lf(&mut body);
+    Ok(body)
+}
+
+fn render_yaml(path: &str, header: &str, doc: &Map<String, Value>) -> Result<String, SyncError> {
+    let body = render_yaml_body(path, doc)?;
     let mut out = String::with_capacity(header.len() + body.len() + 1);
     out.push_str(header);
     out.push_str(&body);
