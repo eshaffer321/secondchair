@@ -72,6 +72,7 @@ src/
     cubic_cli.rs            # Dedicated `cubic review` adapter: `stream-json` observer (past 10 MiB) + `--json` mode, exit-1 findings as Completed, empty-diff skip, inline `--prompt=<TEXT>` (<= 24 KiB UTF-8, warn-and-omit)
     instructions.rs         # Shared parameterized inline `--instructions` loader (symlink-refused, bounded read, BOM/control-char checks, redacted Debug)
     agy_cli.rs              # Dedicated Google Antigravity CLI (`agy`) adapter: `usage --json` preflight, per-pool headroom floors, tool permissions, `--instructions` (256 KiB UTF-8, excludes `.coderabbit.yaml`), `stream-json` review
+    codex_cli.rs            # Dedicated OpenAI Codex CLI (`codex exec`) adapter: isolated `--ignore-user-config --ignore-rules --no-subagents`, filtered diff + `--instructions` (256 KiB UTF-8) via `stdin -`, JSONL last `agent_message` unwrap
     command.rs              # Generic exit-code `command` adapter
   cli/
     mod.rs                  # clap CLI (`run` incl. `--raw-stdout`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`, `sync` incl. `--fail-on-obsolete`, `doctor`, `after_long_help` exit-code table), backend/CI matrix guards, default `--base` resolution, `#[cfg(any(test, feature = "test-support"))]` loopback override entrypoint
@@ -90,6 +91,7 @@ tests/
   greptile_cli.rs           # Dedicated `greptile-cli` adapter: inline `--instructions`, `.coderabbit.yaml` exclusion, UTF-16/BOM/control-char/read-cap boundaries, v4.1.0 classification, cascades
   cubic_cli.rs              # Dedicated `cubic-cli` adapter: v1.14.2 live fixture replays, exit-1 findings, >10 MiB observer, empty-diff skip, `--prompt=<TEXT>` (`24 KiB`), progress stripping, cascades
   agy_cli.rs                # Dedicated `agy-cli` adapter: `usage --json` preflight, headroom floors, tool permissions, `--instructions` prompt injection, denied-action fail-closed tests
+  codex_cli.rs              # Dedicated `codex-cli` adapter: `codex-cli 0.179.0` fixture replays, last `agent_message` unwrap, >10 MiB observer, empty-diff skip, `--instructions` stdin injection, cascades
   pr_cli.rs                 # (1B.5) wiremock integration tests for `status --repo`, `dispatch`, `reconcile`, `reset --repo`, and sentinel token redaction
   pr_state_transitions.rs   # PrState validation/sanitization, all 01 §4 transition rows, compaction, M0.6 capacity, crash-replay tests
   pr_state_proptest.rs      # Property-based tests for 06 §5 invariants (no double refund, no cascade during uncertainty, cross-PR isolation, dry_run/idempotency)
@@ -112,6 +114,11 @@ tests/
     coderabbit/
       itemize_m02d_check_runs.json            # (M0.2d) Sanitized itemize check-runs fixture pairing Finished + auto-review-disabled skipped run
       pr17_a6cd368_issue_comments.json      # (M0.2) Sanitized PR #17 in-place rate-limit issue-comments fixture
+    codex/
+      invalid_model.ndjson                  # Captured `codex exec --json` invalid-model `error` + `turn.failed` payload
+      stream_clean.ndjson                   # Captured `codex exec --json` clean review (interim + final `agent_message`)
+      stream_findings.ndjson                # Captured `codex exec --json` findings review with tool call
+      unauthenticated.stderr                # Captured `codex exec` unauthenticated exit-1 stderr payload
     cubic/
       cli_json_empty.json                   # Captured `cubic review --json` empty-diff exit-1 payload
       cli_json_unauthenticated.json         # Captured `cubic review --json` unauthenticated exit-1 payload

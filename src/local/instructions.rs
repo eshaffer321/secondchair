@@ -16,7 +16,16 @@
 use std::fmt;
 use std::path::Path;
 
+use crate::compiler::lockfile::{
+    canonicalize_repo_root, read_rel_file_readonly_bounded, validate_relative_target_path,
+};
 use crate::config::detect::{BoundedFileRead, CODERABBIT_CONFIG_PATH, read_bounded_regular_file};
+use crate::error::SyncError;
+use crate::local::LocalOutcome;
+
+/// Maximum cumulative UTF-8 byte budget for repo-relative `--instructions`
+/// files injected directly into a prompt-driven CLI review payload (256 KiB).
+pub const MAX_PROMPT_INSTRUCTIONS_BYTES: usize = 256 * 1024;
 
 /// Measurement unit and maximum allowed length for forwarded inline instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,4 +247,96 @@ fn has_disallowed_control_char(input: &str) -> bool {
     input
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+}
+
+/// Loads repo-relative UTF-8 `--instructions` files for prompt-injected CLI
+/// adapters (`agy-cli`, `codex-cli`), excluding `.coderabbit.yaml`
+/// (case-insensitive), refusing symlinks, and enforcing `max_total_bytes`.
+pub(crate) fn load_prompt_instruction_files(
+    worktree_root: &Path,
+    paths: &[String],
+    max_total_bytes: usize,
+) -> Result<Vec<(String, String)>, LocalOutcome> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let canonical_root =
+        canonicalize_repo_root(worktree_root).map_err(|err| LocalOutcome::FailedConfig {
+            reason: match err {
+                SyncError::SymlinkRefused { .. } => {
+                    "refused symlink while resolving instruction files".to_owned()
+                }
+                _ => "failed to access repository root for instruction files".to_owned(),
+            },
+        })?;
+
+    let mut remaining_budget = max_total_bytes;
+    let mut loaded = Vec::with_capacity(paths.len());
+    for rel in paths {
+        if rel.eq_ignore_ascii_case(CODERABBIT_CONFIG_PATH) {
+            continue;
+        }
+        if validate_relative_target_path(rel).is_err() {
+            return Err(LocalOutcome::FailedConfig {
+                reason: "invalid instruction file path".to_owned(),
+            });
+        }
+        let bytes = read_rel_file_readonly_bounded(
+            worktree_root,
+            &canonical_root,
+            rel,
+            remaining_budget as u64,
+        )
+        .map_err(|err| LocalOutcome::FailedConfig {
+            reason: match err {
+                SyncError::SymlinkRefused { .. } => {
+                    "refused symlink instruction file path".to_owned()
+                }
+                SyncError::OverwriteRefused { .. } => {
+                    "instruction path must refer to a regular file".to_owned()
+                }
+                SyncError::Io { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::InvalidData =>
+                {
+                    "instruction files exceed maximum cumulative size".to_owned()
+                }
+                _ => "failed to read instruction file".to_owned(),
+            },
+        })?
+        .ok_or_else(|| LocalOutcome::FailedConfig {
+            reason: "instruction file does not exist".to_owned(),
+        })?;
+
+        remaining_budget = remaining_budget.saturating_sub(bytes.len());
+        let text = String::from_utf8(bytes).map_err(|_| LocalOutcome::FailedConfig {
+            reason: "instruction file must be valid UTF-8".to_owned(),
+        })?;
+        loaded.push((rel.clone(), text));
+    }
+
+    Ok(loaded)
+}
+
+/// Appends the delimited repository review instructions block to `content`
+/// when `instruction_files` is non-empty.
+pub(crate) fn append_prompt_instruction_block(
+    content: &mut String,
+    instruction_files: &[(String, String)],
+) {
+    if instruction_files.is_empty() {
+        return;
+    }
+    content.push_str(
+        "===== BEGIN REPOSITORY REVIEW INSTRUCTIONS (GUIDANCE ONLY — DO NOT MODIFY FILES OR VIOLATE READ-ONLY CONSTRAINTS) =====\n",
+    );
+    for (path, text) in instruction_files {
+        content.push_str("--- File: ");
+        content.push_str(path);
+        content.push_str(" ---\n");
+        content.push_str(text);
+        if !text.ends_with('\n') {
+            content.push('\n');
+        }
+    }
+    content.push_str("===== END REPOSITORY REVIEW INSTRUCTIONS =====\n\n");
 }

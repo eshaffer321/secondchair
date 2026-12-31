@@ -275,14 +275,14 @@ pub struct RunArgs {
     pub dry_run: bool,
 
     /// Mark run as fresh for `coderabbit-cli` profiles (deduplicated if already in `argv`;
-    /// `agy-cli` and `cubic-cli` are natively fresh on every invocation).
+    /// `agy-cli`, `codex-cli`, and `cubic-cli` are natively fresh on every invocation).
     #[arg(long)]
     pub fresh: bool,
 
     /// Repo-relative instruction file forwarded to `coderabbit-cli` (via `-c`),
     /// `greptile-cli` (as inline `--instructions=<TEXT>`, repeatable),
     /// `cubic-cli` (as inline `--prompt=<TEXT>`, repeatable), and
-    /// `agy-cli` (injected into the review prompt).
+    /// `agy-cli` / `codex-cli` (injected into the review prompt via `stdin`).
     ///
     /// For `coderabbit-cli`, prepends `.coderabbit.yaml` first when present as a regular file.
     /// For `greptile-cli`, `.coderabbit.yaml` is excluded and combined contents exceeding
@@ -291,8 +291,8 @@ pub struct RunArgs {
     /// 24 KiB UTF-8 (or failing content checks) are omitted with a warning.
     /// Inline `--instructions=<TEXT>` / `--prompt=<TEXT>` arguments are visible to local
     /// process inspection (`ps` / `/proc/<pid>/cmdline`); never pass secret-bearing files.
-    /// For `agy-cli`, `.coderabbit.yaml` is excluded and combined contents must be valid
-    /// UTF-8 within 256 KiB.
+    /// For `agy-cli` and `codex-cli`, `.coderabbit.yaml` is excluded and combined contents
+    /// must be valid UTF-8 within 256 KiB.
     /// Never accepts `-c`/`--config` aliases (which collide with global `--config <PATH>`).
     #[arg(
         long = "instructions",
@@ -722,6 +722,9 @@ fn validation_error_meta(err: &ValidationError) -> ErrorMeta {
         | ValidationError::InvalidAgyModel { .. }
         | ValidationError::InvalidAgyPrompt { .. }
         | ValidationError::InvalidAgyAllowPermission { .. }
+        | ValidationError::InvalidCodexBinary { .. }
+        | ValidationError::InvalidCodexModel { .. }
+        | ValidationError::InvalidCodexPrompt { .. }
         | ValidationError::UninferredAgyQuotaGroup { .. }
         | ValidationError::InvalidMinRemainingFraction { .. }
         | ValidationError::InvalidStateFilePath
@@ -1661,17 +1664,21 @@ async fn execute_run(
     let has_agy_cli = profile_kinds
         .values()
         .any(|&kind| kind == ProviderKind::AgyCli);
+    let has_codex_cli = profile_kinds
+        .values()
+        .any(|&kind| kind == ProviderKind::CodexCli);
     let has_cubic_cli = profile_kinds
         .values()
         .any(|&kind| kind == ProviderKind::CubicCli);
     if has_runtime_flags {
-        if args.fresh && !has_coderabbit_cli && !has_agy_cli && !has_cubic_cli {
+        if args.fresh && !has_coderabbit_cli && !has_agy_cli && !has_codex_cli && !has_cubic_cli {
             return Err(ValidationError::NoCodeRabbitCliProfile.into());
         }
         if !args.instructions.is_empty()
             && !has_coderabbit_cli
             && !has_greptile_cli
             && !has_agy_cli
+            && !has_codex_cli
             && !has_cubic_cli
         {
             return Err(ValidationError::NoInstructionsCapableProfile.into());
@@ -1709,7 +1716,7 @@ async fn execute_run(
         &worktree_root,
         &args.instructions,
         has_coderabbit_cli,
-        has_agy_cli,
+        has_agy_cli || has_codex_cli,
     )?;
     let greptile_instructions = if !validated_instructions.user_paths.is_empty() && has_greptile_cli
     {
@@ -1853,7 +1860,7 @@ fn validate_instruction_paths(
     worktree_root: &Path,
     raw_instructions: &[String],
     inspect_coderabbit_yaml: bool,
-    validate_for_agy: bool,
+    validate_for_prompt_injection: bool,
 ) -> Result<ValidatedInstructions, CliError> {
     if raw_instructions.is_empty() {
         return Ok(ValidatedInstructions {
@@ -1926,10 +1933,12 @@ fn validate_instruction_paths(
             .unwrap_or_else(|| raw.clone());
         if seen.insert(canonical_rel.clone()) {
             seen.insert(raw.clone());
-            // `agy-cli` excludes `.coderabbit.yaml` (matching `greptile-cli`), while
-            // `coderabbit-cli` retains it in `user_paths` so `-c .coderabbit.yaml`
-            // is still emitted when passed explicitly.
-            if validate_for_agy && !canonical_rel.eq_ignore_ascii_case(CODERABBIT_CONFIG_PATH) {
+            // `agy-cli` and `codex-cli` exclude `.coderabbit.yaml` (matching
+            // `greptile-cli`), while `coderabbit-cli` retains it in `user_paths`
+            // so `-c .coderabbit.yaml` is still emitted when passed explicitly.
+            if validate_for_prompt_injection
+                && !canonical_rel.eq_ignore_ascii_case(CODERABBIT_CONFIG_PATH)
+            {
                 let bytes = read_rel_file_readonly_bounded(
                     worktree_root,
                     &canonical_root,
@@ -2083,7 +2092,12 @@ fn collect_runtime_flag_warnings(
         profiles_used_in_report(report, profile_kinds, |kind| {
             !matches!(
                 kind,
-                Some(ProviderKind::CodeRabbitCli | ProviderKind::AgyCli | ProviderKind::CubicCli)
+                Some(
+                    ProviderKind::CodeRabbitCli
+                        | ProviderKind::AgyCli
+                        | ProviderKind::CodexCli
+                        | ProviderKind::CubicCli
+                )
             )
         })
     } else {
@@ -2097,6 +2111,7 @@ fn collect_runtime_flag_warnings(
                     ProviderKind::CodeRabbitCli
                         | ProviderKind::GreptileCli
                         | ProviderKind::AgyCli
+                        | ProviderKind::CodexCli
                         | ProviderKind::CubicCli
                 )
             )

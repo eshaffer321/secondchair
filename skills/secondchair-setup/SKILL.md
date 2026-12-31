@@ -23,7 +23,8 @@ Walk the user through setup step by step. Run `secondchair <cmd> --help` if unsu
    - `greptile-cli` uses `kind = "greptile-cli"` (supports `--instructions=<TEXT>` up to `2,000` UTF-16 code units; ignores `--fresh` with a warning).
    - `cubic-cli` uses `kind = "cubic-cli"` (defaults to `cubic review --base {base} --output-format stream-json`; maps exit-`1` findings to completed without cascading; natively fresh; supports `--instructions` via `--prompt=<TEXT>` up to `24 KiB` UTF-8; sign in with `cubic auth login` or set `api_key_env = "CUBIC_API_KEY"` since `env_clear()` strips undeclared env vars).
    - `agy-cli` uses `kind = "agy-cli"` (structured fields: `binary`, `model`, `quota_group`, `min_remaining_fraction`, `usage_check`, `tool_permissions`, `allow_permissions`, `prompt`, `max_stdin_bytes`; natively fresh and accepts `--instructions` up to `256 KiB` UTF-8).
-   - Other CLIs (`claude -p`, `codex`, etc.) use `kind = "command"` with `stdin_mode = "git_diff"`.
+   - `codex-cli` uses `kind = "codex-cli"` (structured fields: `binary`, optional `model`, optional `prompt`, `max_stdin_bytes`; runs `codex exec --sandbox read-only --ephemeral --ignore-user-config --ignore-rules --no-subagents --json -` to block personal MCP servers and avoid full-suite sandbox timeouts; natively fresh and accepts `--instructions` up to `256 KiB` UTF-8 via `stdin`; sign in with `codex login` under default `$HOME/.codex`, add `env_passthrough = ["CODEX_HOME"]` for custom `$CODEX_HOME` paths, or set `api_key_env = "CODEX_API_KEY"`).
+   - Other CLIs (`claude -p`, etc.) use `kind = "command"` with `stdin_mode = "git_diff"`.
    - Set permissions on the same resolved directory and file:
      ```bash
      cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/secondchair"

@@ -2391,3 +2391,67 @@ fn doctor_cli_parsing_infer_json_and_backend_matrix() {
     );
     assert!(check_backend_and_ci(&remote_cli.command, StateBackendArg::File, &ci_env).is_err());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_cli_profile_passes_doctor_and_redacts_sensitive_fields() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let state_path = dir.path().join("state.json");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+
+    let sentinel_prompt = "SENTINEL_CODEX_DOCTOR_PROMPT";
+    let sentinel_key_env = "SENTINEL_CODEX_DOCTOR_API_KEY_ENV";
+    let bin = write_tool(
+        dir.path(),
+        "codex-sentinel-bin",
+        "#!/bin/sh\necho 'codex-cli 0.179.0'\n",
+    );
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema_version = 1\ndefault_order = [\"codex\"]\n\
+             [profiles.codex]\nkind = \"codex-cli\"\nbucket = \"codex-b\"\n\
+             binary = \"{}\"\nprompt = \"{sentinel_prompt}\"\napi_key_env = \"{sentinel_key_env}\"\n",
+            bin.display()
+        ),
+    )
+    .unwrap();
+    set_mode(&cfg_path, 0o600);
+
+    let env = TestEnv::with_pairs([(sentinel_key_env, "sk-codex-doctor-secret")]);
+    let (code, stdout, _stderr) = run_doctor_cli(
+        &[
+            "secondchair",
+            "doctor",
+            "--user-config",
+            cfg_path.to_str().unwrap(),
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--skip-versions",
+            "--json",
+        ],
+        &repo_dir,
+        env,
+        TestEndpointOverrides::default(),
+    )
+    .await;
+    assert_eq!(code, 0, "{stdout}");
+    for needle in [
+        "codex-sentinel-bin",
+        sentinel_prompt,
+        sentinel_key_env,
+        "sk-codex-doctor-secret",
+    ] {
+        assert!(
+            !stdout.contains(needle),
+            "doctor leaked `{needle}`:\n{stdout}"
+        );
+    }
+    let json = parse_json_stdout(&stdout);
+    let profiles = json["data"]["local"]["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0]["kind"], "codex-cli");
+    assert_eq!(profiles[0]["api_key_env_set"], true);
+}

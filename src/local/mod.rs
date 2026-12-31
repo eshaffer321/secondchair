@@ -8,6 +8,7 @@
 
 pub mod agy_cli;
 pub mod coderabbit_cli;
+pub mod codex_cli;
 pub mod command;
 pub mod cubic_cli;
 pub mod diff_filter;
@@ -35,6 +36,7 @@ use crate::env::EnvLookup;
 use crate::error::{StateError, exit_code};
 use crate::local::agy_cli::{AgyCliAdapter, QUOTA_FLOOR_REACHED_REASON};
 use crate::local::coderabbit_cli::{CodeRabbitCliAdapter, PAID_CREDITS_CONFIRMATION_REASON};
+use crate::local::codex_cli::CodexCliAdapter;
 use crate::local::command::CommandAdapter;
 use crate::local::cubic_cli::CubicCliAdapter;
 use crate::local::diff_filter::DiffFilterSummary;
@@ -164,6 +166,9 @@ pub fn adapter_for_profile(
         }
         LocalProfileConfig::AgyCli(cfg) => {
             Box::new(AgyCliAdapter::new(profile_id, cfg.clone(), clock))
+        }
+        LocalProfileConfig::CodexCli(cfg) => {
+            Box::new(CodexCliAdapter::new(profile_id, cfg.clone(), clock))
         }
         LocalProfileConfig::GreptileCli(cfg) => {
             Box::new(GreptileCliAdapter::new(profile_id, cfg.clone(), clock))

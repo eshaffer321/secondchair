@@ -361,7 +361,7 @@ pub async fn run_subprocess(
     rt: &LocalRuntime,
     timeout: Duration,
 ) -> SubprocessOutcome {
-    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, None, None)
+    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, None, None, None)
         .await
         .0
 }
@@ -371,7 +371,7 @@ pub(crate) async fn run_subprocess_with_diff_context(
     rt: &LocalRuntime,
     timeout: Duration,
 ) -> (SubprocessOutcome, Option<DiffFilterSummary>, Vec<String>) {
-    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, None, None).await
+    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, None, None, None).await
 }
 
 pub(crate) async fn run_subprocess_with_stdin(
@@ -380,13 +380,19 @@ pub(crate) async fn run_subprocess_with_stdin(
     timeout: Duration,
     stdin_bytes: Option<&[u8]>,
 ) -> SubprocessOutcome {
-    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, stdin_bytes, None)
+    run_subprocess_with_cap_and_stdin(spec, rt, timeout, MAX_OUTPUT_BYTES, stdin_bytes, None, None)
         .await
         .0
 }
 
 /// Callback invoked for each bounded line observed on subprocess stdout.
 pub(crate) type LineObserver<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
+
+/// Callback invoked once with a bounded leading prefix whenever a single stdout
+/// line exceeds [`MAX_OBSERVED_LINE_BYTES`] and is skipped by the observer.
+pub(crate) type OversizedLineObserver<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
+
+const OVERSIZED_PREFIX_BYTES: usize = 4_096;
 
 /// Runs a subprocess with optional pre-built `stdin` bytes while streaming
 /// every bounded stdout line (up to `2 MiB` per line) to `on_stdout_line`,
@@ -405,6 +411,31 @@ pub(crate) async fn run_subprocess_with_stdin_and_line_observer(
         MAX_OUTPUT_BYTES,
         stdin_bytes,
         Some(on_stdout_line),
+        None,
+    )
+    .await
+    .0
+}
+
+/// Same as [`run_subprocess_with_stdin_and_line_observer`], additionally
+/// notifying `on_oversized_line` once per skipped line exceeding
+/// [`MAX_OBSERVED_LINE_BYTES`] with its bounded leading prefix.
+pub(crate) async fn run_subprocess_with_stdin_and_line_observer_with_drops(
+    spec: &SubprocessSpec<'_>,
+    rt: &LocalRuntime,
+    timeout: Duration,
+    stdin_bytes: Option<&[u8]>,
+    on_stdout_line: LineObserver<'_>,
+    on_oversized_line: OversizedLineObserver<'_>,
+) -> SubprocessOutcome {
+    run_subprocess_with_cap_and_stdin(
+        spec,
+        rt,
+        timeout,
+        MAX_OUTPUT_BYTES,
+        stdin_bytes,
+        Some(on_stdout_line),
+        Some(on_oversized_line),
     )
     .await
     .0
@@ -417,6 +448,7 @@ async fn run_subprocess_with_cap_and_stdin(
     output_cap: usize,
     stdin_override: Option<&[u8]>,
     on_stdout_line: Option<LineObserver<'_>>,
+    on_oversized_line: Option<OversizedLineObserver<'_>>,
 ) -> (SubprocessOutcome, Option<DiffFilterSummary>, Vec<String>) {
     let started = Instant::now();
 
@@ -555,6 +587,7 @@ async fn run_subprocess_with_cap_and_stdin(
             &mut stdout_buf,
             &mut stdout_truncated,
             on_stdout_line,
+            on_oversized_line,
         ),
         read_capped(
             child_stderr,
@@ -1201,7 +1234,7 @@ async fn read_capped<R: AsyncRead + Unpin>(
     out: &mut Vec<u8>,
     truncated: &mut bool,
 ) -> io::Result<()> {
-    read_capped_with_line_observer(reader, limit, out, truncated, None).await
+    read_capped_with_line_observer(reader, limit, out, truncated, None, None).await
 }
 
 async fn read_capped_with_line_observer<R: AsyncRead + Unpin>(
@@ -1210,6 +1243,7 @@ async fn read_capped_with_line_observer<R: AsyncRead + Unpin>(
     out: &mut Vec<u8>,
     truncated: &mut bool,
     mut on_line: Option<LineObserver<'_>>,
+    mut on_oversized_line: Option<OversizedLineObserver<'_>>,
 ) -> io::Result<()> {
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
     let mut line_buf: Vec<u8> = Vec::new();
@@ -1236,7 +1270,13 @@ async fn read_capped_with_line_observer<R: AsyncRead + Unpin>(
             *truncated = true;
         }
         if let Some(observer) = on_line.as_deref_mut() {
-            feed_line_observer(slice, &mut line_buf, &mut line_oversized, observer);
+            feed_line_observer(
+                slice,
+                &mut line_buf,
+                &mut line_oversized,
+                observer,
+                &mut on_oversized_line,
+            );
         }
     }
 }
@@ -1246,16 +1286,24 @@ fn feed_line_observer(
     line_buf: &mut Vec<u8>,
     line_oversized: &mut bool,
     observer: LineObserver<'_>,
+    on_oversized: &mut Option<OversizedLineObserver<'_>>,
 ) {
     while !slice.is_empty() {
         if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
             let segment = &slice[..nl_pos];
-            if !*line_oversized
-                && line_buf.len().saturating_add(segment.len()) <= MAX_OBSERVED_LINE_BYTES
-            {
-                line_buf.extend_from_slice(segment);
-                if !line_buf.is_empty() {
-                    observer(line_buf);
+            if !*line_oversized {
+                if line_buf.len().saturating_add(segment.len()) <= MAX_OBSERVED_LINE_BYTES {
+                    line_buf.extend_from_slice(segment);
+                    if !line_buf.is_empty() {
+                        observer(line_buf);
+                    }
+                } else if let Some(drop_cb) = on_oversized.as_deref_mut() {
+                    let prefix = if !line_buf.is_empty() {
+                        &line_buf[..line_buf.len().min(OVERSIZED_PREFIX_BYTES)]
+                    } else {
+                        &segment[..segment.len().min(OVERSIZED_PREFIX_BYTES)]
+                    };
+                    drop_cb(prefix);
                 }
             }
             line_buf.clear();
@@ -1266,6 +1314,14 @@ fn feed_line_observer(
                 if line_buf.len().saturating_add(slice.len()) <= MAX_OBSERVED_LINE_BYTES {
                     line_buf.extend_from_slice(slice);
                 } else {
+                    if let Some(drop_cb) = on_oversized.as_deref_mut() {
+                        let prefix = if !line_buf.is_empty() {
+                            &line_buf[..line_buf.len().min(OVERSIZED_PREFIX_BYTES)]
+                        } else {
+                            &slice[..slice.len().min(OVERSIZED_PREFIX_BYTES)]
+                        };
+                        drop_cb(prefix);
+                    }
                     line_buf.clear();
                     *line_oversized = true;
                 }
@@ -1776,6 +1832,7 @@ mod tests {
             &mut out,
             &mut truncated,
             Some(&mut observer),
+            None,
         )
         .await
         .unwrap();

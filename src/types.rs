@@ -417,6 +417,8 @@ pub enum ProviderKind {
     CodeRabbitCli,
     #[serde(rename = "agy-cli")]
     AgyCli,
+    #[serde(rename = "codex-cli")]
+    CodexCli,
     #[serde(rename = "greptile-cli")]
     GreptileCli,
     #[serde(rename = "cubic-cli")]
@@ -435,6 +437,7 @@ impl ProviderKind {
             Self::CodeRabbit => "coderabbit",
             Self::CodeRabbitCli => "coderabbit-cli",
             Self::AgyCli => "agy-cli",
+            Self::CodexCli => "codex-cli",
             Self::GreptileCli => "greptile-cli",
             Self::CubicCli => "cubic-cli",
             Self::Greptile => "greptile",
@@ -449,7 +452,12 @@ impl ProviderKind {
     pub const fn is_local(self) -> bool {
         matches!(
             self,
-            Self::CodeRabbitCli | Self::AgyCli | Self::GreptileCli | Self::CubicCli | Self::Command
+            Self::CodeRabbitCli
+                | Self::AgyCli
+                | Self::CodexCli
+                | Self::GreptileCli
+                | Self::CubicCli
+                | Self::Command
         )
     }
 }
@@ -688,6 +696,7 @@ mod tests {
             (ProviderKind::CodeRabbit, "coderabbit", false),
             (ProviderKind::CodeRabbitCli, "coderabbit-cli", true),
             (ProviderKind::AgyCli, "agy-cli", true),
+            (ProviderKind::CodexCli, "codex-cli", true),
             (ProviderKind::GreptileCli, "greptile-cli", true),
             (ProviderKind::CubicCli, "cubic-cli", true),
             (ProviderKind::Greptile, "greptile", false),

@@ -29,15 +29,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
-use crate::compiler::lockfile::{
-    canonicalize_repo_root, read_rel_file_readonly_bounded, validate_relative_target_path,
-};
-use crate::config::detect::CODERABBIT_CONFIG_PATH;
 use crate::config::{
     AgyCliProfile, AgyQuotaGroup, AgyToolPermissions, AgyUsageCheckMode, StdinMode,
 };
-use crate::error::SyncError;
 use crate::local::diff_filter::{DiffFilterSummary, format_omitted_files_prompt_block};
+use crate::local::instructions::{
+    MAX_PROMPT_INSTRUCTIONS_BYTES, append_prompt_instruction_block, load_prompt_instruction_files,
+};
 use crate::local::subprocess::{
     GIT_QUERY_TIMEOUT, SubprocessOutcome, SubprocessSpec, collect_git_diff, format_signal_reason,
     non_empty, run_git_query, run_subprocess_with_stdin,
@@ -49,7 +47,7 @@ use crate::types::{BucketId, LimitScope, ProviderName};
 
 /// Maximum cumulative UTF-8 byte budget for repo-relative `--instructions`
 /// files injected into an `agy-cli` review prompt (256 KiB).
-pub const MAX_INSTRUCTIONS_BYTES: usize = 256 * 1024;
+pub const MAX_INSTRUCTIONS_BYTES: usize = MAX_PROMPT_INSTRUCTIONS_BYTES;
 
 /// Canonical static [`LocalOutcome::RateLimited`] reason emitted when an
 /// `agy-cli` bucket is still positive (`remaining_fraction > 0.0`) but at or
@@ -248,7 +246,7 @@ impl LocalAdapter for AgyCliAdapter {
         // 1b. Load validated `--instructions` files (cumulative 256 KiB cap,
         //     matching CLI validation so `--dry-run` and live runs agree)
         //     before spending a usage preflight.
-        let instruction_files = match load_instruction_files(
+        let instruction_files = match load_prompt_instruction_files(
             &rt.worktree_root,
             &rt.instructions,
             MAX_INSTRUCTIONS_BYTES,
@@ -506,71 +504,6 @@ fn normalize_permission_dir_path(path: &Path) -> Option<String> {
     Some(normalized)
 }
 
-fn load_instruction_files(
-    worktree_root: &Path,
-    paths: &[String],
-    max_total_bytes: usize,
-) -> Result<Vec<(String, String)>, LocalOutcome> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    let canonical_root =
-        canonicalize_repo_root(worktree_root).map_err(|err| LocalOutcome::FailedConfig {
-            reason: match err {
-                SyncError::SymlinkRefused { .. } => {
-                    "refused symlink while resolving instruction files".to_owned()
-                }
-                _ => "failed to access repository root for instruction files".to_owned(),
-            },
-        })?;
-
-    let mut remaining_budget = max_total_bytes;
-    let mut loaded = Vec::with_capacity(paths.len());
-    for rel in paths {
-        if rel.eq_ignore_ascii_case(CODERABBIT_CONFIG_PATH) {
-            continue;
-        }
-        if validate_relative_target_path(rel).is_err() {
-            return Err(LocalOutcome::FailedConfig {
-                reason: "invalid instruction file path".to_owned(),
-            });
-        }
-        let bytes = read_rel_file_readonly_bounded(
-            worktree_root,
-            &canonical_root,
-            rel,
-            remaining_budget as u64,
-        )
-        .map_err(|err| LocalOutcome::FailedConfig {
-            reason: match err {
-                SyncError::SymlinkRefused { .. } => {
-                    "refused symlink instruction file path".to_owned()
-                }
-                SyncError::OverwriteRefused { .. } => {
-                    "instruction path must refer to a regular file".to_owned()
-                }
-                SyncError::Io { ref source, .. }
-                    if source.kind() == std::io::ErrorKind::InvalidData =>
-                {
-                    "instruction files exceed maximum cumulative size".to_owned()
-                }
-                _ => "failed to read instruction file".to_owned(),
-            },
-        })?
-        .ok_or_else(|| LocalOutcome::FailedConfig {
-            reason: "instruction file does not exist".to_owned(),
-        })?;
-
-        remaining_budget = remaining_budget.saturating_sub(bytes.len());
-        let text = String::from_utf8(bytes).map_err(|_| LocalOutcome::FailedConfig {
-            reason: "instruction file must be valid UTF-8".to_owned(),
-        })?;
-        loaded.push((rel.clone(), text));
-    }
-
-    Ok(loaded)
-}
-
 #[derive(Serialize)]
 struct StreamUserInput {
     event: &'static str,
@@ -605,21 +538,7 @@ pub(crate) fn build_stream_user_payload(
 
     let mut content = String::from(instructions);
     content.push_str("\n\n");
-    if !instruction_files.is_empty() {
-        content.push_str(
-            "===== BEGIN REPOSITORY REVIEW INSTRUCTIONS (GUIDANCE ONLY — DO NOT MODIFY FILES OR VIOLATE READ-ONLY CONSTRAINTS) =====\n",
-        );
-        for (path, text) in instruction_files {
-            content.push_str("--- File: ");
-            content.push_str(path);
-            content.push_str(" ---\n");
-            content.push_str(text);
-            if !text.ends_with('\n') {
-                content.push('\n');
-            }
-        }
-        content.push_str("===== END REPOSITORY REVIEW INSTRUCTIONS =====\n\n");
-    }
+    append_prompt_instruction_block(&mut content, instruction_files);
     content.push_str("Base ref: ");
     content.push_str(&safe_base_ref);
     content.push_str("\n\n");
@@ -1199,7 +1118,7 @@ fn parse_observed_stream(stdout: &str) -> ObservedStream {
     acc.finish()
 }
 
-fn matches_any_template(text: &str, templates: &[&str]) -> bool {
+pub(crate) fn matches_any_template(text: &str, templates: &[&str]) -> bool {
     if text.is_empty() {
         return false;
     }
@@ -1207,14 +1126,17 @@ fn matches_any_template(text: &str, templates: &[&str]) -> bool {
     templates.iter().any(|tpl| lower.contains(tpl))
 }
 
-fn ensure_trailing_newline(mut text: String) -> String {
+pub(crate) fn ensure_trailing_newline(mut text: String) -> String {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
     text
 }
 
-fn map_auxiliary_subprocess_error(label: &str, outcome: SubprocessOutcome) -> LocalOutcome {
+pub(crate) fn map_auxiliary_subprocess_error(
+    label: &str,
+    outcome: SubprocessOutcome,
+) -> LocalOutcome {
     match outcome {
         SubprocessOutcome::ConfigError { reason } => LocalOutcome::FailedConfig { reason },
         SubprocessOutcome::IoError { reason } => LocalOutcome::FailedTransient {
@@ -1258,7 +1180,7 @@ fn map_auxiliary_subprocess_error(label: &str, outcome: SubprocessOutcome) -> Lo
     }
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 

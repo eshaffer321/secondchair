@@ -104,6 +104,12 @@ pub const DEFAULT_AGY_BINARY: &str = "agy";
 /// Default timeout in seconds for `agy-cli` profiles (10 minutes).
 pub const DEFAULT_AGY_TIMEOUT_SECONDS: u64 = 600;
 
+/// Default executable for `codex-cli` profiles.
+pub const DEFAULT_CODEX_BINARY: &str = "codex";
+
+/// Default timeout in seconds for `codex-cli` profiles (10 minutes).
+pub const DEFAULT_CODEX_TIMEOUT_SECONDS: u64 = 600;
+
 /// Maximum allowed basis points (`0.01%` units) for `min_remaining_fraction` (`99.99%`).
 pub const MAX_MIN_REMAINING_BPS: u16 = 9_999;
 
@@ -360,14 +366,15 @@ pub enum AgyToolPermissions {
 
 /// Trusted local executable profile tagged by `kind`.
 ///
-/// Only `coderabbit-cli`, `agy-cli`, `greptile-cli`, `cubic-cli`, and
-/// `command` are permitted here; remote PR provider kinds cannot be configured
-/// as local subprocess profiles. `Debug` output delegates to the redacted
-/// implementations on each variant.
+/// Only `coderabbit-cli`, `agy-cli`, `codex-cli`, `greptile-cli`, `cubic-cli`,
+/// and `command` are permitted here; remote PR provider kinds cannot be
+/// configured as local subprocess profiles. `Debug` output delegates to the
+/// redacted implementations on each variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalProfileConfig {
     CodeRabbitCli(CodeRabbitCliProfile),
     AgyCli(AgyCliProfile),
+    CodexCli(CodexCliProfile),
     GreptileCli(GreptileCliProfile),
     CubicCli(CubicCliProfile),
     Command(CommandProfile),
@@ -380,6 +387,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(_) => ProviderKind::CodeRabbitCli,
             Self::AgyCli(_) => ProviderKind::AgyCli,
+            Self::CodexCli(_) => ProviderKind::CodexCli,
             Self::GreptileCli(_) => ProviderKind::GreptileCli,
             Self::CubicCli(_) => ProviderKind::CubicCli,
             Self::Command(_) => ProviderKind::Command,
@@ -392,6 +400,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => &p.bucket,
             Self::AgyCli(p) => &p.bucket,
+            Self::CodexCli(p) => &p.bucket,
             Self::GreptileCli(p) => &p.bucket,
             Self::CubicCli(p) => &p.bucket,
             Self::Command(p) => &p.bucket,
@@ -404,6 +413,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.argv.first().map(String::as_str),
             Self::AgyCli(p) => Some(p.binary.as_str()),
+            Self::CodexCli(p) => Some(p.binary.as_str()),
             Self::GreptileCli(p) => p.argv.first().map(String::as_str),
             Self::CubicCli(p) => p.argv.first().map(String::as_str),
             Self::Command(p) => p.argv.first().map(String::as_str),
@@ -413,12 +423,12 @@ impl LocalProfileConfig {
     /// Returns the full configured `argv` slice for `coderabbit-cli`,
     /// `greptile-cli`, `cubic-cli`, and `command` profiles, or `None` for
     /// profiles that construct invocations from structured fields (such as
-    /// `agy-cli`).
+    /// `agy-cli` and `codex-cli`).
     #[must_use]
     pub fn argv(&self) -> Option<&[String]> {
         match self {
             Self::CodeRabbitCli(p) => Some(&p.argv),
-            Self::AgyCli(_) => None,
+            Self::AgyCli(_) | Self::CodexCli(_) => None,
             Self::GreptileCli(p) => Some(&p.argv),
             Self::CubicCli(p) => Some(&p.argv),
             Self::Command(p) => Some(&p.argv),
@@ -431,6 +441,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.hourly_cap,
             Self::AgyCli(p) => p.hourly_cap,
+            Self::CodexCli(p) => p.hourly_cap,
             Self::GreptileCli(p) => p.hourly_cap,
             Self::CubicCli(p) => p.hourly_cap,
             Self::Command(p) => p.hourly_cap,
@@ -443,6 +454,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.rolling_7d_cap,
             Self::AgyCli(p) => p.rolling_7d_cap,
+            Self::CodexCli(p) => p.rolling_7d_cap,
             Self::GreptileCli(p) => p.rolling_7d_cap,
             Self::CubicCli(p) => p.rolling_7d_cap,
             Self::Command(p) => p.rolling_7d_cap,
@@ -455,6 +467,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.monthly_cap,
             Self::AgyCli(p) => p.monthly_cap,
+            Self::CodexCli(p) => p.monthly_cap,
             Self::GreptileCli(p) => p.monthly_cap,
             Self::CubicCli(p) => p.monthly_cap,
             Self::Command(p) => p.monthly_cap,
@@ -467,6 +480,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.reset_day,
             Self::AgyCli(p) => p.reset_day,
+            Self::CodexCli(p) => p.reset_day,
             Self::GreptileCli(p) => p.reset_day,
             Self::CubicCli(p) => p.reset_day,
             Self::Command(p) => p.reset_day,
@@ -479,6 +493,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.credits_per_dispatch,
             Self::AgyCli(p) => p.credits_per_dispatch,
+            Self::CodexCli(p) => p.credits_per_dispatch,
             Self::GreptileCli(p) => p.credits_per_dispatch,
             Self::CubicCli(p) => p.credits_per_dispatch,
             Self::Command(p) => p.credits_per_dispatch,
@@ -491,6 +506,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.cooldown_minutes_fallback,
             Self::AgyCli(p) => p.cooldown_minutes_fallback,
+            Self::CodexCli(p) => p.cooldown_minutes_fallback,
             Self::GreptileCli(p) => p.cooldown_minutes_fallback,
             Self::CubicCli(p) => p.cooldown_minutes_fallback,
             Self::Command(p) => p.cooldown_minutes_fallback,
@@ -503,6 +519,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.timeout_seconds,
             Self::AgyCli(p) => p.timeout_seconds,
+            Self::CodexCli(p) => p.timeout_seconds,
             Self::GreptileCli(p) => p.timeout_seconds,
             Self::CubicCli(p) => p.timeout_seconds,
             Self::Command(p) => p.timeout_seconds,
@@ -515,6 +532,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.api_key_env.as_deref(),
             Self::AgyCli(p) => p.api_key_env.as_deref(),
+            Self::CodexCli(p) => p.api_key_env.as_deref(),
             Self::GreptileCli(p) => p.api_key_env.as_deref(),
             Self::CubicCli(p) => p.api_key_env.as_deref(),
             Self::Command(p) => p.api_key_env.as_deref(),
@@ -527,10 +545,55 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => &p.env_passthrough,
             Self::AgyCli(p) => &p.env_passthrough,
+            Self::CodexCli(p) => &p.env_passthrough,
             Self::GreptileCli(p) => &p.env_passthrough,
             Self::CubicCli(p) => &p.env_passthrough,
             Self::Command(p) => &p.env_passthrough,
         }
+    }
+}
+
+/// Configuration for a local `codex-cli` (OpenAI Codex CLI) profile.
+///
+/// [`fmt::Debug`] redacts `binary`, `prompt`, `api_key_env`, and
+/// `env_passthrough` so local paths, custom prompts, or accidentally pasted
+/// secrets are never formatted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CodexCliProfile {
+    pub bucket: BucketId,
+    pub binary: String,
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+    pub max_stdin_bytes: usize,
+    pub hourly_cap: Option<NonZeroU32>,
+    pub rolling_7d_cap: Option<NonZeroU32>,
+    pub monthly_cap: Option<NonZeroU32>,
+    pub reset_day: ResetDay,
+    pub credits_per_dispatch: NonZeroU32,
+    pub cooldown_minutes_fallback: u64,
+    pub timeout_seconds: u64,
+    pub api_key_env: Option<String>,
+    pub env_passthrough: Vec<String>,
+}
+
+impl fmt::Debug for CodexCliProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexCliProfile")
+            .field("bucket", &self.bucket)
+            .field("binary", &Redacted)
+            .field("model", &self.model)
+            .field("prompt", &self.prompt.as_ref().map(|_| Redacted))
+            .field("max_stdin_bytes", &self.max_stdin_bytes)
+            .field("hourly_cap", &self.hourly_cap)
+            .field("rolling_7d_cap", &self.rolling_7d_cap)
+            .field("monthly_cap", &self.monthly_cap)
+            .field("reset_day", &self.reset_day)
+            .field("credits_per_dispatch", &self.credits_per_dispatch)
+            .field("cooldown_minutes_fallback", &self.cooldown_minutes_fallback)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("api_key_env", &self.api_key_env.as_ref().map(|_| Redacted))
+            .field("env_passthrough", &RedactedList(self.env_passthrough.len()))
+            .finish()
     }
 }
 
@@ -1964,12 +2027,46 @@ enum RawLocalProfileConfig {
     CodeRabbitCli(RawCodeRabbitCliProfile),
     #[serde(rename = "agy-cli")]
     AgyCli(RawAgyCliProfile),
+    #[serde(rename = "codex-cli")]
+    CodexCli(RawCodexCliProfile),
     #[serde(rename = "greptile-cli")]
     GreptileCli(RawGreptileCliProfile),
     #[serde(rename = "cubic-cli")]
     CubicCli(RawCubicCliProfile),
     #[serde(rename = "command")]
     Command(RawCommandProfile),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCodexCliProfile {
+    bucket: BucketId,
+    #[serde(default = "default_codex_binary")]
+    binary: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default = "default_max_stdin_bytes")]
+    max_stdin_bytes: usize,
+    #[serde(default)]
+    hourly_cap: Option<u32>,
+    #[serde(default)]
+    rolling_7d_cap: Option<u32>,
+    #[serde(default)]
+    monthly_cap: Option<u32>,
+    #[serde(default)]
+    reset_day: ResetDay,
+    #[serde(default = "default_raw_credits_per_dispatch")]
+    credits_per_dispatch: u32,
+    #[serde(default = "default_cooldown_minutes_fallback")]
+    cooldown_minutes_fallback: u64,
+    #[serde(default = "default_codex_timeout_seconds")]
+    timeout_seconds: u64,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    env_passthrough: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -2675,6 +2772,26 @@ impl LocalProfileConfig {
                     env_passthrough: p.env_passthrough,
                 }))
             }
+            RawLocalProfileConfig::CodexCli(p) => Ok(Self::CodexCli(CodexCliProfile {
+                bucket: p.bucket,
+                binary: p.binary,
+                model: p.model,
+                prompt: p.prompt,
+                max_stdin_bytes: p.max_stdin_bytes,
+                hourly_cap: opt_non_zero_cap(id, "hourly_cap", p.hourly_cap)?,
+                rolling_7d_cap: opt_non_zero_cap(id, "rolling_7d_cap", p.rolling_7d_cap)?,
+                monthly_cap: opt_non_zero_cap(id, "monthly_cap", p.monthly_cap)?,
+                reset_day: p.reset_day,
+                credits_per_dispatch: non_zero_cap(
+                    id,
+                    "credits_per_dispatch",
+                    p.credits_per_dispatch,
+                )?,
+                cooldown_minutes_fallback: p.cooldown_minutes_fallback,
+                timeout_seconds: p.timeout_seconds,
+                api_key_env: p.api_key_env,
+                env_passthrough: p.env_passthrough,
+            })),
             RawLocalProfileConfig::GreptileCli(p) => Ok(Self::GreptileCli(GreptileCliProfile {
                 bucket: p.bucket,
                 argv: p.argv,
@@ -3185,6 +3302,14 @@ const fn default_agy_timeout_seconds() -> u64 {
     DEFAULT_AGY_TIMEOUT_SECONDS
 }
 
+fn default_codex_binary() -> String {
+    DEFAULT_CODEX_BINARY.to_owned()
+}
+
+const fn default_codex_timeout_seconds() -> u64 {
+    DEFAULT_CODEX_TIMEOUT_SECONDS
+}
+
 fn parse_min_remaining_bps(id: &ProviderName, value: f64) -> Result<u16, ValidationError> {
     if !value.is_finite() || !(0.0..1.0).contains(&value) {
         return Err(ValidationError::InvalidMinRemainingFraction {
@@ -3437,6 +3562,7 @@ argv = [
             }
             LocalProfileConfig::CodeRabbitCli(_)
             | LocalProfileConfig::AgyCli(_)
+            | LocalProfileConfig::CodexCli(_)
             | LocalProfileConfig::GreptileCli(_)
             | LocalProfileConfig::CubicCli(_) => {
                 panic!("expected command profile")
@@ -3596,6 +3722,7 @@ unknown_field = true
             }
             LocalProfileConfig::CodeRabbitCli(_)
             | LocalProfileConfig::AgyCli(_)
+            | LocalProfileConfig::CodexCli(_)
             | LocalProfileConfig::GreptileCli(_)
             | LocalProfileConfig::CubicCli(_) => {
                 panic!("expected command profile")
