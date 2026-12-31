@@ -36,7 +36,7 @@ Use `secondchair` with `--json` for structured output (logs stay on `stderr`; st
   ```bash
   secondchair sync --check --json
   ```
-  Reports clean or already-absent obsolete `.secondchair/sync.lock` entries in `data.obsolete_kept` (with warnings); add `--fail-on-obsolete` to exit `4` when obsolete entries remain. Preview changes with `secondchair sync --dry-run --json`. Apply with `secondchair sync --json` only when requested or when `.secondchair.toml` was updated in-task.
+  Reports clean or already-absent obsolete `.secondchair/sync.lock` entries in `data.obsolete_kept` (with warnings); add `--fail-on-obsolete` to exit `4` when obsolete entries remain. Preview changes with `secondchair sync --dry-run --json`. Apply with `secondchair sync --json` only when requested or when `.secondchair.toml` was updated in-task. With `sync.coderabbit_schema_version = 3`, `sync` also compiles `.coderabbit/instructions/{_global,<rule-id>}.md` (and `--prune` removes stale files after digest verification).
 
 ## Exit Codes
 

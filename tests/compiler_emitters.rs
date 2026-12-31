@@ -509,7 +509,17 @@ kind = "coderabbit"
         &["no-drops".to_owned()],
     )
     .unwrap();
-    let cr = &emitted.contents;
+    assert_eq!(emitted.targets.len(), 3);
+    let cr = &emitted.targets[0].contents;
+    assert_eq!(emitted.targets[0].relative_path, ".coderabbit.yaml");
+    assert_eq!(
+        emitted.targets[1].relative_path,
+        ".coderabbit/instructions/_global.md"
+    );
+    assert_eq!(
+        emitted.targets[2].relative_path,
+        ".coderabbit/instructions/no-drops.md"
+    );
     assert!(cr.starts_with(CODERABBIT_V3_HEADER));
     assert!(cr.contains("version: 3\n"));
     assert!(cr.contains("language: en-US\n"));
@@ -541,13 +551,113 @@ kind = "coderabbit"
         emitted
             .warnings
             .iter()
-            .any(|w| w.contains("review.instructions"))
+            .any(|w| w.contains("filePatterns") && w.contains("replaces"))
     );
+    assert_lf_single_trailing_newline("v3 _global.md", &emitted.targets[1].contents);
+    assert_eq!(
+        emitted.targets[1].contents,
+        fs::read_to_string(golden_dir().join("coderabbit_v3_global.md")).unwrap()
+    );
+    assert_lf_single_trailing_newline("v3 no-drops.md", &emitted.targets[2].contents);
+    assert_eq!(
+        emitted.targets[2].contents,
+        fs::read_to_string(golden_dir().join("coderabbit_v3_rule.md")).unwrap()
+    );
+
+    // Golden v3 output without override (compares YAML + both Markdown files).
+    let golden_cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+
+[review]
+language = "en-US"
+verbosity = "concise"
+ignore = ["dist/**", "generated/**"]
+instructions = "Focus on concurrency hazards."
+
+[[review.rules]]
+id = "no-drops"
+name = "No drops"
+paths = ["**/*.sql"]
+instruction = "Flag DROP TABLE."
+severity = "high"
+
+[triggers.vendor_native]
+auto_review = false
+incremental = true
+drafts = true
+
+[sync]
+coderabbit_schema_version = 3
+
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#,
+    )
+    .unwrap();
+    let golden_plan = plan_sync(dir.path(), &golden_cfg, &[]).unwrap();
+    assert_eq!(golden_plan.targets.len(), 3);
+    assert_eq!(golden_plan.targets[0].relative_path, ".coderabbit.yaml");
+    assert_eq!(
+        golden_plan.targets[0].contents,
+        fs::read_to_string(golden_dir().join("coderabbit_v3.yaml")).unwrap()
+    );
+    assert_eq!(
+        golden_plan.targets[1].contents,
+        fs::read_to_string(golden_dir().join("coderabbit_v3_global.md")).unwrap()
+    );
+    assert_eq!(
+        golden_plan.targets[2].contents,
+        fs::read_to_string(golden_dir().join("coderabbit_v3_rule.md")).unwrap()
+    );
+
+    // `detect_native_auto_review_for_config` must return 0 CodeRabbit findings
+    // on emitted v3 `.coderabbit.yaml` with `{ applyTo, files }`, `*`-globs, and `{a,b}`.
+    let detect_dir = tempdir().unwrap();
+    let brace_cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+
+[triggers.vendor_native]
+auto_review = false
+
+[[review.rules]]
+id = "ts-rule"
+name = "TS rule"
+paths = ["**/*.ts", "*.tsx"]
+instruction = "Check strict nulls."
+severity = "medium"
+
+[overrides.coderabbit.reviews.behavior]
+path_filters = ["!src/**/*.{snap,gen.ts}"]
+
+[sync]
+coderabbit_schema_version = 3
+
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#,
+    )
+    .unwrap();
+    let brace_plan = plan_sync(detect_dir.path(), &brace_cfg, &[]).unwrap();
+    apply_sync(
+        detect_dir.path(),
+        &brace_plan,
+        &brace_cfg.sync,
+        SyncApplyOptions::default(),
+        &FixedClock(1_700_000_000),
+    )
+    .unwrap();
+    let findings = detect_native_auto_review_for_config(detect_dir.path(), Some(&brace_cfg));
+    let cr_findings: Vec<_> = findings
+        .iter()
+        .filter(|f| f.provider == ProviderKind::CodeRabbit)
+        .collect();
     assert!(
-        emitted
-            .warnings
-            .iter()
-            .any(|w| w.contains("review rule `no-drops`"))
+        cr_findings.is_empty(),
+        "expected 0 CodeRabbit detector findings on emitted v3 YAML, got: {cr_findings:?}"
     );
 
     // Post-merge v3 `fun.tone_instructions` length > 250 fails without leaking text.
@@ -565,6 +675,267 @@ kind = "coderabbit"
         })
     ));
     assert!(!err.to_string().contains(&too_long));
+}
+
+#[test]
+fn coderabbit_v3_global_collision_warnings_overrides_and_cli_edge_cases() {
+    let dir = tempdir().unwrap();
+
+    // 1. `"global"` rule ID coexists cleanly with `review.instructions` (`_global.md` vs `global.md`).
+    let collision_cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+
+[review]
+instructions = "Global instruction body."
+
+[[review.rules]]
+id = "global"
+name = "Global rule"
+paths = ["**/*.{ts,tsx}", "   "]
+exclude = ["dist/**"]
+instruction = "   "
+severity = "low"
+
+[[review.rules]]
+id = "repo-wide"
+name = "Repo wide"
+instruction = "Applies everywhere."
+severity = "medium"
+
+[sync]
+coderabbit_schema_version = 3
+
+[overrides.coderabbit.reviews]
+tone_instructions = "legacy tone"
+
+[overrides.coderabbit.reviews.behavior.code_guidelines]
+enabled = false
+
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#,
+    )
+    .unwrap();
+    let plan = plan_sync(dir.path(), &collision_cfg, &[]).unwrap();
+    let paths: Vec<&str> = plan
+        .targets
+        .iter()
+        .map(|t| t.relative_path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            ".coderabbit.yaml",
+            ".coderabbit/instructions/_global.md",
+            ".coderabbit/instructions/global.md",
+            ".coderabbit/instructions/repo-wide.md",
+        ]
+    );
+    let cr_yaml = &plan.targets[0].contents;
+    // Empty `paths` emits plain string `files` entry; comma-containing glob is joined as-is.
+    assert!(cr_yaml.contains("- .coderabbit/instructions/_global.md\n"));
+    assert!(cr_yaml.contains("- .coderabbit/instructions/repo-wide.md\n"));
+    assert!(cr_yaml.contains("applyTo: \"**/*.{ts,tsx}\"\n"));
+    assert!(cr_yaml.contains("files: .coderabbit/instructions/global.md\n"));
+    for expected_substr in [
+        "exclude",
+        "empty `instruction`",
+        "blank entry at `paths[1]`",
+        "contains `,`",
+        "reviews.tone_instructions",
+        "enabled = false",
+    ] {
+        assert!(
+            plan.warnings.iter().any(|w| w.contains(expected_substr)),
+            "missing warning containing {expected_substr:?}; warnings = {:?}",
+            plan.warnings
+        );
+    }
+
+    // 2. Empty `review.instructions` + empty `review.rules` omits `code_guidelines`.
+    let empty_cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+[sync]
+coderabbit_schema_version = 3
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#,
+    )
+    .unwrap();
+    let empty_plan = plan_sync(dir.path(), &empty_cfg, &[]).unwrap();
+    assert_eq!(empty_plan.targets.len(), 1);
+    assert!(!empty_plan.targets[0].contents.contains("code_guidelines"));
+
+    // 3. `init --config .coderabbit/instructions/_global.md` exits 2 (`ConfigConflictsWithSyncTarget`),
+    //    and symlinked `.coderabbit/instructions` dir fails closed with exit 3 in `init`/`sync`/`sync --dry-run`
+    //    and `fail` in `doctor`.
+    let exe = env!("CARGO_BIN_EXE_secondchair");
+    let conflict_repo = tempdir().unwrap();
+    fs::create_dir_all(conflict_repo.path().join(".coderabbit/instructions")).unwrap();
+    let conflict_cfg = conflict_repo
+        .path()
+        .join(".coderabbit/instructions/_global.md");
+    fs::write(
+        &conflict_cfg,
+        "schema_version = 1\n[review]\ninstructions = \"hi\"\n[sync]\ncoderabbit_schema_version = 3\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    )
+    .unwrap();
+    let init_conflict = std::process::Command::new(exe)
+        .current_dir(conflict_repo.path())
+        .args([
+            "init",
+            "--config",
+            ".coderabbit/instructions/_global.md",
+            "--no-workflow",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        init_conflict.status.code(),
+        Some(i32::from(exit_code::USAGE_OR_VALIDATION)),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&init_conflict.stdout),
+        String::from_utf8_lossy(&init_conflict.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_repo = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::create_dir_all(sym_repo.path().join(".coderabbit")).unwrap();
+        symlink(
+            outside.path(),
+            sym_repo.path().join(".coderabbit/instructions"),
+        )
+        .unwrap();
+        fs::write(
+            sym_repo.path().join(".secondchair.toml"),
+            "schema_version = 1\n[review]\ninstructions = \"hi\"\n[sync]\ncoderabbit_schema_version = 3\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["sync", "--dry-run", "--json"],
+            vec!["sync", "--json"],
+            vec!["init", "--no-workflow", "--json"],
+        ] {
+            let out = std::process::Command::new(exe)
+                .current_dir(sym_repo.path())
+                .args(&args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(i32::from(exit_code::OVERWRITE_OR_SYMLINK)),
+                "args={args:?} stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !sym_repo.path().join(".coderabbit.yaml").exists(),
+                "must fail before writing .coderabbit.yaml for {args:?}"
+            );
+            assert!(
+                fs::read_dir(outside.path()).unwrap().next().is_none(),
+                "must not write through symlinked dir for {args:?}"
+            );
+        }
+        let doc_out = std::process::Command::new(exe)
+            .current_dir(sym_repo.path())
+            .args(["doctor", "--skip-versions", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(doc_out.status.code(), Some(1));
+        let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+        let sync_check = doc_json["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "repo.sync")
+            .unwrap();
+        assert_eq!(sync_check["status"], "fail");
+    }
+
+    // 4. End-to-end CLI lifecycle: sync v3 -> downgrade v2 -> check --fail-on-obsolete (4) -> prune.
+    let life_repo = tempdir().unwrap();
+    fs::write(
+        life_repo.path().join(".secondchair.toml"),
+        "schema_version = 1\n[review]\ninstructions = \"Global body.\"\n[[review.rules]]\nid = \"r1\"\nname = \"R1\"\npaths = [\"src/**\"]\ninstruction = \"Check.\"\nseverity = \"low\"\n[sync]\ncoderabbit_schema_version = 3\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    )
+    .unwrap();
+    let s1 = std::process::Command::new(exe)
+        .current_dir(life_repo.path())
+        .args(["sync", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        s1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&s1.stdout)
+    );
+    assert!(
+        life_repo
+            .path()
+            .join(".coderabbit/instructions/_global.md")
+            .is_file()
+    );
+    assert!(
+        life_repo
+            .path()
+            .join(".coderabbit/instructions/r1.md")
+            .is_file()
+    );
+
+    // Clear instructions/rules while keeping v3 YAML identical? Actually downgrade to v2 & sync --force,
+    // check --fail-on-obsolete exits 4, then sync --prune removes stale .md while keeping dir.
+    fs::write(
+        life_repo.path().join(".secondchair.toml"),
+        "schema_version = 1\n[sync]\ncoderabbit_schema_version = 2\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    )
+    .unwrap();
+    let s2 = std::process::Command::new(exe)
+        .current_dir(life_repo.path())
+        .args(["sync", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        s2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&s2.stdout)
+    );
+    let chk = std::process::Command::new(exe)
+        .current_dir(life_repo.path())
+        .args(["sync", "--check", "--fail-on-obsolete", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(chk.status.code(), Some(i32::from(exit_code::SYNC_DRIFT)));
+    let pruned = std::process::Command::new(exe)
+        .current_dir(life_repo.path())
+        .args(["sync", "--prune", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        pruned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pruned.stdout)
+    );
+    assert!(
+        !life_repo
+            .path()
+            .join(".coderabbit/instructions/_global.md")
+            .exists()
+    );
+    assert!(
+        !life_repo
+            .path()
+            .join(".coderabbit/instructions/r1.md")
+            .exists()
+    );
+    assert!(life_repo.path().join(".coderabbit/instructions").is_dir());
 }
 
 #[test]

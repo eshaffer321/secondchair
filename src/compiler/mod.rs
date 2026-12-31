@@ -405,11 +405,7 @@ pub fn plan_sync(
     for kind in kinds {
         let emitted = emitters::emit_vendor(kind, repo_root, repo_cfg, &rule_ids)?;
         warnings.extend(emitted.warnings);
-        targets.push(PlannedTarget {
-            vendor: kind,
-            relative_path: kind.relative_path().to_owned(),
-            contents: emitted.contents,
-        });
+        targets.extend(emitted.targets);
     }
     targets.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(SyncPlan {

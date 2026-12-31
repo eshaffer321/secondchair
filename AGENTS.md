@@ -140,6 +140,9 @@ tests/
   golden/
     REVIEW.md                               # (3.2) Golden compiled Claude review instructions
     coderabbit.yaml                         # (3.2) Golden compiled CodeRabbit v2 config
+    coderabbit_v3.yaml                      # (#48) Golden compiled CodeRabbit v3 config
+    coderabbit_v3_global.md                 # (#48) Golden compiled CodeRabbit v3 global instructions
+    coderabbit_v3_rule.md                   # (#48) Golden compiled CodeRabbit v3 rule instructions
     cubic.yaml                              # (3.2) Golden compiled cubic config
     greptile.config.json                    # (3.2) Golden compiled Greptile config
     secondchair.toml                        # (3.2) Canonical fixture input for golden compiler tests
