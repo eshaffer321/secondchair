@@ -60,6 +60,7 @@ Run in any git checkout (no `.secondchair.toml` or GitHub token required):
 
 ```bash
 secondchair run --dry-run                   # preview readiness; no subprocess or state write
+secondchair run --explain                   # simulate full failover chain read-only (implies --dry-run)
 secondchair run --base main                 # review diff (default --base: origin/HEAD, main, master)
 secondchair status                          # inspect local quota buckets and cooldowns
 secondchair doctor                          # read-only local + repo health check (add --repo for GitHub checks)
@@ -202,7 +203,7 @@ Global: `--config <PATH>` · `--user-config <PATH>` · `--state-file <PATH>` · 
 
 | Command | Flags |
 | :--- | :--- |
-| `run` | `[--base <BRANCH>] [--dry-run] [--fresh] [--instructions <PATH>...] [--profile <ID>...] [--exclude <ID>...] [--include-stderr] [--raw-stdout]` |
+| `run` | `[--base <BRANCH>] [--dry-run] [--explain] [--fresh] [--instructions <PATH>...] [--profile <ID>...] [--exclude <ID>...] [--include-stderr] [--raw-stdout]` |
 | `status` | `[--repo <OWNER/REPO> [--step-summary]]` |
 | `reset` | `[--bucket <ID>] [--clear-reservations] [--repo <OWNER/REPO>] [--provider <NAME>] [--clear-pending] [--step-summary]` |
 | `dispatch` | `--repo <OWNER/REPO> --pr <NUMBER> [--event-action <ACTION>] [--dry-run] [--fail-on-exhausted] [--step-summary]` |

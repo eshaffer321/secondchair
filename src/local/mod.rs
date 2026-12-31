@@ -11,6 +11,7 @@ pub mod coderabbit_cli;
 pub mod command;
 pub mod cubic_cli;
 pub mod diff_filter;
+pub mod explain;
 pub mod greptile_cli;
 pub mod instructions;
 pub mod state;

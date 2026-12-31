@@ -5738,3 +5738,837 @@ fn run_profile_filters_apply_before_runtime_conflicts_fresh_and_coderabbit_yaml(
             .contains("--instructions")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn run_explain_zero_side_effects_zero_agy_execution_and_dry_run_unchanged() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    let fake_bin = dir.path().join("fake-bin");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+    init_git_repo(&repo, "main");
+
+    let agy_sentinel = dir.path().join("agy-was-executed");
+    let fake_agy = write_script(
+        &fake_bin,
+        "agy",
+        &format!("printf 'RAN' > {}\nexit 99\n", sh_quote(&agy_sentinel)),
+    );
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            r#"
+schema_version = 1
+default_order = ["agy-req", "agy-off"]
+
+[profiles.agy-req]
+kind = "agy-cli"
+bucket = "agy-3p"
+binary = {agy}
+model = "claude-sonnet-5-5-high"
+usage_check = "required"
+
+[profiles.agy-off]
+kind = "agy-cli"
+bucket = "agy-gem"
+binary = {agy}
+model = "gemini-3-pro"
+usage_check = "off"
+"#,
+            agy = toml_path(&fake_agy),
+        ),
+    )
+    .unwrap();
+
+    let missing_dir = dir.path().join("nonexistent-state-dir");
+    let state_file = missing_dir.join("local-state.json");
+    let lock_file = missing_dir.join("local-state.json.lock");
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // Run both `--explain` and `--explain --dry-run` with a bogus `--base` ref (proving
+    // neither `git diff` nor `agy --no-server usage --json` is invoked and no dirs/files are created).
+    for extra in [vec!["--explain"], vec!["--explain", "--dry-run"]] {
+        let out = bin()
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("PATH", &path_env)
+            .args([
+                "--json",
+                "--user-config",
+                user_cfg.to_str().unwrap(),
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "run",
+                "--base",
+                "nonexistent-branch-for-explain",
+            ])
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert_eq!(
+            exit_status_code(&out),
+            0,
+            "extra={extra:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!missing_dir.exists(), "must not create state dir");
+        assert!(!state_file.exists(), "must not create local-state.json");
+        assert!(!lock_file.exists(), "must not create lockfile");
+        assert!(!agy_sentinel.exists(), "must not execute agy binary");
+
+        let env = parse_envelope(&out);
+        assert_eq!(env["schema_version"], 1);
+        assert_eq!(env["command"], "run");
+        assert_eq!(env["ok"], true);
+        assert!(env["error"].is_null());
+        assert_eq!(env["data"]["action"], "explain");
+        assert_eq!(env["data"]["state_exists"], false);
+        assert_eq!(env["data"]["selected"], "agy-req");
+
+        let profiles = env["data"]["profiles"].as_array().unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0]["profile"], "agy-req");
+        assert_eq!(profiles[0]["kind"], "agy-cli");
+        assert_eq!(profiles[0]["ready"], true);
+        assert_eq!(profiles[0]["usage_check_mode"], "required");
+        assert_eq!(profiles[0]["usage_check_skipped"], true);
+
+        assert_eq!(profiles[1]["profile"], "agy-off");
+        assert_eq!(profiles[1]["kind"], "agy-cli");
+        assert_eq!(profiles[1]["ready"], true);
+        assert_eq!(profiles[1]["usage_check_mode"], "off");
+        assert_eq!(profiles[1]["usage_check_skipped"], false);
+    }
+
+    // Plain `--dry-run` (without `--explain`) remains untouched (`schema_version = 1`).
+    let dry_out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--dry-run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&dry_out), 0);
+    let dry_env = parse_envelope(&dry_out);
+    assert_eq!(dry_env["schema_version"], 1);
+    assert_eq!(dry_env["data"]["action"], "dry_run_selected");
+    assert_eq!(dry_env["data"]["profile"], "agy-req");
+    assert!(!agy_sentinel.exists());
+    assert!(!missing_dir.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn run_explain_full_chain_simulation_exit_codes_and_subtle_edge_cases() {
+    use chrono::{Datelike, Duration, SecondsFormat, Utc};
+
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_git_repo(&repo, "main");
+
+    let now = Utc::now();
+    // Pick a `reset_day` at least 13 days away from `now` so `month_end` is
+    // strictly beyond `cd_until` (+15m) and cannot roll over mid-test on any
+    // calendar date (including Feb 28/29 and UTC month-end midnight).
+    let reset_day: u8 = if now.day() <= 14 { 28 } else { 14 };
+    let (month_start, month_end) = secondchair::quota::monthly_window_bounds(
+        now,
+        secondchair::types::ResetDay::new(reset_day).unwrap(),
+    )
+    .unwrap();
+
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            r#"
+schema_version = 1
+default_order = ["ready", "cooldown", "hourly", "monthly", "shared-cheap", "shared-expensive", "shared-impossible", "masked"]
+
+[profiles.ready]
+kind = "command"
+bucket = "b-ready"
+hourly_cap = 3
+rolling_7d_cap = 10
+monthly_cap = 20
+reset_day = {reset_day}
+argv = ["echo", "ready"]
+
+[profiles.cooldown]
+kind = "command"
+bucket = "b-cooldown"
+hourly_cap = 3
+argv = ["echo", "cooldown"]
+
+[profiles.hourly]
+kind = "command"
+bucket = "b-hourly"
+hourly_cap = 2
+rolling_7d_cap = 10
+argv = ["echo", "hourly"]
+
+[profiles.monthly]
+kind = "command"
+bucket = "b-monthly"
+monthly_cap = 5
+reset_day = {reset_day}
+argv = ["echo", "monthly"]
+
+[profiles.shared-cheap]
+kind = "command"
+bucket = "b-shared"
+monthly_cap = 5
+reset_day = {reset_day}
+credits_per_dispatch = 1
+argv = ["echo", "cheap"]
+
+[profiles.shared-expensive]
+kind = "command"
+bucket = "b-shared"
+monthly_cap = 5
+reset_day = {reset_day}
+credits_per_dispatch = 3
+argv = ["echo", "expensive"]
+
+[profiles.shared-impossible]
+kind = "command"
+bucket = "b-shared"
+monthly_cap = 5
+reset_day = {reset_day}
+credits_per_dispatch = 6
+argv = ["echo", "impossible"]
+
+[profiles.masked]
+kind = "command"
+bucket = "b-masked"
+monthly_cap = 5
+reset_day = {reset_day}
+argv = ["echo", "masked"]
+"#
+        ),
+    )
+    .unwrap();
+
+    let cd_until = now + Duration::minutes(15);
+    let short_cd = now + Duration::minutes(5);
+    let ts_recent_1 = now - Duration::minutes(10);
+    let ts_recent_2 = now - Duration::minutes(5);
+    let ts_old_3d = now - Duration::days(3);
+    let fmt = |ts: chrono::DateTime<Utc>| ts.to_rfc3339_opts(SecondsFormat::Secs, true);
+
+    let state_file = dir.path().join("local-state.json");
+    let state_json = serde_json::json!({
+        "schema_version": 1,
+        "updated_at": fmt(now),
+        "buckets": {
+            "b-ready": {
+                "dispatch_timestamps": [fmt(ts_recent_1), fmt(ts_old_3d)],
+                "monthly_window_start": fmt(month_start),
+                "monthly_count": 2
+            },
+            "b-cooldown": {
+                "cooldown_until": fmt(cd_until),
+                "cooldown_kind": "rate_limit",
+                "cooldown_reason": "rate_limited",
+                "dispatch_timestamps": [fmt(ts_recent_1)]
+            },
+            "b-hourly": {
+                "dispatch_timestamps": [fmt(ts_recent_1), fmt(ts_recent_2), fmt(ts_old_3d)]
+            },
+            "b-monthly": {
+                "monthly_window_start": fmt(month_start),
+                "monthly_count": 5
+            },
+            "b-shared": {
+                "monthly_window_start": fmt(month_start),
+                "monthly_count": 3
+            },
+            "b-masked": {
+                "cooldown_until": fmt(short_cd),
+                "cooldown_kind": "rate_limit",
+                "cooldown_reason": "rate_limited",
+                "monthly_window_start": fmt(month_start),
+                "monthly_count": 5
+            }
+        },
+        "active_reservations": {}
+    });
+    fs::write(&state_file, serde_json::to_vec(&state_json).unwrap()).unwrap();
+
+    let run_explain = |extra: &[&str]| -> std::process::Output {
+        bin()
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .args([
+                "--json",
+                "--user-config",
+                user_cfg.to_str().unwrap(),
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "run",
+                "--explain",
+                "--base",
+                "main",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Chain `[ready, cooldown, hourly]` -> all 3 emitted, `selected == "ready"`, exit 0.
+    let out = run_explain(&[
+        "--profile",
+        "ready",
+        "--profile",
+        "cooldown",
+        "--profile",
+        "hourly",
+    ]);
+    assert_eq!(exit_status_code(&out), 0);
+    let env = parse_envelope(&out);
+    assert_eq!(env["ok"], true);
+    assert!(env["error"].is_null());
+    assert_eq!(env["data"]["selected"], "ready");
+    let profs = env["data"]["profiles"].as_array().unwrap();
+    assert_eq!(profs.len(), 3);
+
+    assert_eq!(profs[0]["profile"], "ready");
+    assert_eq!(profs[0]["ready"], true);
+    assert!(profs[0].get("skip_reason").is_none());
+    assert_eq!(profs[0]["hourly_used"], 1);
+    assert_eq!(profs[0]["hourly_cap"], 3);
+    assert_eq!(profs[0]["rolling_7d_used"], 2);
+    assert_eq!(profs[0]["rolling_7d_cap"], 10);
+    assert_eq!(profs[0]["monthly_used"], 2);
+    assert_eq!(profs[0]["monthly_cap"], 20);
+    assert!(profs[0].get("next_slot_at").is_none());
+
+    assert_eq!(profs[1]["profile"], "cooldown");
+    assert_eq!(profs[1]["ready"], false);
+    assert_eq!(profs[1]["skip_reason"]["skip_reason"], "cooldown");
+    assert_eq!(profs[1]["next_slot_at"], fmt(cd_until));
+    assert!(profs[1]["next_slot_in_seconds"].as_u64().unwrap() > 0);
+
+    assert_eq!(profs[2]["profile"], "hourly");
+    assert_eq!(profs[2]["ready"], false);
+    assert_eq!(
+        profs[2]["skip_reason"]["skip_reason"],
+        "hourly_cap_exceeded"
+    );
+    assert_eq!(profs[2]["hourly_used"], 2);
+    assert_eq!(profs[2]["hourly_cap"], 2);
+    assert_eq!(profs[2]["rolling_7d_used"], 3);
+    assert_eq!(
+        profs[2]["next_slot_at"],
+        fmt(ts_recent_1 + Duration::hours(1))
+    );
+
+    // 2. Chain `[cooldown, monthly]` -> both emitted, `selected == null`, exit 6, `all_exhausted`.
+    let out_exh = run_explain(&["--profile", "cooldown", "--profile", "monthly"]);
+    assert_eq!(
+        exit_status_code(&out_exh),
+        i32::from(exit_code::ALL_EXHAUSTED)
+    );
+    let env_exh = parse_envelope(&out_exh);
+    assert_eq!(env_exh["ok"], false);
+    assert!(env_exh["data"]["selected"].is_null());
+    assert_eq!(env_exh["data"]["profiles"].as_array().unwrap().len(), 2);
+    assert_eq!(env_exh["error"]["code"], "all_exhausted");
+    assert_eq!(env_exh["error"]["exit_code"], 6);
+    assert_eq!(env_exh["error"]["retryable"], true);
+    assert_eq!(env_exh["error"]["retry_at"], fmt(cd_until));
+
+    // 3. Shared bucket with differing `credits_per_dispatch` + indefinite block without deduction.
+    let out_shared = run_explain(&[
+        "--profile",
+        "shared-cheap",
+        "--profile",
+        "shared-expensive",
+        "--profile",
+        "shared-impossible",
+    ]);
+    assert_eq!(exit_status_code(&out_shared), 0);
+    let env_shared = parse_envelope(&out_shared);
+    assert_eq!(env_shared["data"]["selected"], "shared-cheap");
+    let shared_profs = env_shared["data"]["profiles"].as_array().unwrap();
+    assert_eq!(shared_profs[0]["ready"], true);
+    assert_eq!(shared_profs[0]["credits_per_dispatch"], 1);
+    assert_eq!(shared_profs[0]["monthly_used"], 3);
+
+    assert_eq!(shared_profs[1]["ready"], false);
+    assert_eq!(shared_profs[1]["credits_per_dispatch"], 3);
+    assert_eq!(shared_profs[1]["monthly_used"], 3);
+    assert_eq!(
+        shared_profs[1]["skip_reason"]["skip_reason"],
+        "monthly_cap_exceeded"
+    );
+    assert_eq!(shared_profs[1]["next_slot_at"], fmt(month_end));
+    assert!(
+        shared_profs[1]
+            .get("next_slot_blocked_indefinitely")
+            .is_none()
+    );
+
+    assert_eq!(shared_profs[2]["ready"], false);
+    assert_eq!(shared_profs[2]["credits_per_dispatch"], 6);
+    assert_eq!(shared_profs[2]["monthly_used"], 3);
+    assert_eq!(shared_profs[2]["next_slot_blocked_indefinitely"], true);
+    assert!(shared_profs[2].get("next_slot_at").is_none());
+
+    // Indefinitely blocked profile alone -> exit 6, `retryable == false`, no `retry_at`.
+    let out_imp = run_explain(&["--profile", "shared-impossible"]);
+    assert_eq!(
+        exit_status_code(&out_imp),
+        i32::from(exit_code::ALL_EXHAUSTED)
+    );
+    let env_imp = parse_envelope(&out_imp);
+    assert_eq!(env_imp["error"]["code"], "all_exhausted");
+    assert_eq!(env_imp["error"]["retryable"], false);
+    assert!(env_imp["error"].get("retry_at").is_none());
+
+    // 4. Short cooldown masking a longer monthly cap: `skip_reason` is Cooldown,
+    //    while `next_slot_at` reflects the longer monthly cap (month_end > short_cd).
+    let out_masked = run_explain(&["--profile", "masked"]);
+    assert_eq!(
+        exit_status_code(&out_masked),
+        i32::from(exit_code::ALL_EXHAUSTED)
+    );
+    let env_masked = parse_envelope(&out_masked);
+    let masked = &env_masked["data"]["profiles"][0];
+    assert_eq!(masked["skip_reason"]["skip_reason"], "cooldown");
+    assert_eq!(masked["skip_reason"]["until"], fmt(short_cd));
+    assert_eq!(masked["next_slot_at"], fmt(month_end));
+    assert_eq!(env_masked["error"]["retry_at"], fmt(month_end));
+
+    // 5. Human output works cleanly for both selected (exit 0) and exhausted (exit 6).
+    let human_ok = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--explain",
+            "--base",
+            "main",
+            "--profile",
+            "ready",
+            "--profile",
+            "cooldown",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&human_ok), 0);
+    let human_stdout = String::from_utf8(human_ok.stdout).unwrap();
+    assert!(human_stdout.contains("explain: would select profile `ready` (bucket `b-ready`)"));
+    assert!(human_stdout.contains("PROFILE"));
+    assert!(human_stdout.contains("cooldown"));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_explain_all_five_adapters_fresh_and_instructions_matrix() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_git_repo(&repo, "main");
+
+    let cr_yaml_sentinel = "CR_YAML_BODY_SENTINEL_NEVER_LEAK";
+    let small_sentinel = "SMALL_GUIDE_BODY_SENTINEL_NEVER_LEAK";
+    fs::write(
+        repo.join(".coderabbit.yaml"),
+        format!("reviews:\n  profile: chill\n# {cr_yaml_sentinel}\n"),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("small.md"),
+        format!("Use BTreeMap.\n{small_sentinel}\n"),
+    )
+    .unwrap();
+    fs::write(repo.join("medium.md"), "a".repeat(2_500)).unwrap();
+    fs::write(repo.join("large.md"), "b".repeat(25 * 1024)).unwrap();
+    fs::write(repo.join("huge.md"), "c".repeat(260 * 1024)).unwrap();
+
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        r#"
+schema_version = 1
+default_order = ["cr-plain", "cr-fresh", "gr", "cub", "agy", "cmd"]
+
+[profiles.cr-plain]
+kind = "coderabbit-cli"
+bucket = "cr"
+argv = ["coderabbit", "review", "--agent", "--base", "{base}"]
+
+[profiles.cr-fresh]
+kind = "coderabbit-cli"
+bucket = "cr"
+argv = ["coderabbit", "review", "--agent", "--fresh", "--base", "{base}"]
+
+[profiles.gr]
+kind = "greptile-cli"
+bucket = "gr"
+
+[profiles.cub]
+kind = "cubic-cli"
+bucket = "cub"
+
+[profiles.agy]
+kind = "agy-cli"
+bucket = "agy-3p"
+model = "claude-sonnet-5-5-high"
+
+[profiles.cmd]
+kind = "command"
+bucket = "cmd"
+argv = ["echo", "cmd"]
+"#,
+    )
+    .unwrap();
+    let state_file = dir.path().join("state.json");
+
+    let run_explain = |extra: &[&str]| -> (i32, Value, String) {
+        let out = bin()
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .args([
+                "--json",
+                "--user-config",
+                user_cfg.to_str().unwrap(),
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "run",
+                "--explain",
+                "--base",
+                "main",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (exit_status_code(&out), parse_envelope(&out), combined)
+    };
+
+    let find_profile = |env: &Value, id: &str| -> Value {
+        env["data"]["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["profile"] == id)
+            .unwrap()
+            .clone()
+    };
+
+    // 1. All 5 adapters with `--fresh --instructions small.md` + `.coderabbit.yaml` present.
+    let (code, env, combined) = run_explain(&["--fresh", "--instructions", "small.md"]);
+    assert_eq!(code, 0, "env={env}");
+    assert!(!combined.contains(cr_yaml_sentinel));
+    assert!(!combined.contains(small_sentinel));
+
+    let cr_plain = find_profile(&env, "cr-plain");
+    assert_eq!(cr_plain["fresh_effect"], "applied");
+    assert_eq!(cr_plain["instructions_effect"]["status"], "applied");
+    assert_eq!(
+        cr_plain["instructions_effect"]["prepends_coderabbit_yaml"],
+        true
+    );
+
+    let cr_fresh = find_profile(&env, "cr-fresh");
+    assert_eq!(cr_fresh["fresh_effect"], "already_in_argv");
+    assert_eq!(cr_fresh["instructions_effect"]["status"], "applied");
+    assert_eq!(
+        cr_fresh["instructions_effect"]["prepends_coderabbit_yaml"],
+        true
+    );
+
+    let gr = find_profile(&env, "gr");
+    assert_eq!(gr["fresh_effect"], "ignored");
+    assert_eq!(gr["instructions_effect"]["status"], "applied");
+    assert!(
+        gr["instructions_effect"]
+            .get("prepends_coderabbit_yaml")
+            .is_none()
+    );
+
+    let cub = find_profile(&env, "cub");
+    assert_eq!(cub["fresh_effect"], "natively_fresh");
+    assert_eq!(cub["instructions_effect"]["status"], "applied");
+
+    let agy = find_profile(&env, "agy");
+    assert_eq!(agy["fresh_effect"], "natively_fresh");
+    assert_eq!(agy["instructions_effect"]["status"], "applied");
+
+    let cmd = find_profile(&env, "cmd");
+    assert_eq!(cmd["fresh_effect"], "ignored");
+    assert_eq!(cmd["instructions_effect"]["status"], "ignored");
+
+    // 2. `medium.md` (> 2,000 UTF-16, <= 24 KiB UTF-8): Greptile omits (`too_long`), cubic & agy apply.
+    let (code, env, _) = run_explain(&["--instructions", "medium.md"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        find_profile(&env, "gr")["instructions_effect"],
+        serde_json::json!({"status": "omitted", "reason": "too_long"})
+    );
+    assert_eq!(
+        find_profile(&env, "cub")["instructions_effect"],
+        serde_json::json!({"status": "applied"})
+    );
+    assert_eq!(
+        find_profile(&env, "agy")["instructions_effect"],
+        serde_json::json!({"status": "applied"})
+    );
+
+    // 3. `large.md` (> 24 KiB UTF-8, <= 256 KiB UTF-8): Greptile & cubic omit (`too_long`), agy applies.
+    let (code, env, _) = run_explain(&["--instructions", "large.md"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        find_profile(&env, "gr")["instructions_effect"],
+        serde_json::json!({"status": "omitted", "reason": "too_long"})
+    );
+    assert_eq!(
+        find_profile(&env, "cub")["instructions_effect"],
+        serde_json::json!({"status": "omitted", "reason": "too_long"})
+    );
+    assert_eq!(
+        find_profile(&env, "agy")["instructions_effect"],
+        serde_json::json!({"status": "applied"})
+    );
+
+    // 4. `huge.md` (> 256 KiB): fails exit 2 with `agy` in chain, succeeds when `--exclude agy`.
+    let (code, env, _) = run_explain(&["--instructions", "huge.md"]);
+    assert_eq!(code, i32::from(exit_code::USAGE_OR_VALIDATION));
+    assert_eq!(env["error"]["code"], "validation_error");
+
+    let (code, env, _) = run_explain(&["--exclude", "agy", "--instructions", "huge.md"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        find_profile(&env, "cr-plain")["instructions_effect"]["status"],
+        "applied"
+    );
+    assert_eq!(
+        find_profile(&env, "gr")["instructions_effect"],
+        serde_json::json!({"status": "omitted", "reason": "too_long"})
+    );
+    assert_eq!(
+        find_profile(&env, "cub")["instructions_effect"],
+        serde_json::json!({"status": "omitted", "reason": "too_long"})
+    );
+
+    // 5. Edge case #3: `.coderabbit.yaml`-only `--instructions` combined with `--exclude`:
+    //    removing the `coderabbit-cli` profiles leaves `gr`/`cub` with `only_coderabbit_config`
+    //    warnings and `agy` silently skipped (no warning mentioning `agy`), leaking zero body.
+    let (code, env_all, combined_all) = run_explain(&["--instructions", ".coderabbit.yaml"]);
+    assert_eq!(code, 0);
+    assert!(!combined_all.contains(cr_yaml_sentinel));
+    assert_eq!(
+        find_profile(&env_all, "cr-plain")["instructions_effect"],
+        serde_json::json!({"status": "applied"})
+    );
+
+    let (code, env_no_cr, combined_no_cr) = run_explain(&[
+        "--exclude",
+        "cr-plain",
+        "--exclude",
+        "cr-fresh",
+        "--exclude",
+        "cmd",
+        "--instructions",
+        ".coderabbit.yaml",
+    ]);
+    assert_eq!(code, 0);
+    assert!(!combined_no_cr.contains(cr_yaml_sentinel));
+    assert_eq!(env_no_cr["data"]["selected"], "gr");
+    for id in ["gr", "cub", "agy"] {
+        assert_eq!(
+            find_profile(&env_no_cr, id)["instructions_effect"],
+            serde_json::json!({"status": "omitted", "reason": "only_coderabbit_config"})
+        );
+    }
+    let warnings_text = env_no_cr["warnings"].to_string();
+    assert!(warnings_text.contains("greptile-cli"));
+    assert!(warnings_text.contains("cubic-cli"));
+    assert!(!warnings_text.contains("agy"));
+
+    // `agy` alone with `.coderabbit.yaml`-only: silent skip (empty warnings) + omitted effect.
+    let (code, env_agy_only, combined_agy) =
+        run_explain(&["--profile", "agy", "--instructions", ".coderabbit.yaml"]);
+    assert_eq!(code, 0);
+    assert!(!combined_agy.contains(cr_yaml_sentinel));
+    assert_eq!(env_agy_only["warnings"], serde_json::json!([]));
+    assert_eq!(
+        find_profile(&env_agy_only, "agy")["instructions_effect"],
+        serde_json::json!({"status": "omitted", "reason": "only_coderabbit_config"})
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_explain_redacts_all_config_and_secret_sentinels() {
+    use chrono::{Duration, SecondsFormat, Utc};
+
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_git_repo(&repo, "main");
+
+    let argv_sentinel = "SENTINEL_ARGV_SECRET_991";
+    let binary_sentinel = "SENTINEL_BINARY_PATH_992";
+    let api_key_env_name = "SENTINEL_API_KEY_ENV_NAME_993";
+    let api_key_env_val = "SENTINEL_API_KEY_ENV_VAL_994";
+    let passthrough_name = "SENTINEL_PASSTHROUGH_NAME_995";
+    let passthrough_val = "SENTINEL_PASSTHROUGH_VAL_996";
+    let rl_pattern_sentinel = "SENTINEL_RL_PATTERN_997";
+    let prompt_sentinel = "SENTINEL_AGY_PROMPT_998";
+    let instr_body_sentinel = "SENTINEL_INSTR_BODY_999";
+    let cr_yaml_sentinel = "SENTINEL_CR_YAML_BODY_1000";
+    let state_path_sentinel = "SENTINEL_STATE_PATH_1001";
+
+    fs::write(
+        repo.join(".coderabbit.yaml"),
+        format!("reviews:\n  profile: chill\n# {cr_yaml_sentinel}\n"),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("guide.md"),
+        format!("Review carefully.\n{instr_body_sentinel}\n"),
+    )
+    .unwrap();
+
+    let fake_binary = dir.path().join(binary_sentinel);
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            r#"
+schema_version = 1
+default_order = ["agy", "cmd"]
+
+[profiles.agy]
+kind = "agy-cli"
+bucket = "b-agy"
+binary = {binary}
+model = "claude-sonnet-5-5-high"
+prompt = "{prompt_sentinel}"
+api_key_env = "{api_key_env_name}"
+env_passthrough = ["{passthrough_name}"]
+
+[profiles.cmd]
+kind = "command"
+bucket = "b-cmd"
+argv = ["echo", "{argv_sentinel}"]
+api_key_env = "{api_key_env_name}"
+env_passthrough = ["{passthrough_name}"]
+rate_limit_patterns = ["{rl_pattern_sentinel}"]
+"#,
+            binary = toml_path(&fake_binary),
+        ),
+    )
+    .unwrap();
+
+    let sentinels = [
+        argv_sentinel,
+        binary_sentinel,
+        api_key_env_name,
+        api_key_env_val,
+        passthrough_name,
+        passthrough_val,
+        rl_pattern_sentinel,
+        prompt_sentinel,
+        instr_body_sentinel,
+        cr_yaml_sentinel,
+        state_path_sentinel,
+    ];
+
+    let state_ready = dir.path().join(format!("{state_path_sentinel}-ready.json"));
+    let state_exhausted = dir
+        .path()
+        .join(format!("{state_path_sentinel}-exhausted.json"));
+    let now = Utc::now();
+    let cd = (now + Duration::minutes(10)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    fs::write(
+        &state_exhausted,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "updated_at": now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            "buckets": {
+                "b-agy": { "cooldown_until": cd, "cooldown_kind": "rate_limit", "cooldown_reason": "rate_limited" },
+                "b-cmd": { "cooldown_until": cd, "cooldown_kind": "rate_limit", "cooldown_reason": "rate_limited" }
+            },
+            "active_reservations": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    for (state, expected_exit) in [(&state_ready, 0), (&state_exhausted, 6)] {
+        for json_args in [vec!["--json"], vec![]] {
+            let out = bin()
+                .current_dir(&repo)
+                .env("HOME", &home)
+                .env(api_key_env_name, api_key_env_val)
+                .env(passthrough_name, passthrough_val)
+                .args(&json_args)
+                .args([
+                    "--user-config",
+                    user_cfg.to_str().unwrap(),
+                    "--state-file",
+                    state.to_str().unwrap(),
+                    "run",
+                    "--explain",
+                    "--base",
+                    "main",
+                    "--fresh",
+                    "--instructions",
+                    "guide.md",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(exit_status_code(&out), expected_exit);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            for sentinel in sentinels {
+                assert!(
+                    !stdout.contains(sentinel),
+                    "sentinel `{sentinel}` leaked to stdout (json={json_args:?}, exit={expected_exit}): {stdout}"
+                );
+                assert!(
+                    !stderr.contains(sentinel),
+                    "sentinel `{sentinel}` leaked to stderr (json={json_args:?}, exit={expected_exit}): {stderr}"
+                );
+            }
+        }
+    }
+}

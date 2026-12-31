@@ -347,7 +347,7 @@ impl LocalAdapter for CodeRabbitCliAdapter {
     }
 }
 
-fn has_flag_before_double_dash(argv: &[String], flag: &str) -> bool {
+pub(crate) fn has_flag_before_double_dash(argv: &[String], flag: &str) -> bool {
     let end = argv_option_end(argv);
     argv.get(1..end)
         .unwrap_or(&[])
