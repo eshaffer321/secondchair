@@ -537,6 +537,31 @@ pub fn effective_monthly_count(
         .map_or(monthly_count, |(_, _, count)| count)
 }
 
+/// Returns `(effective_monthly_count, display_window_start)` at `now`,
+/// clearing `display_window_start` once a valid stored window's own end
+/// boundary has elapsed (`now >= stored_end`).
+#[must_use]
+pub fn effective_monthly_display(
+    stored_start: Option<DateTime<Utc>>,
+    stored_count: u32,
+    now: DateTime<Utc>,
+    reset_day: ResetDay,
+) -> (u32, Option<DateTime<Utc>>) {
+    let Some(ws) = stored_start else {
+        return (0, None);
+    };
+    if is_valid_monthly_window_start(ws)
+        && let Ok(day) = u8::try_from(ws.day())
+        && let Ok(stored_day) = ResetDay::new(day)
+        && let Some((_, stored_end)) = monthly_window_bounds(ws, stored_day)
+        && now >= stored_end
+    {
+        return (0, None);
+    }
+    let count = effective_monthly_count(Some(ws), stored_count, now, reset_day);
+    (count, Some(ws))
+}
+
 /// Evaluates whether `credits` may be reserved against the optional monthly cap
 /// at `now` without mutating state.
 #[must_use]

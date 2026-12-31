@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use chrono::{DateTime, Datelike as _, Utc};
+use chrono::{DateTime, Utc};
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 use tracing::debug;
@@ -31,11 +31,12 @@ use crate::cli::init::{InitArgs, check_config_not_sync_target, run_init_with_con
 use crate::cli::output::{
     BucketStatusEntry, InitReport, JsonEnvelope, JsonError, JsonRemediation,
     RemotePendingDispatchEntry, RemoteProviderStatusEntry, RemoteResetReport, RemoteStatusReport,
-    ResetReport, StatusReport, dispatch_report_error, reconcile_batch_error, run_report_error,
-    write_human_dispatch, write_human_error, write_human_init, write_human_reconcile,
-    write_human_reconcile_batch, write_human_remote_reset, write_human_remote_status,
-    write_human_reset, write_human_run, write_human_status, write_human_sync,
-    write_human_sync_check, write_human_sync_dry_run, write_json_envelope,
+    ResetReport, StatusReport, dispatch_report_error, reconcile_batch_error,
+    run_explain_report_error, run_report_error, write_human_dispatch, write_human_error,
+    write_human_init, write_human_reconcile, write_human_reconcile_batch, write_human_remote_reset,
+    write_human_remote_status, write_human_reset, write_human_run, write_human_run_explain,
+    write_human_status, write_human_sync, write_human_sync_check, write_human_sync_dry_run,
+    write_json_envelope,
 };
 use crate::cli::step_summary::{StepSummaryOutcome, write_step_summary_if_ci};
 use crate::clock::Clock;
@@ -69,6 +70,9 @@ use crate::local::cubic_cli::{
     CUBIC_INSTRUCTIONS_SPEC, has_prompt_flag, is_stream_json_argv, load_cubic_instructions,
     strip_progress_lines,
 };
+use crate::local::explain::{
+    ExplainContext, FreshEffect, InstructionsEffect, RunExplainReport, explain_local,
+};
 use crate::local::greptile_cli::{
     GREPTILE_INSTRUCTIONS_SPEC, has_instructions_flag, load_greptile_instructions,
 };
@@ -97,8 +101,7 @@ use crate::pr::{DispatchReport, PrRuntime, ReconcileBatchReport, ReconcileOutcom
 use crate::quota::{
     NextSlotInput, NextSlotStatus, ONE_HOUR, QuotaLimits, SEVEN_DAYS, TWENTY_FOUR_HOURS,
     age_seconds, compute_next_slot, count_in_rolling_window, count_retained_in_window,
-    effective_monthly_count, is_valid_monthly_window_start, monthly_window_bounds, seconds_until,
-    truncate_seconds,
+    effective_monthly_display, seconds_until, truncate_seconds,
 };
 use crate::types::{
     AttemptStatus, BucketId, CommitSha, PrNumber, ProviderKind, ProviderName, RepoSlug, ResetDay,
@@ -273,6 +276,10 @@ pub struct RunArgs {
     /// Evaluate profile readiness without writing state or spawning subprocesses.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Simulate the entire effective failover chain read-only (implies `--dry-run`).
+    #[arg(long)]
+    pub explain: bool,
 
     /// Mark run as fresh for `coderabbit-cli` profiles (deduplicated if already in `argv`;
     /// `agy-cli` and `cubic-cli` are natively fresh on every invocation).
@@ -877,6 +884,7 @@ fn command_repo(command: &Commands) -> Option<&RepoSlug> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandReport {
     Run(Box<LocalRunReport>),
+    RunExplain(Box<RunExplainReport>),
     Status(StatusReport),
     RemoteStatus(Box<RemoteStatusReport>),
     Reset(ResetReport),
@@ -908,6 +916,7 @@ impl CommandExecution {
     pub fn exit_code(&self) -> u8 {
         match &self.report {
             CommandReport::Run(report) => report.exit_code(),
+            CommandReport::RunExplain(report) => report.exit_code(),
             CommandReport::Dispatch {
                 report,
                 fail_on_exhausted,
@@ -948,6 +957,24 @@ pub fn render_outcome<WO: Write, WE: Write>(
                 match exec.report {
                     CommandReport::Run(report) => {
                         let mut json_err = run_report_error(&report);
+                        if let Some(err) = json_err.as_mut() {
+                            err.omit_remediation_command_if_custom_context(
+                                cli.config.is_some(),
+                                cli.user_config.is_some(),
+                                cli.state_file.is_some(),
+                            );
+                        }
+                        let envelope = JsonEnvelope::with_data(
+                            exec.command,
+                            timestamp,
+                            *report,
+                            exec.warnings,
+                            json_err,
+                        );
+                        write_json_envelope(out, &envelope)?;
+                    }
+                    CommandReport::RunExplain(report) => {
+                        let mut json_err = run_explain_report_error(&report);
                         if let Some(err) = json_err.as_mut() {
                             err.omit_remediation_command_if_custom_context(
                                 cli.config.is_some(),
@@ -1114,6 +1141,9 @@ pub fn render_outcome<WO: Write, WE: Write>(
                 match exec.report {
                     CommandReport::Run(report) => {
                         write_human_run(out, err, &report, &exec.warnings, cli.quiet)?;
+                    }
+                    CommandReport::RunExplain(report) => {
+                        write_human_run_explain(out, err, &report, &exec.warnings, cli.quiet)?;
                     }
                     CommandReport::Status(report) => {
                         emit_human_warnings(err, &exec.warnings, cli.quiet)?;
@@ -1739,6 +1769,51 @@ async fn execute_run(
         Some(base) => base.clone(),
         None => resolve_default_base_ref(&worktree_root, env.as_ref()).await?,
     };
+
+    let mut warnings = Vec::new();
+    if profiles.is_empty() {
+        warnings.push(
+            "no local profiles configured in [local].profiles or user config default_order"
+                .to_owned(),
+        );
+    }
+
+    let store = FileLocalStore::with_clock(state_path.clone(), clock).with_cancel_flag(cancelled);
+
+    if args.explain {
+        debug!(
+            base_ref = %base_ref,
+            profile_count = profiles.len(),
+            fresh = args.fresh,
+            instructions_count = validated_instructions.user_paths.len(),
+            "starting read-only local cascade explain"
+        );
+        let report = explain_local(
+            &profiles,
+            &store,
+            &ExplainContext {
+                fresh: args.fresh,
+                instructions: &validated_instructions.user_paths,
+                prepend_coderabbit_yaml: validated_instructions.prepend_coderabbit_yaml,
+                greptile_instructions: greptile_instructions.as_ref(),
+                cubic_instructions: cubic_instructions.as_ref(),
+            },
+        )
+        .await?;
+        if has_runtime_flags {
+            warnings.extend(collect_explain_runtime_flag_warnings(
+                &report,
+                greptile_instructions.as_ref(),
+                cubic_instructions.as_ref(),
+            ));
+        }
+        return Ok(CommandExecution {
+            command: "run",
+            report: CommandReport::RunExplain(Box::new(report)),
+            warnings,
+        });
+    }
+
     let head_sha = resolve_head_sha(&worktree_root, env.as_ref()).await;
     debug!(
         base_ref = %base_ref,
@@ -1750,15 +1825,6 @@ async fn execute_run(
         "starting local run"
     );
 
-    let mut warnings = Vec::new();
-    if profiles.is_empty() {
-        warnings.push(
-            "no local profiles configured in [local].profiles or user config default_order"
-                .to_owned(),
-        );
-    }
-
-    let store = FileLocalStore::with_clock(state_path, clock).with_cancel_flag(cancelled);
     let review_ignore = repo_cfg
         .as_ref()
         .map(|cfg| cfg.review.ignore.clone())
@@ -2139,6 +2205,91 @@ fn collect_runtime_flag_warnings(
         });
         if !cubic_used.is_empty() {
             let (noun, joined) = format_profile_list(&cubic_used);
+            warnings.push(format!(
+                "omitted `--instructions` for `cubic-cli` {noun} {joined}: {}; cubic will still apply repo `cubic.yaml` and cloud context",
+                reason.describe(CUBIC_INSTRUCTIONS_SPEC)
+            ));
+        }
+    }
+
+    warnings
+}
+
+fn collect_explain_runtime_flag_warnings(
+    report: &RunExplainReport,
+    greptile_instructions: Option<&InlineInstructionsPlan>,
+    cubic_instructions: Option<&InlineInstructionsPlan>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let fresh_ignored: Vec<&ProviderName> = report
+        .profiles
+        .iter()
+        .filter(|entry| entry.fresh_effect == FreshEffect::Ignored)
+        .map(|entry| &entry.profile)
+        .collect();
+    let instructions_ignored: Vec<&ProviderName> = report
+        .profiles
+        .iter()
+        .filter(|entry| entry.instructions_effect == InstructionsEffect::Ignored)
+        .map(|entry| &entry.profile)
+        .collect();
+
+    if !fresh_ignored.is_empty() && fresh_ignored == instructions_ignored {
+        let (noun, joined) = format_profile_list(&fresh_ignored);
+        let verb = if fresh_ignored.len() == 1 {
+            "ignores"
+        } else {
+            "ignore"
+        };
+        warnings.push(format!(
+            "{noun} {joined} {verb} `--fresh` and `--instructions`"
+        ));
+    } else {
+        if !fresh_ignored.is_empty() {
+            let (noun, joined) = format_profile_list(&fresh_ignored);
+            let verb = if fresh_ignored.len() == 1 {
+                "ignores"
+            } else {
+                "ignore"
+            };
+            warnings.push(format!("{noun} {joined} {verb} `--fresh`"));
+        }
+        if !instructions_ignored.is_empty() {
+            let (noun, joined) = format_profile_list(&instructions_ignored);
+            let verb = if instructions_ignored.len() == 1 {
+                "ignores"
+            } else {
+                "ignore"
+            };
+            warnings.push(format!("{noun} {joined} {verb} `--instructions`"));
+        }
+    }
+
+    if let Some(InlineInstructionsPlan::Omitted(reason)) = greptile_instructions {
+        let greptile_profiles: Vec<&ProviderName> = report
+            .profiles
+            .iter()
+            .filter(|entry| entry.kind == ProviderKind::GreptileCli)
+            .map(|entry| &entry.profile)
+            .collect();
+        if !greptile_profiles.is_empty() {
+            let (noun, joined) = format_profile_list(&greptile_profiles);
+            warnings.push(format!(
+                "omitted `--instructions` for `greptile-cli` {noun} {joined}: {}; Greptile will still apply repo `.greptile/` config",
+                reason.describe(GREPTILE_INSTRUCTIONS_SPEC)
+            ));
+        }
+    }
+
+    if let Some(InlineInstructionsPlan::Omitted(reason)) = cubic_instructions {
+        let cubic_profiles: Vec<&ProviderName> = report
+            .profiles
+            .iter()
+            .filter(|entry| entry.kind == ProviderKind::CubicCli)
+            .map(|entry| &entry.profile)
+            .collect();
+        if !cubic_profiles.is_empty() {
+            let (noun, joined) = format_profile_list(&cubic_profiles);
             warnings.push(format!(
                 "omitted `--instructions` for `cubic-cli` {noun} {joined}: {}; cubic will still apply repo `cubic.yaml` and cloud context",
                 reason.describe(CUBIC_INSTRUCTIONS_SPEC)
@@ -3509,27 +3660,6 @@ fn build_status_report(
     }
 }
 
-fn effective_monthly_display(
-    stored_start: Option<DateTime<Utc>>,
-    stored_count: u32,
-    now: DateTime<Utc>,
-    reset_day: ResetDay,
-) -> (u32, Option<DateTime<Utc>>) {
-    let Some(ws) = stored_start else {
-        return (0, None);
-    };
-    if is_valid_monthly_window_start(ws)
-        && let Ok(day) = u8::try_from(ws.day())
-        && let Ok(stored_day) = ResetDay::new(day)
-        && let Some((_, stored_end)) = monthly_window_bounds(ws, stored_day)
-        && now >= stored_end
-    {
-        return (0, None);
-    }
-    let count = effective_monthly_count(Some(ws), stored_count, now, reset_day);
-    (count, Some(ws))
-}
-
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory as _;
@@ -3704,6 +3834,8 @@ mod tests {
         let filter_flags = Cli::try_parse_from_checked([
             "secondchair",
             "run",
+            "--explain",
+            "--dry-run",
             "--profile",
             "first",
             "--profile",
@@ -3714,6 +3846,8 @@ mod tests {
         .unwrap();
         match filter_flags.command {
             Commands::Run(run) => {
+                assert!(run.explain);
+                assert!(run.dry_run);
                 assert_eq!(
                     run.profile
                         .iter()
@@ -3731,6 +3865,15 @@ mod tests {
             }
             other => panic!("expected run command, got {other:?}"),
         }
+        let explain_only =
+            Cli::try_parse_from_checked(["secondchair", "run", "--explain"]).unwrap();
+        match explain_only.command {
+            Commands::Run(run) => {
+                assert!(run.explain);
+                assert!(!run.dry_run);
+            }
+            other => panic!("expected run command, got {other:?}"),
+        }
         assert!(Cli::try_parse_from_checked(["secondchair", "run", "--profile", "none"]).is_err());
         assert!(Cli::try_parse_from_checked(["secondchair", "run", "--exclude", "none"]).is_err());
     }
@@ -3740,6 +3883,20 @@ mod tests {
         let to_os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
         assert_eq!(
             infer_json_and_command(to_os(&["secondchair", "--json", "run", "--bogus"])),
+            (true, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "run", "--explain", "--json"])),
+            (true, "run")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&[
+                "secondchair",
+                "run",
+                "--explain",
+                "status",
+                "--json"
+            ])),
             (true, "run")
         );
         assert_eq!(
@@ -4200,6 +4357,7 @@ mod tests {
         let run_cmd = Commands::Run(RunArgs {
             base: None,
             dry_run: false,
+            explain: false,
             fresh: false,
             instructions: Vec::new(),
             profile: Vec::new(),

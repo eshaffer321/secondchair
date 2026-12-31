@@ -15,8 +15,10 @@ use serde::Serialize;
 use crate::cli::init::WORKFLOW_RELATIVE_PATH;
 use crate::cli::workflow::{WORKFLOW_TEMPLATE_VERSION, WorkflowLintFinding, WorkflowTriggerMode};
 use crate::compiler::{SyncCheckReport, SyncDryRunReport, SyncReport};
+use crate::config::AgyUsageCheckMode;
 use crate::config::detect::AutoReviewFinding;
 use crate::error::exit_code;
+use crate::local::explain::{InstructionsEffect, RunExplainReport};
 use crate::local::state::{CooldownReason, LocalReservation, SkipReason};
 use crate::local::{LocalAttemptOutcome, LocalAttemptRecord, LocalRunReport, LocalSkippedProfile};
 use crate::pr::compact::{BudgetWarningLevel, CompactionTier};
@@ -620,6 +622,58 @@ pub fn reconcile_batch_error(
     }
 }
 
+/// Returns the [`JsonError`] describing a non-zero [`RunExplainReport`], or
+/// `None` when at least one profile is ready (exit `0`).
+#[must_use]
+pub fn run_explain_report_error(report: &RunExplainReport) -> Option<JsonError> {
+    if report.selected.is_some() {
+        return None;
+    }
+    if report.profiles.is_empty() {
+        return Some(
+            JsonError::new(
+                "all_exhausted",
+                exit_code::ALL_EXHAUSTED,
+                "no local profiles configured in [local].profiles or default_order",
+            )
+            .with_retryable(Some(false))
+            .with_remediation(Some(JsonRemediation::run_doctor())),
+        );
+    }
+    if report
+        .profiles
+        .iter()
+        .all(|entry| entry.next_slot_blocked_indefinitely)
+    {
+        return Some(
+            JsonError::new(
+                "all_exhausted",
+                exit_code::ALL_EXHAUSTED,
+                "all configured local profiles are in cooldown or exhausted",
+            )
+            .with_retryable(Some(false))
+            .with_remediation(Some(JsonRemediation::run_doctor())),
+        );
+    }
+    let retry_at = report
+        .profiles
+        .iter()
+        .filter(|entry| !entry.next_slot_blocked_indefinitely)
+        .filter_map(|entry| entry.next_slot_at)
+        .map(truncate_seconds)
+        .min();
+    Some(
+        JsonError::new(
+            "all_exhausted",
+            exit_code::ALL_EXHAUSTED,
+            "all configured local profiles are in cooldown or exhausted",
+        )
+        .with_retryable(Some(true))
+        .with_retry_at(retry_at)
+        .with_remediation(Some(JsonRemediation::wait_until_retry_local(retry_at))),
+    )
+}
+
 /// Returns the [`JsonError`] describing a non-zero [`LocalRunReport`], or
 /// `None` for exit-`0` outcomes.
 #[must_use]
@@ -914,6 +968,151 @@ pub fn write_human_run<WO: Write, WE: Write>(
     }
 
     Ok(())
+}
+
+/// Renders a [`RunExplainReport`] as a sanitized human-readable failover table.
+///
+/// Emits only profile IDs, adapter kinds, bucket IDs, quota counters/caps,
+/// closed skip reasons, UTC slot timestamps, and closed flag/usage-check
+/// effects (never `argv`, `binary`, resolved paths, env vars, prompts, or
+/// instruction bodies).
+pub fn write_human_run_explain<WO: Write, WE: Write>(
+    out: &mut WO,
+    err: &mut WE,
+    report: &RunExplainReport,
+    warnings: &[String],
+    quiet: bool,
+) -> io::Result<()> {
+    if !quiet {
+        write_human_warnings(err, warnings)?;
+        if !warnings.is_empty() {
+            err.flush()?;
+        }
+    }
+
+    if let Some(selected) = &report.selected {
+        if let Some(entry) = report.profiles.iter().find(|p| &p.profile == selected) {
+            writeln!(
+                out,
+                "explain: would select profile `{selected}` (bucket `{}`)",
+                entry.bucket
+            )?;
+        } else {
+            writeln!(out, "explain: would select profile `{selected}`")?;
+        }
+    } else if !report.profiles.is_empty() {
+        writeln!(out, "explain: no ready profile (all exhausted)")?;
+    }
+
+    if !report.profiles.is_empty() {
+        let headers = [
+            "PROFILE",
+            "KIND",
+            "BUCKET",
+            "STATUS",
+            "1H",
+            "7D",
+            "MONTHLY",
+            "CREDITS",
+            "NEXT SLOT",
+            "USAGE CHECK",
+            "FRESH",
+            "INSTRUCTIONS",
+        ];
+        let mut rows: Vec<[String; 12]> = Vec::with_capacity(report.profiles.len());
+        for entry in &report.profiles {
+            let status = if entry.ready {
+                if report.selected.as_ref() == Some(&entry.profile) {
+                    "selected".to_owned()
+                } else {
+                    "ready".to_owned()
+                }
+            } else {
+                entry
+                    .skip_reason
+                    .as_ref()
+                    .map_or_else(|| "skipped".to_owned(), format_skip_reason)
+            };
+            rows.push([
+                entry.profile.as_str().to_owned(),
+                entry.kind.as_str().to_owned(),
+                entry.bucket.as_str().to_owned(),
+                status,
+                fmt_ratio(entry.hourly_used, entry.hourly_cap),
+                fmt_ratio(entry.rolling_7d_used, entry.rolling_7d_cap),
+                fmt_ratio(entry.monthly_used as usize, entry.monthly_cap),
+                entry.credits_per_dispatch.to_string(),
+                fmt_next_slot_cell(
+                    false,
+                    entry.next_slot_blocked_indefinitely,
+                    entry.next_slot_at,
+                    entry.next_slot_in_seconds,
+                ),
+                fmt_explain_usage_check(entry.usage_check_mode, entry.usage_check_skipped)
+                    .to_owned(),
+                entry.fresh_effect.as_str().to_owned(),
+                fmt_explain_instructions_effect(entry.instructions_effect),
+            ]);
+        }
+
+        let mut widths = headers.map(str::len);
+        for row in &rows {
+            for (idx, cell) in row.iter().enumerate() {
+                widths[idx] = widths[idx].max(cell.len());
+            }
+        }
+
+        writeln!(out)?;
+        write_table_row(out, &headers, &widths)?;
+        for row in &rows {
+            let refs = [
+                row[0].as_str(),
+                row[1].as_str(),
+                row[2].as_str(),
+                row[3].as_str(),
+                row[4].as_str(),
+                row[5].as_str(),
+                row[6].as_str(),
+                row[7].as_str(),
+                row[8].as_str(),
+                row[9].as_str(),
+                row[10].as_str(),
+                row[11].as_str(),
+            ];
+            write_table_row(out, &refs, &widths)?;
+        }
+    }
+    out.flush()?;
+
+    if let Some(json_err) = run_explain_report_error(report) {
+        writeln!(err, "error: {}", json_err.message)?;
+        err.flush()?;
+    }
+
+    Ok(())
+}
+
+const fn fmt_explain_usage_check(mode: Option<AgyUsageCheckMode>, skipped: bool) -> &'static str {
+    match (mode, skipped) {
+        (Some(AgyUsageCheckMode::Required), true) => "required (skipped)",
+        (Some(AgyUsageCheckMode::Required), false) => "required",
+        (Some(AgyUsageCheckMode::Off), _) => "off",
+        (None, _) => "-",
+    }
+}
+
+fn fmt_explain_instructions_effect(effect: InstructionsEffect) -> String {
+    match effect {
+        InstructionsEffect::NotRequested => "-".to_owned(),
+        InstructionsEffect::Applied {
+            prepends_coderabbit_yaml: true,
+        } => "applied (+ .coderabbit.yaml)".to_owned(),
+        InstructionsEffect::Applied {
+            prepends_coderabbit_yaml: false,
+        } => "applied".to_owned(),
+        InstructionsEffect::Omitted { reason } => format!("omitted ({})", reason.as_str()),
+        InstructionsEffect::Ignored => "ignored".to_owned(),
+    }
 }
 
 /// Renders a [`StatusReport`] as a readable human table on `out`.
@@ -3322,5 +3521,182 @@ mod tests {
         assert_eq!(raw_val["reserve_headroom_bytes"], 2_048);
         assert_eq!(raw_val["submitting_limit_bytes"], 41_952);
         assert_eq!(raw_val["compaction_tier"], "none");
+    }
+
+    #[test]
+    fn run_explain_report_error_and_human_renderer_cover_selected_exhausted_and_blocked() {
+        use std::num::NonZeroU32;
+
+        use crate::local::explain::{FreshEffect, InstructionsOmitReason, RunExplainProfileEntry};
+
+        let t1 = utc(2026, 12, 18, 12, 30, 0);
+        let t2 = utc(2027, 1, 1, 0, 0, 0);
+
+        let entry_selected = RunExplainProfileEntry {
+            profile: ProviderName::try_from("cr").unwrap(),
+            kind: ProviderKind::CodeRabbitCli,
+            bucket: BucketId::try_from("b-cr").unwrap(),
+            ready: true,
+            skip_reason: None,
+            credits_per_dispatch: 1,
+            hourly_used: 1,
+            hourly_cap: Some(3),
+            rolling_7d_used: 2,
+            rolling_7d_cap: None,
+            monthly_used: 0,
+            monthly_cap: None,
+            next_slot_at: None,
+            next_slot_in_seconds: None,
+            next_slot_blocked_indefinitely: false,
+            usage_check_mode: None,
+            usage_check_skipped: false,
+            fresh_effect: FreshEffect::Applied,
+            instructions_effect: InstructionsEffect::Applied {
+                prepends_coderabbit_yaml: true,
+            },
+        };
+        let entry_agy = RunExplainProfileEntry {
+            profile: ProviderName::try_from("agy").unwrap(),
+            kind: ProviderKind::AgyCli,
+            bucket: BucketId::try_from("b-agy").unwrap(),
+            ready: false,
+            skip_reason: Some(SkipReason::Cooldown {
+                kind: CooldownKind::RateLimit,
+                until: t1,
+                reason: Some(CooldownReason::RateLimited),
+            }),
+            credits_per_dispatch: 1,
+            hourly_used: 0,
+            hourly_cap: None,
+            rolling_7d_used: 0,
+            rolling_7d_cap: None,
+            monthly_used: 5,
+            monthly_cap: Some(5),
+            next_slot_at: Some(t2),
+            next_slot_in_seconds: Some(1_200_000),
+            next_slot_blocked_indefinitely: false,
+            usage_check_mode: Some(AgyUsageCheckMode::Required),
+            usage_check_skipped: true,
+            fresh_effect: FreshEffect::NativelyFresh,
+            instructions_effect: InstructionsEffect::Omitted {
+                reason: InstructionsOmitReason::OnlyCodeRabbitConfig,
+            },
+        };
+        let entry_blocked = RunExplainProfileEntry {
+            profile: ProviderName::try_from("imp").unwrap(),
+            kind: ProviderKind::Command,
+            bucket: BucketId::try_from("b-imp").unwrap(),
+            ready: false,
+            skip_reason: Some(SkipReason::MonthlyCapExceeded {
+                used: 0,
+                cap: NonZeroU32::new(5).unwrap(),
+                ready_at: Some(t2),
+            }),
+            credits_per_dispatch: 6,
+            hourly_used: 0,
+            hourly_cap: None,
+            rolling_7d_used: 0,
+            rolling_7d_cap: None,
+            monthly_used: 0,
+            monthly_cap: Some(5),
+            next_slot_at: None,
+            next_slot_in_seconds: None,
+            next_slot_blocked_indefinitely: true,
+            usage_check_mode: None,
+            usage_check_skipped: false,
+            fresh_effect: FreshEffect::Ignored,
+            instructions_effect: InstructionsEffect::Ignored,
+        };
+
+        // 1. Selected present -> no JsonError, human stdout has summary + aligned rows.
+        let selected_report = RunExplainReport {
+            action: "explain",
+            state_exists: true,
+            updated_at: Some(t1),
+            selected: Some(ProviderName::try_from("cr").unwrap()),
+            profiles: vec![entry_selected, entry_agy.clone(), entry_blocked.clone()],
+        };
+        assert!(run_explain_report_error(&selected_report).is_none());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        write_human_run_explain(
+            &mut out,
+            &mut err,
+            &selected_report,
+            &["sample warning".to_owned()],
+            false,
+        )
+        .unwrap();
+        let stdout_text = String::from_utf8(out).unwrap();
+        let stderr_text = String::from_utf8(err).unwrap();
+        assert!(stdout_text.contains("explain: would select profile `cr` (bucket `b-cr`)"));
+        assert!(stdout_text.contains("applied (+ .coderabbit.yaml)"));
+        assert!(stdout_text.contains("required (skipped)"));
+        assert!(stdout_text.contains("omitted (only_coderabbit_config)"));
+        assert!(stdout_text.contains("blocked"));
+        assert!(stderr_text.contains("warning: sample warning"));
+
+        // 2. Empty chain -> retryable: false + run_doctor.
+        let empty_report = RunExplainReport {
+            action: "explain",
+            state_exists: false,
+            updated_at: None,
+            selected: None,
+            profiles: Vec::new(),
+        };
+        let empty_err = run_explain_report_error(&empty_report).unwrap();
+        assert_eq!(empty_err.code, "all_exhausted");
+        assert_eq!(empty_err.exit_code, exit_code::ALL_EXHAUSTED);
+        assert_eq!(empty_err.retryable, Some(false));
+        assert_eq!(empty_err.retry_at, None);
+        assert_eq!(
+            empty_err.remediation.as_ref().map(|r| r.action),
+            Some(RemediationAction::RunDoctor)
+        );
+
+        // 3. All blocked indefinitely -> retryable: false + run_doctor.
+        let blocked_report = RunExplainReport {
+            action: "explain",
+            state_exists: true,
+            updated_at: Some(t1),
+            selected: None,
+            profiles: vec![entry_blocked.clone()],
+        };
+        let blocked_err = run_explain_report_error(&blocked_report).unwrap();
+        assert_eq!(blocked_err.retryable, Some(false));
+        assert_eq!(blocked_err.retry_at, None);
+        assert_eq!(
+            blocked_err.remediation.as_ref().map(|r| r.action),
+            Some(RemediationAction::RunDoctor)
+        );
+
+        // 4. Mixed finite + indefinitely blocked -> retryable: true, retry_at = finite slot.
+        let mixed_exhausted = RunExplainReport {
+            action: "explain",
+            state_exists: true,
+            updated_at: Some(t1),
+            selected: None,
+            profiles: vec![entry_agy, entry_blocked],
+        };
+        let mixed_err = run_explain_report_error(&mixed_exhausted).unwrap();
+        assert_eq!(mixed_err.retryable, Some(true));
+        assert_eq!(mixed_err.retry_at, Some(t2));
+        assert_eq!(
+            mixed_err.remediation.as_ref().map(|r| r.action),
+            Some(RemediationAction::WaitUntilRetry)
+        );
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        write_human_run_explain(&mut out2, &mut err2, &mixed_exhausted, &[], true).unwrap();
+        assert!(
+            String::from_utf8(out2)
+                .unwrap()
+                .contains("explain: no ready profile (all exhausted)")
+        );
+        assert!(
+            String::from_utf8(err2)
+                .unwrap()
+                .contains("error: all configured local profiles are in cooldown or exhausted")
+        );
     }
 }

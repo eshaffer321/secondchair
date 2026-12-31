@@ -67,6 +67,7 @@ src/
     state.rs                # LocalState, LocalReservation, FileLocalStore (spawn_blocking File::lock + atomic persist, orphan sweep)
     subprocess.rs           # env_clear() allowlist, git query helper, single-pass placeholders, git_diff stdin, 10 MiB caps, process-group SIGKILL
     diff_filter.rs          # `[review].ignore` Git `:(exclude,top,glob)` normalization & streaming per-file oversized (`256 KiB`) / minified (`16 KiB`) diff omission filter
+    explain.rs              # Read-only `run --explain` full-chain failover simulation (`RunExplainReport`, per-profile quota/`next_slot_*`/`usage_check`/flag effects)
     coderabbit_cli.rs       # Structured `coderabbit review --agent` NDJSON adapter + exit-code fallback
     greptile_cli.rs         # Dedicated `greptile review` adapter: inline `--instructions=<TEXT>` (<= 2,000 UTF-16, warn-and-omit, ps-visible caveat) & v4.1.0 exit/stderr classification
     cubic_cli.rs            # Dedicated `cubic review` adapter: `stream-json` observer (past 10 MiB) + `--json` mode, exit-1 findings as Completed, empty-diff skip, inline `--prompt=<TEXT>` (<= 24 KiB UTF-8, warn-and-omit)
